@@ -1,0 +1,6 @@
+{
+  "name": "Xray Reality Control",
+  "description": "Self-hosted Xray VPN (VLESS + XTLS Reality) web management panel with user management, config validation, rollback backups, traffic enforcement, live diagnostics, and downloadable Python FastAPI Docker VPS bundle.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,471 @@
+{
+  "schemaVersion": 4,
+  "admin": {
+    "username": "admin",
+    "passwordHash": "685928dc8cb9505050065c19e275576925ab8ea1f2be870c43f00bcf6529b8de940df211a09ae7f61abc898d604c0f7b64f57b4c86833c91fe79e07c5c74f36b",
+    "passwordSalt": "f77beb780254f4ba46547bf849c211ba",
+    "updatedAt": "2026-12-20T08:10:55.491Z"
+  },
+  "admins": [
+    {
+      "id": "adm-owner",
+      "username": "admin",
+      "passwordHash": "685928dc8cb9505050065c19e275576925ab8ea1f2be870c43f00bcf6529b8de940df211a09ae7f61abc898d604c0f7b64f57b4c86833c91fe79e07c5c74f36b",
+      "passwordSalt": "f77beb780254f4ba46547bf849c211ba",
+      "role": "owner",
+      "enabled": true,
+      "mustChangePassword": false,
+      "canManageAllUsers": true,
+      "maxUsers": null,
+      "maxTotalTrafficGb": null,
+      "allowedServerIds": [],
+      "allowedProtocols": [
+        "vless-reality",
+        "shadowsocks",
+        "hysteria2"
+      ],
+      "createdAt": "2026-12-20T08:10:10.858Z",
+      "updatedAt": "2026-12-20T08:10:55.491Z",
+      "lastLoginAt": "2026-12-20T09:08:17.761Z"
+    }
+  ],
+  "servers": [],
+  "settings": {
+    "serverAddress": "",
+    "port": 443,
+    "sni": "www.microsoft.com",
+    "serverNames": [
+      "www.microsoft.com",
+      "www.apple.com"
+    ],
+    "dest": "www.microsoft.com:443",
+    "fingerprint": "chrome",
+    "flow": "xtls-rprx-vision",
+    "networkType": "tcp",
+    "publicKey": "bbEy-0M9rUDelyVVkXWElm9LJoxtKIWGyu5z9CnDcm8",
+    "privateKey": "GOTIuWPs1WVArWhWPksshigtPnro-XQkTzeWJ24WxHw",
+    "shortIds": [
+      "926cbfbbc5fa9671"
+    ],
+    "statsApiPort": 10085,
+    "statsIntervalSeconds": 180,
+    "panelPublicUrl": "",
+    "xrayLogLevel": "warning",
+    "subProfileTitle": "Xray Reality VPN",
+    "subUpdateIntervalHours": 6,
+    "subSupportUrl": "",
+    "subWebPageUrl": "",
+    "subAnnounceText": "",
+    "happRoutingPreset": "balanced-ru",
+    "happEnableFragment": true,
+    "subRemarkTemplate": "",
+    "routing": {
+      "blockBitTorrent": true,
+      "blockPrivateIp": true,
+      "blockAds": false,
+      "blockQuic": false,
+      "directRu": false,
+      "customRules": []
+    },
+    "warp": {
+      "enabled": false,
+      "endpoint": "engage.cloudflareclient.com:2408",
+      "privateKey": "",
+      "publicKey": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+      "addresses": [
+        "172.16.0.2/32"
+      ],
+      "mtu": 1280
+    }
+  },
+  "users": [],
+  "userServerTraffic": {},
+  "subscriptions": [],
+  "appliedConfigJson": "",
+  "appliedConfigByServer": {},
+  "lastAppliedAt": null,
+  "lastAppliedByServer": {},
+  "statsLastSyncedAt": "2026-12-20T09:08:40.903Z",
+  "backups": [],
+  "fullBackups": [],
+  "audits": [
+    {
+      "id": "f36e09be-fab5-4bb0-a88a-e09cf648b408",
+      "timestamp": "2026-12-20T09:14:40.990Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "ip": "45.89.173.234",
+      "action": "squad.created",
+      "target": "Vip emin",
+      "objectType": "squad",
+      "objectId": "sq-b3be672f6c9e",
+      "detail": "Servers: 0 · Protocols: vless-reality,vmess,trojan,shadowsocks,hysteria2",
+      "outcome": "success"
+    },
+    {
+      "id": "73a8b552-a009-465a-9b00-c77d95cfac63",
+      "timestamp": "2026-12-20T09:13:45.422Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "ip": "45.89.173.234",
+      "action": "user.deleted",
+      "target": "Jueueue-02",
+      "objectType": "user",
+      "objectId": "bda7e333-691a-4eaa-9b5f-b75d1f964401",
+      "detail": "Removed client UUID ebba981d-0617-4623-8333-1de386827564 from 0 server(s) and revoked subscription",
+      "outcome": "warning"
+    },
+    {
+      "id": "39fdf67b-8e99-4652-bfdd-7b89cc1dfb06",
+      "timestamp": "2026-12-20T09:13:40.627Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "ip": "45.89.173.234",
+      "action": "user.updated",
+      "target": "Jueueue-02",
+      "objectType": "user",
+      "objectId": "bda7e333-691a-4eaa-9b5f-b75d1f964401",
+      "detail": "disabled",
+      "outcome": "success"
+    },
+    {
+      "id": "46d42fbb-7bed-4499-a1ea-7bd9ea4f469d",
+      "timestamp": "2026-12-20T09:13:37.781Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "ip": "45.89.173.234",
+      "action": "user.deleted",
+      "target": "Jueueue-01",
+      "objectType": "user",
+      "objectId": "f601a320-9c96-4225-9aa3-6d18a91b3be8",
+      "detail": "Removed client UUID c9455e3d-9566-4ce6-8922-7af2ea352029 from 0 server(s) and revoked subscription",
+      "outcome": "warning"
+    },
+    {
+      "id": "d95e19c0-45c7-4320-9147-af9a9b986a49",
+      "timestamp": "2026-12-20T09:09:13.558Z",
+      "actor": "wronguser",
+      "actorAdminId": null,
+      "actorRole": "anonymous",
+      "action": "auth.login_failed",
+      "target": "wronguser",
+      "objectType": "auth",
+      "objectId": "127.0.0.1",
+      "detail": "Invalid credentials or disabled admin account",
+      "ip": "127.0.0.1",
+      "outcome": "failure"
+    },
+    {
+      "id": "ab4e5aa4-3734-433c-b55e-6abbacdea811",
+      "timestamp": "2026-12-20T09:08:17.762Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "action": "auth.login",
+      "target": "admin",
+      "objectType": "admin",
+      "objectId": "adm-owner",
+      "detail": "Admin session created",
+      "ip": "45.89.173.234",
+      "outcome": "success"
+    },
+    {
+      "id": "70281079-61e1-4dd8-8ee1-8fb287e4ac0a",
+      "timestamp": "2026-12-20T08:41:28.475Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "ip": "45.89.173.234",
+      "action": "user.updated",
+      "target": "Jueueue-02",
+      "objectType": "user",
+      "objectId": "bda7e333-691a-4eaa-9b5f-b75d1f964401",
+      "detail": "traffic reset",
+      "outcome": "success"
+    },
+    {
+      "id": "df6968fe-b7ab-4cb1-96f5-92d3c485544c",
+      "timestamp": "2026-12-20T08:41:28.474Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "action": "server.sync_failed",
+      "target": "NL-Amsterdam-02",
+      "objectType": "server",
+      "objectId": "srv-nl-01",
+      "detail": "realitySettings.privateKey must be a valid base64url 32-byte X25519 key.",
+      "ip": "45.89.173.234",
+      "outcome": "failure"
+    },
+    {
+      "id": "2a6e6017-09f6-422a-87bc-0a8eedc7fdd7",
+      "timestamp": "2026-12-20T08:41:28.463Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "action": "server.sync_failed",
+      "target": "DE-Frankfurt-01",
+      "objectType": "server",
+      "objectId": "srv-primary",
+      "detail": "realitySettings.privateKey must be a valid base64url 32-byte X25519 key.",
+      "ip": "45.89.173.234",
+      "outcome": "failure"
+    },
+    {
+      "id": "20ccab3f-a3e0-49e9-8ef5-f5200a4c473a",
+      "timestamp": "2026-12-20T08:41:17.215Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "ip": "45.89.173.234",
+      "action": "user.created",
+      "target": "Jueueue-02",
+      "objectType": "user",
+      "objectId": "bda7e333-691a-4eaa-9b5f-b75d1f964401",
+      "detail": "Limit: 50 GB · Expiry: 2027-01-19 · Servers: 2",
+      "outcome": "success"
+    },
+    {
+      "id": "945ce352-e6bb-4e12-8816-c57894441aba",
+      "timestamp": "2026-12-20T08:41:17.213Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "action": "server.sync_failed",
+      "target": "NL-Amsterdam-02",
+      "objectType": "server",
+      "objectId": "srv-nl-01",
+      "detail": "realitySettings.privateKey must be a valid base64url 32-byte X25519 key.",
+      "ip": "45.89.173.234",
+      "outcome": "failure"
+    },
+    {
+      "id": "c5edb6c3-42a8-4d25-9cb6-0a74ce55f51b",
+      "timestamp": "2026-12-20T08:41:17.211Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "action": "server.sync_failed",
+      "target": "DE-Frankfurt-01",
+      "objectType": "server",
+      "objectId": "srv-primary",
+      "detail": "realitySettings.privateKey must be a valid base64url 32-byte X25519 key.",
+      "ip": "45.89.173.234",
+      "outcome": "failure"
+    },
+    {
+      "id": "c5b52b89-c5e2-46d0-b40e-48086be7db2e",
+      "timestamp": "2026-12-20T08:41:16.766Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "ip": "45.89.173.234",
+      "action": "user.created",
+      "target": "Jueueue-01",
+      "objectType": "user",
+      "objectId": "f601a320-9c96-4225-9aa3-6d18a91b3be8",
+      "detail": "Limit: 50 GB · Expiry: 2027-01-19 · Servers: 2",
+      "outcome": "success"
+    },
+    {
+      "id": "992a50d8-d645-48fa-8790-a7737ee1da36",
+      "timestamp": "2026-12-20T08:41:16.764Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "action": "server.sync_failed",
+      "target": "NL-Amsterdam-02",
+      "objectType": "server",
+      "objectId": "srv-nl-01",
+      "detail": "realitySettings.privateKey must be a valid base64url 32-byte X25519 key.",
+      "ip": "45.89.173.234",
+      "outcome": "failure"
+    },
+    {
+      "id": "7988e652-0a14-422a-8406-d5be607ddaa7",
+      "timestamp": "2026-12-20T08:41:16.762Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "action": "server.sync_failed",
+      "target": "DE-Frankfurt-01",
+      "objectType": "server",
+      "objectId": "srv-primary",
+      "detail": "realitySettings.privateKey must be a valid base64url 32-byte X25519 key.",
+      "ip": "45.89.173.234",
+      "outcome": "failure"
+    },
+    {
+      "id": "7a40bb9d-bedd-485e-af83-eb6393386a63",
+      "timestamp": "2026-12-20T08:40:17.490Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "action": "auth.login",
+      "target": "admin",
+      "objectType": "admin",
+      "objectId": "adm-owner",
+      "detail": "Admin session created",
+      "ip": "45.89.173.234",
+      "outcome": "success"
+    },
+    {
+      "id": "13a7bc0e-cd51-4a8e-a2e1-f6c8280fb1c1",
+      "timestamp": "2026-12-20T08:10:55.494Z",
+      "actor": "admin",
+      "actorAdminId": "adm-owner",
+      "actorRole": "owner",
+      "action": "auth.setup",
+      "target": "admin",
+      "objectType": "admin",
+      "objectId": "adm-owner",
+      "detail": "Initial owner password claimed and stored with scrypt hash",
+      "ip": "82.102.30.62",
+      "outcome": "success"
+    },
+    {
+      "id": "ead2ea04-81d8-4d6e-ab61-69e2d8d0792a",
+      "timestamp": "2026-12-20T08:10:10.858Z",
+      "actor": "system",
+      "actorAdminId": null,
+      "actorRole": "system",
+      "action": "panel.initialized",
+      "target": "xray-config",
+      "objectType": "system",
+      "objectId": "bootstrap",
+      "detail": "Initialized owner role, encrypted multi-server registry, and baseline configs",
+      "ip": "127.0.0.1",
+      "outcome": "success"
+    }
+  ],
+  "trafficSeries": [],
+  "logs": [
+    {
+      "timestamp": "2026-12-20T07:28:10.881Z",
+      "level": "info",
+      "source": "core",
+      "message": "Xray VLESS+Reality configuration loaded successfully (inbound: vless-reality :443)"
+    },
+    {
+      "timestamp": "2026-12-20T07:29:10.881Z",
+      "level": "info",
+      "source": "api",
+      "message": "StatsService and HandlerService listening on 127.0.0.1:10085"
+    },
+    {
+      "timestamp": "2026-12-20T08:04:10.881Z",
+      "level": "info",
+      "source": "stats",
+      "message": "Synced per-user uplink/downlink counters from StatsService"
+    },
+    {
+      "timestamp": "2026-12-20T08:15:30.371Z",
+      "level": "info",
+      "source": "stats",
+      "message": "Synced per-server traffic stats (+120.0 MB across 3 active user(s))"
+    },
+    {
+      "timestamp": "2026-12-20T08:38:38.768Z",
+      "level": "info",
+      "source": "stats",
+      "message": "Policy check & host metrics updated (3 active, 0 auto-disabled, host CPU 2%, RAM 18.2%)"
+    },
+    {
+      "timestamp": "2026-12-20T08:41:16.761Z",
+      "level": "error",
+      "source": "sync:DE-Frankfurt-01",
+      "message": "Validation failed: realitySettings.privateKey must be a valid base64url 32-byte X25519 key."
+    },
+    {
+      "timestamp": "2026-12-20T08:41:16.764Z",
+      "level": "error",
+      "source": "sync:NL-Amsterdam-02",
+      "message": "Validation failed: realitySettings.privateKey must be a valid base64url 32-byte X25519 key."
+    },
+    {
+      "timestamp": "2026-12-20T08:41:16.766Z",
+      "level": "info",
+      "source": "panel",
+      "message": "Created user Jueueue-01 (c9455e3d-9566-4ce6-8922-7af2ea352029) on 2 server(s)"
+    },
+    {
+      "timestamp": "2026-12-20T08:41:17.210Z",
+      "level": "error",
+      "source": "sync:DE-Frankfurt-01",
+      "message": "Validation failed: realitySettings.privateKey must be a valid base64url 32-byte X25519 key."
+    },
+    {
+      "timestamp": "2026-12-20T08:41:17.212Z",
+      "level": "error",
+      "source": "sync:NL-Amsterdam-02",
+      "message": "Validation failed: realitySettings.privateKey must be a valid base64url 32-byte X25519 key."
+    },
+    {
+      "timestamp": "2026-12-20T08:41:17.214Z",
+      "level": "info",
+      "source": "panel",
+      "message": "Created user Jueueue-02 (ebba981d-0617-4623-8333-1de386827564) on 2 server(s)"
+    },
+    {
+      "timestamp": "2026-12-20T08:41:28.463Z",
+      "level": "error",
+      "source": "sync:DE-Frankfurt-01",
+      "message": "Validation failed: realitySettings.privateKey must be a valid base64url 32-byte X25519 key."
+    },
+    {
+      "timestamp": "2026-12-20T08:41:28.474Z",
+      "level": "error",
+      "source": "sync:NL-Amsterdam-02",
+      "message": "Validation failed: realitySettings.privateKey must be a valid base64url 32-byte X25519 key."
+    },
+    {
+      "timestamp": "2026-12-20T08:41:54.863Z",
+      "level": "info",
+      "source": "stats",
+      "message": "Policy check & host metrics updated (5 active, 0 auto-disabled, host CPU 0.1%, RAM 18.7%)"
+    },
+    {
+      "timestamp": "2026-12-20T09:08:40.905Z",
+      "level": "info",
+      "source": "stats",
+      "message": "Policy check & host metrics updated (2 active, 0 auto-disabled, 0 reset, host CPU 0.1%, RAM 18.3%)"
+    },
+    {
+      "timestamp": "2026-12-20T09:13:37.780Z",
+      "level": "info",
+      "source": "panel",
+      "message": "Cascade deleted user Jueueue-01 from 0 server(s) and revoked subscription"
+    },
+    {
+      "timestamp": "2026-12-20T09:13:45.421Z",
+      "level": "info",
+      "source": "panel",
+      "message": "Cascade deleted user Jueueue-02 from 0 server(s) and revoked subscription"
+    }
+  ],
+  "squads": [
+    {
+      "id": "sq-b3be672f6c9e",
+      "name": "Vip emin",
+      "description": "100/Gb",
+      "serverIds": [],
+      "protocols": [
+        "vless-reality",
+        "vmess",
+        "trojan",
+        "shadowsocks",
+        "hysteria2"
+      ],
+      "defaultTrafficLimitGb": 100,
+      "defaultMaxDevices": 3,
+      "defaultResetStrategy": "month",
+      "defaultOnHoldDays": 1,
+      "createdAt": "2026-12-20T09:14:40.988Z",
+      "updatedAt": "2026-12-20T09:14:40.988Z"
+    }
+  ]
+}

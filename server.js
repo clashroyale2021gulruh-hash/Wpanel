@@ -1,0 +1,6858 @@
+// server.ts
+import "dotenv/config";
+import crypto6 from "node:crypto";
+import fs6 from "node:fs";
+import os4 from "node:os";
+import path5 from "node:path";
+import express from "express";
+import QRCode from "qrcode";
+import { z } from "zod";
+
+// server/store.ts
+import crypto3 from "node:crypto";
+import fs3 from "node:fs";
+import path2 from "node:path";
+
+// server/xrayCore.ts
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+var GIB = 1024 * 1024 * 1024;
+var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+var BASE64URL_32_RE = /^[A-Za-z0-9_-]{42,44}$/;
+var HEX_SHORT_ID_RE = /^[0-9a-f]{0,16}$/i;
+var cachedBinaryCheck = {
+  checked: false,
+  available: false,
+  version: ""
+};
+function getXrayBinaryPath() {
+  return process.env.XRAY_BINARY?.trim() || "xray";
+}
+function detectXrayBinary() {
+  if (cachedBinaryCheck.checked) {
+    return { available: cachedBinaryCheck.available, version: cachedBinaryCheck.version };
+  }
+  const binary = getXrayBinaryPath();
+  try {
+    const out = execFileSync(binary, ["version"], {
+      encoding: "utf8",
+      timeout: 3e3,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    const firstLine = out.split(/\r?\n/)[0]?.trim() || "Xray-core";
+    cachedBinaryCheck = { checked: true, available: true, version: firstLine };
+  } catch {
+    cachedBinaryCheck = {
+      checked: true,
+      available: false,
+      version: "Preview engine (xray binary not installed)"
+    };
+  }
+  return { available: cachedBinaryCheck.available, version: cachedBinaryCheck.version };
+}
+function toBase64Url(buf) {
+  return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function generateRealityKeypair() {
+  const { available } = detectXrayBinary();
+  if (available) {
+    try {
+      const out = execFileSync(getXrayBinaryPath(), ["x25519"], {
+        encoding: "utf8",
+        timeout: 4e3,
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      const privMatch = out.match(/Private\s*key:\s*([A-Za-z0-9+/=_-]+)/i);
+      const pubMatch = out.match(/(?:Public\s*key|Password):\s*([A-Za-z0-9+/=_-]+)/i);
+      if (privMatch?.[1] && pubMatch?.[1]) {
+        return { privateKey: privMatch[1].trim(), publicKey: pubMatch[1].trim(), method: "xray" };
+      }
+    } catch {
+    }
+  }
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("x25519");
+  const privDer = privateKey.export({ format: "der", type: "pkcs8" });
+  const rawPriv = privDer.subarray(privDer.length - 32);
+  const pubDer = publicKey.export({ format: "der", type: "spki" });
+  const rawPub = pubDer.subarray(pubDer.length - 32);
+  return {
+    privateKey: toBase64Url(rawPriv),
+    publicKey: toBase64Url(rawPub),
+    method: "crypto"
+  };
+}
+function generateShortId(byteLength = 8) {
+  const clamped = Math.max(2, Math.min(8, byteLength));
+  return crypto.randomBytes(clamped).toString("hex");
+}
+function isUserExpired(user, now = /* @__PURE__ */ new Date()) {
+  if (!user.expiresAt) return false;
+  const raw = user.expiresAt.trim();
+  if (!raw) return false;
+  const expiryMs = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? Date.parse(`${raw}T23:59:59.999Z`) : Date.parse(raw);
+  if (Number.isNaN(expiryMs)) return false;
+  return now.getTime() > expiryMs;
+}
+function isUserOverLimit(user) {
+  if (user.trafficLimitGb === null || user.trafficLimitGb === void 0 || user.trafficLimitGb <= 0) {
+    return false;
+  }
+  const limitBytes = user.trafficLimitGb * GIB;
+  const usedBytes = Math.max(0, user.uploadBytes) + Math.max(0, user.downloadBytes);
+  return usedBytes >= limitBytes;
+}
+function getUserStatus(user, now = /* @__PURE__ */ new Date()) {
+  if (!user.enabled) {
+    if (isUserOverLimit(user)) return "over_limit";
+    if (isUserExpired(user, now)) return "expired";
+    return "disabled";
+  }
+  if (isUserOverLimit(user)) return "over_limit";
+  if (isUserExpired(user, now)) return "expired";
+  return "active";
+}
+function isUserEligibleForConfig(user, now = /* @__PURE__ */ new Date()) {
+  return user.enabled && !isUserExpired(user, now) && !isUserOverLimit(user);
+}
+function shouldResetUserTraffic(user, now = /* @__PURE__ */ new Date()) {
+  const strategy = user.trafficResetStrategy || "no_reset";
+  if (strategy === "no_reset") return false;
+  const anchorIso = user.lastTrafficResetAt || user.createdAt;
+  const anchor = new Date(anchorIso);
+  if (Number.isNaN(anchor.getTime()) || anchor.getTime() > now.getTime()) return false;
+  if (strategy === "day") {
+    return now.getUTCFullYear() !== anchor.getUTCFullYear() || now.getUTCMonth() !== anchor.getUTCMonth() || now.getUTCDate() !== anchor.getUTCDate();
+  }
+  if (strategy === "week") {
+    return now.getTime() - anchor.getTime() >= 7 * 24 * 3600 * 1e3;
+  }
+  if (strategy === "month") {
+    return now.getUTCFullYear() !== anchor.getUTCFullYear() || now.getUTCMonth() !== anchor.getUTCMonth();
+  }
+  return false;
+}
+function defaultRoutingSettings() {
+  return {
+    blockBitTorrent: true,
+    blockPrivateIp: true,
+    blockAds: false,
+    blockQuic: false,
+    directRu: false,
+    customRules: []
+  };
+}
+function defaultWarpSettings() {
+  return {
+    enabled: false,
+    endpoint: "engage.cloudflareclient.com:2408",
+    privateKey: "",
+    publicKey: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+    addresses: ["172.16.0.2/32"],
+    mtu: 1280
+  };
+}
+function buildVlessLink(user, settings) {
+  const host = settings.serverAddress.includes(":") && !settings.serverAddress.startsWith("[") ? `[${settings.serverAddress}]` : settings.serverAddress;
+  const params = new URLSearchParams();
+  params.set("encryption", "none");
+  if (settings.flow && settings.networkType === "tcp") {
+    params.set("flow", settings.flow);
+  }
+  params.set("security", "reality");
+  params.set("sni", settings.sni);
+  params.set("fp", settings.fingerprint);
+  params.set("pbk", settings.publicKey);
+  params.set("sid", settings.shortIds[0] || "");
+  params.set("type", settings.networkType);
+  if (settings.networkType === "tcp") {
+    params.set("headerType", "none");
+  } else if (settings.networkType === "grpc") {
+    params.set("serviceName", "grpc");
+  }
+  const fragment = encodeURIComponent(user.name.trim() || "xray-client");
+  return `vless://${user.uuid}@${host}:${settings.port}?${params.toString()}#${fragment}`;
+}
+function buildVmessLink(params) {
+  const net2 = params.network === "tcp" ? "tcp" : "ws";
+  const payload = {
+    v: "2",
+    ps: params.tag.trim() || "vmess",
+    add: params.serverAddress.trim(),
+    port: String(params.port),
+    id: params.uuid,
+    aid: "0",
+    scy: params.security || "auto",
+    net: net2,
+    type: "none",
+    host: params.host?.trim() || params.sni?.trim() || "",
+    path: net2 === "ws" ? params.path?.trim() || "/vmess" : "",
+    tls: params.tls ? "tls" : "",
+    sni: params.tls ? params.sni?.trim() || params.host?.trim() || "" : ""
+  };
+  return `vmess://${Buffer.from(JSON.stringify(payload), "utf8").toString("base64")}`;
+}
+function generateShadowsocks2022Key(cipher = "2022-blake3-aes-256-gcm") {
+  const bytes = cipher === "2022-blake3-aes-128-gcm" ? 16 : 32;
+  return crypto.randomBytes(bytes).toString("base64");
+}
+function generateHysteriaPassword(byteLength = 18) {
+  return crypto.randomBytes(byteLength).toString("base64url");
+}
+function generateTrojanPassword(byteLength = 20) {
+  return crypto.randomBytes(byteLength).toString("base64url");
+}
+function buildTrojanLink(params) {
+  const host = params.serverAddress.includes(":") && !params.serverAddress.startsWith("[") ? `[${params.serverAddress}]` : params.serverAddress;
+  const qp = new URLSearchParams({
+    security: "tls",
+    type: "tcp",
+    sni: params.sni || params.serverAddress
+  });
+  if (params.allowInsecure) {
+    qp.set("allowInsecure", "1");
+  }
+  const tag = encodeURIComponent(params.tag.trim() || "trojan");
+  return `trojan://${encodeURIComponent(params.password)}@${host}:${params.port}?${qp.toString()}#${tag}`;
+}
+function formatHostForUri(address) {
+  return address.includes(":") && !address.startsWith("[") ? `[${address}]` : address;
+}
+function buildShadowsocksLink(params) {
+  const host = formatHostForUri(params.serverAddress);
+  const password = params.cipher.startsWith("2022-") ? params.serverKey ? `${params.serverKey}:${params.userKey}` : params.userKey : params.userKey;
+  const fragment = encodeURIComponent(params.tag.trim() || "ss-2022");
+  if (params.cipher.startsWith("2022-")) {
+    const encodedUserInfo = `${params.cipher}:${encodeURIComponent(password)}`;
+    return `ss://${encodedUserInfo}@${host}:${params.port}#${fragment}`;
+  }
+  const b64 = Buffer.from(`${params.cipher}:${password}`, "utf8").toString("base64url");
+  return `ss://${b64}@${host}:${params.port}#${fragment}`;
+}
+function buildHysteria2Link(params) {
+  const host = formatHostForUri(params.serverAddress);
+  const q = new URLSearchParams();
+  if (params.sni) q.set("sni", params.sni);
+  q.set("insecure", params.insecure ? "1" : "0");
+  if (params.obfsPassword) {
+    q.set("obfs", "salamander");
+    q.set("obfs-password", params.obfsPassword);
+  }
+  const fragment = encodeURIComponent(params.tag.trim() || "hysteria2");
+  return `hysteria2://${encodeURIComponent(params.password)}@${host}:${params.port}/?${q.toString()}#${fragment}`;
+}
+function buildHysteria2ServerYaml(params) {
+  const userpassLines = params.users.length > 0 ? params.users.map((u) => `    ${JSON.stringify(u.name)}: ${JSON.stringify(u.password)}`).join("\n") : "    # No active users";
+  const obfsBlock = params.obfsPassword ? [
+    "obfs:",
+    "  type: salamander",
+    "  salamander:",
+    `    password: ${JSON.stringify(params.obfsPassword)}`
+  ].join("\n") : "# obfs disabled";
+  return [
+    `listen: :${params.port}`,
+    "",
+    "acme:",
+    "  domains:",
+    `    - ${params.sni}`,
+    "  email: admin@example.com",
+    "",
+    obfsBlock,
+    "",
+    "auth:",
+    "  type: userpass",
+    "  userpass:",
+    userpassLines,
+    "",
+    "masquerade:",
+    "  type: proxy",
+    "  proxy:",
+    `    url: https://${params.sni}`,
+    "    rewriteHost: true",
+    ""
+  ].join("\n");
+}
+function buildXrayConfig(users, settings, now = /* @__PURE__ */ new Date(), ssOptions, vmessOptions, trojanOptions) {
+  const eligibleUsers = users.filter((u) => isUserEligibleForConfig(u, now));
+  const serverNames = settings.serverNames.length > 0 ? settings.serverNames : [settings.sni];
+  const shortIds = settings.shortIds.length > 0 ? settings.shortIds : [""];
+  const clients = eligibleUsers.map((u) => {
+    const client = {
+      id: u.uuid,
+      email: u.name
+    };
+    if (settings.flow && settings.networkType === "tcp") {
+      client.flow = settings.flow;
+    }
+    return client;
+  });
+  const inbounds = [
+    {
+      tag: "api",
+      listen: "127.0.0.1",
+      port: settings.statsApiPort || 10085,
+      protocol: "dokodemo-door",
+      settings: {
+        address: "127.0.0.1"
+      }
+    },
+    {
+      tag: "vless-reality",
+      listen: "0.0.0.0",
+      port: settings.port,
+      protocol: "vless",
+      settings: {
+        clients,
+        decryption: "none"
+      },
+      streamSettings: {
+        network: settings.networkType,
+        security: "reality",
+        realitySettings: {
+          show: false,
+          dest: settings.dest || `${settings.sni}:443`,
+          xver: 0,
+          serverNames,
+          privateKey: settings.privateKey,
+          shortIds
+        }
+      },
+      sniffing: {
+        enabled: true,
+        destOverride: ["http", "tls", "quic"],
+        routeOnly: true
+      }
+    }
+  ];
+  if (ssOptions?.enabled && ssOptions.serverKey) {
+    const ssClients = eligibleUsers.filter((u) => Boolean(u.ssPassword)).map((u) => ({
+      password: u.ssPassword,
+      email: u.name,
+      level: 0
+    }));
+    inbounds.push({
+      tag: "shadowsocks-2022",
+      listen: "0.0.0.0",
+      port: ssOptions.port || 8388,
+      protocol: "shadowsocks",
+      settings: {
+        method: ssOptions.cipher || "2022-blake3-aes-256-gcm",
+        password: ssOptions.serverKey,
+        network: "tcp,udp",
+        clients: ssClients
+      },
+      sniffing: {
+        enabled: true,
+        destOverride: ["http", "tls", "quic"],
+        routeOnly: true
+      }
+    });
+  }
+  if (vmessOptions?.enabled && vmessOptions.port > 0) {
+    const vmessClients = eligibleUsers.map((u) => ({
+      id: u.uuid,
+      alterId: 0,
+      email: u.name,
+      level: 0
+    }));
+    const vmessNet = vmessOptions.network === "tcp" ? "tcp" : "ws";
+    const streamSettings = {
+      network: vmessNet,
+      security: vmessOptions.tls ? "tls" : "none"
+    };
+    if (vmessNet === "ws") {
+      const wsSettings = {
+        path: vmessOptions.path?.trim() || "/vmess"
+      };
+      if (vmessOptions.host?.trim()) {
+        wsSettings.headers = { Host: vmessOptions.host.trim() };
+      }
+      streamSettings.wsSettings = wsSettings;
+    }
+    inbounds.push({
+      tag: "vmess",
+      listen: "0.0.0.0",
+      port: vmessOptions.port,
+      protocol: "vmess",
+      settings: {
+        clients: vmessClients
+      },
+      streamSettings,
+      sniffing: {
+        enabled: true,
+        destOverride: ["http", "tls", "quic"],
+        routeOnly: true
+      }
+    });
+  }
+  if (trojanOptions?.enabled && trojanOptions.port > 0) {
+    const trojanClients = eligibleUsers.filter((u) => Boolean(u.trojanPassword)).map((u) => ({
+      password: u.trojanPassword,
+      email: u.name,
+      level: 0
+    }));
+    inbounds.push({
+      tag: "trojan-tls",
+      listen: "0.0.0.0",
+      port: trojanOptions.port,
+      protocol: "trojan",
+      settings: {
+        clients: trojanClients
+      },
+      streamSettings: {
+        network: "tcp",
+        security: "tls",
+        tlsSettings: {
+          serverName: trojanOptions.sni || settings.sni,
+          alpn: ["h2", "http/1.1"],
+          allowInsecure: Boolean(trojanOptions.allowInsecure)
+        }
+      },
+      sniffing: {
+        enabled: true,
+        destOverride: ["http", "tls", "quic"],
+        routeOnly: true
+      }
+    });
+  }
+  const routingCfg = {
+    ...defaultRoutingSettings(),
+    ...settings.routing || {},
+    customRules: Array.isArray(settings.routing?.customRules) ? settings.routing.customRules : []
+  };
+  const warpCfg = {
+    ...defaultWarpSettings(),
+    ...settings.warp || {}
+  };
+  const warpActive = Boolean(
+    warpCfg.enabled && warpCfg.privateKey.trim() && warpCfg.publicKey.trim() && warpCfg.endpoint.trim()
+  );
+  const outbounds = [
+    {
+      tag: "direct",
+      protocol: "freedom",
+      settings: {
+        domainStrategy: "UseIPv4"
+      }
+    },
+    {
+      tag: "block",
+      protocol: "blackhole"
+    }
+  ];
+  if (warpActive) {
+    outbounds.push({
+      tag: "warp",
+      protocol: "wireguard",
+      settings: {
+        secretKey: warpCfg.privateKey.trim(),
+        address: warpCfg.addresses.length > 0 ? warpCfg.addresses : ["172.16.0.2/32"],
+        peers: [
+          {
+            publicKey: warpCfg.publicKey.trim(),
+            endpoint: warpCfg.endpoint.trim()
+          }
+        ],
+        mtu: warpCfg.mtu || 1280
+      }
+    });
+  }
+  const routingRules = [
+    {
+      type: "field",
+      inboundTag: ["api"],
+      outboundTag: "api"
+    }
+  ];
+  if (routingCfg.blockBitTorrent) {
+    routingRules.push({
+      type: "field",
+      protocol: ["bittorrent"],
+      outboundTag: "block"
+    });
+  }
+  if (routingCfg.blockPrivateIp) {
+    routingRules.push({
+      type: "field",
+      ip: ["geoip:private"],
+      outboundTag: "block"
+    });
+  }
+  if (routingCfg.blockAds) {
+    routingRules.push({
+      type: "field",
+      domain: ["geosite:category-ads-all"],
+      outboundTag: "block"
+    });
+  }
+  if (routingCfg.blockQuic) {
+    routingRules.push({
+      type: "field",
+      network: "udp",
+      port: "443",
+      outboundTag: "block"
+    });
+  }
+  for (const rule of routingCfg.customRules) {
+    if (!rule.enabled || !Array.isArray(rule.values) || rule.values.length === 0) continue;
+    const targetTag = rule.outboundTag === "warp" && !warpActive ? "direct" : rule.outboundTag;
+    const cleanValues = rule.values.map((v) => v.trim()).filter(Boolean);
+    if (cleanValues.length === 0) continue;
+    if (rule.matchType === "domain") {
+      routingRules.push({ type: "field", domain: cleanValues, outboundTag: targetTag });
+    } else if (rule.matchType === "ip") {
+      routingRules.push({ type: "field", ip: cleanValues, outboundTag: targetTag });
+    } else if (rule.matchType === "protocol") {
+      routingRules.push({ type: "field", protocol: cleanValues, outboundTag: targetTag });
+    }
+  }
+  if (routingCfg.directRu) {
+    routingRules.push({
+      type: "field",
+      domain: ["geosite:category-ru"],
+      outboundTag: "direct"
+    });
+    routingRules.push({
+      type: "field",
+      ip: ["geoip:ru"],
+      outboundTag: "direct"
+    });
+  }
+  return {
+    log: {
+      loglevel: settings.xrayLogLevel || "warning",
+      access: "/var/log/xray/access.log",
+      error: "/var/log/xray/error.log"
+    },
+    stats: {},
+    api: {
+      tag: "api",
+      services: ["StatsService", "HandlerService"]
+    },
+    policy: {
+      levels: {
+        "0": {
+          statsUserUplink: true,
+          statsUserDownlink: true,
+          statsUserOnline: true
+        }
+      },
+      system: {
+        statsInboundUplink: true,
+        statsInboundDownlink: true,
+        statsOutboundUplink: true,
+        statsOutboundDownlink: true
+      }
+    },
+    inbounds,
+    outbounds,
+    routing: {
+      domainStrategy: "IPIfNonMatch",
+      rules: routingRules
+    }
+  };
+}
+function validateXrayConfig(configObj) {
+  const errors = [];
+  if (!configObj || typeof configObj !== "object") {
+    return { valid: false, mode: "schema", output: "Config must be a JSON object.", errors: ["Invalid JSON root"] };
+  }
+  const cfg = configObj;
+  const inbounds = Array.isArray(cfg.inbounds) ? cfg.inbounds : null;
+  const outbounds = Array.isArray(cfg.outbounds) ? cfg.outbounds : null;
+  if (!inbounds || inbounds.length === 0) {
+    errors.push("At least one inbound must be configured.");
+  }
+  if (!outbounds || outbounds.length === 0) {
+    errors.push("At least one outbound must be configured.");
+  }
+  const vlessInbound = inbounds?.find((ib) => ib.protocol === "vless");
+  if (!vlessInbound) {
+    errors.push("Missing VLESS inbound block.");
+  } else {
+    const port = Number(vlessInbound.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      errors.push(`Invalid inbound port: ${String(vlessInbound.port)}.`);
+    }
+    const settings = vlessInbound.settings;
+    const clients = Array.isArray(settings?.clients) ? settings.clients : [];
+    const seenUuids = /* @__PURE__ */ new Set();
+    for (const client of clients) {
+      const id = String(client.id || "");
+      if (!UUID_RE.test(id)) {
+        errors.push(`Client "${String(client.email || "unknown")}" has an invalid UUID.`);
+      }
+      if (seenUuids.has(id)) {
+        errors.push(`Duplicate client UUID detected: ${id}.`);
+      }
+      seenUuids.add(id);
+    }
+    const streamSettings = vlessInbound.streamSettings;
+    const reality = streamSettings?.realitySettings;
+    if (streamSettings?.security !== "reality" || !reality) {
+      errors.push('VLESS inbound must configure streamSettings.security = "reality".');
+    } else {
+      const priv = String(reality.privateKey || "");
+      if (!BASE64URL_32_RE.test(priv)) {
+        errors.push("realitySettings.privateKey must be a valid base64url 32-byte X25519 key.");
+      }
+      const names = Array.isArray(reality.serverNames) ? reality.serverNames : [];
+      if (names.length === 0 || names.some((n) => typeof n !== "string" || !n.trim())) {
+        errors.push("realitySettings.serverNames must include at least one valid domain.");
+      }
+      const sids = Array.isArray(reality.shortIds) ? reality.shortIds : [];
+      for (const sid of sids) {
+        if (typeof sid !== "string" || !HEX_SHORT_ID_RE.test(sid)) {
+          errors.push(`Invalid reality shortId: "${String(sid)}" (expected 0-16 hex characters).`);
+        }
+      }
+      if (typeof reality.dest !== "string" || !reality.dest.includes(":")) {
+        errors.push("realitySettings.dest must use host:port format.");
+      }
+    }
+  }
+  const serialized = JSON.stringify(configObj, null, 2);
+  const { available } = detectXrayBinary();
+  if (available && errors.length === 0) {
+    const tmpFile = path.join(os.tmpdir(), `xray-test-${crypto.randomBytes(6).toString("hex")}.json`);
+    try {
+      fs.writeFileSync(tmpFile, serialized, { mode: 384 });
+      const out = execFileSync(getXrayBinaryPath(), ["run", "-test", "-config", tmpFile], {
+        encoding: "utf8",
+        timeout: 6e3,
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      return {
+        valid: true,
+        mode: "binary",
+        output: out.trim() || "Configuration OK.",
+        errors: []
+      };
+    } catch (err) {
+      const msg = err && typeof err === "object" && "stderr" in err ? String(err.stderr || err.stdout || "") : err instanceof Error ? err.message : "xray run -test failed";
+      return {
+        valid: false,
+        mode: "binary",
+        output: msg.trim(),
+        errors: [msg.trim() || "xray run -test failed"]
+      };
+    } finally {
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {
+      }
+    }
+  }
+  const clientCount = vlessInbound?.settings?.clients?.length ?? 0;
+  return {
+    valid: errors.length === 0,
+    mode: "schema",
+    output: errors.length === 0 ? `Schema validation passed (${clientCount} active client${clientCount === 1 ? "" : "s"}, Reality settings OK). Note: xray binary is not installed in this preview container; on Ubuntu VPS this runs \`xray run -test\`.` : `Validation failed with ${errors.length} error(s).`,
+    errors
+  };
+}
+function sha256Hex(content) {
+  return crypto.createHash("sha256").update(content).digest("hex");
+}
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const val = bytes / Math.pow(1024, idx);
+  return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(2)} ${units[idx]}`;
+}
+
+// server/crypto.ts
+import crypto2 from "node:crypto";
+var PREFIX = "enc:v1:";
+var ALGORITHM = "aes-256-gcm";
+var ephemeralFallbackKey = null;
+var warnedMissingKey = false;
+function isEncryptionEnvConfigured() {
+  return Boolean(process.env.ENCRYPTION_KEY && process.env.ENCRYPTION_KEY.trim().length > 0);
+}
+function getKey() {
+  const envKey = process.env.ENCRYPTION_KEY?.trim();
+  if (envKey) {
+    return crypto2.createHash("sha256").update(envKey, "utf8").digest();
+  }
+  if (!ephemeralFallbackKey) {
+    ephemeralFallbackKey = crypto2.randomBytes(32);
+    if (!warnedMissingKey) {
+      warnedMissingKey = true;
+      console.warn(
+        "[security] ENCRYPTION_KEY is not set. Using an ephemeral in-memory key for this session. Set ENCRYPTION_KEY in .env for persistent encryption across restarts."
+      );
+    }
+  }
+  return ephemeralFallbackKey;
+}
+function encryptSecret(plaintext) {
+  if (!plaintext) return "";
+  if (plaintext.startsWith(PREFIX)) return plaintext;
+  const key = getKey();
+  const iv = crypto2.randomBytes(12);
+  const cipher = crypto2.createCipheriv(ALGORITHM, key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `${PREFIX}${iv.toString("base64url")}.${authTag.toString("base64url")}.${encrypted.toString("base64url")}`;
+}
+function decryptSecret(stored) {
+  if (!stored) return "";
+  if (!stored.startsWith(PREFIX)) {
+    return stored;
+  }
+  try {
+    const body = stored.slice(PREFIX.length);
+    const [ivB64, tagB64, dataB64] = body.split(".");
+    if (!ivB64 || !tagB64 || !dataB64) return "";
+    const key = getKey();
+    const iv = Buffer.from(ivB64, "base64url");
+    const authTag = Buffer.from(tagB64, "base64url");
+    const ciphertext = Buffer.from(dataB64, "base64url");
+    const decipher = crypto2.createDecipheriv(ALGORITHM, key, iv);
+    decipher.setAuthTag(authTag);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return decrypted.toString("utf8");
+  } catch {
+    return "";
+  }
+}
+function maskSecret(value) {
+  if (!value) return "Not set";
+  if (value.startsWith(PREFIX)) {
+    return "Encrypted (AES-256-GCM)";
+  }
+  if (value.length <= 10) return "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
+  return `${value.slice(0, 6)}\u2022\u2022\u2022\u2022\u2022\u2022${value.slice(-4)}`;
+}
+function generateStrongPassword(length = 18) {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_";
+  const bytes = crypto2.randomBytes(length);
+  let out = "";
+  for (let i = 0; i < length; i++) {
+    out += alphabet[bytes[i] % alphabet.length];
+  }
+  return out;
+}
+var BACKUP_PREFIX = "enc:bak:v1:";
+function getBackupKeySource() {
+  if (process.env.BACKUP_ENCRYPTION_KEY?.trim()) return "BACKUP_ENCRYPTION_KEY";
+  if (process.env.ENCRYPTION_KEY?.trim()) return "ENCRYPTION_KEY";
+  return "ephemeral";
+}
+function isBackupEncryptionEnvConfigured() {
+  return getBackupKeySource() !== "ephemeral";
+}
+function getBackupKey(overrideKey) {
+  if (overrideKey && overrideKey.trim().length > 0) {
+    return crypto2.createHash("sha256").update(overrideKey.trim(), "utf8").digest();
+  }
+  const envBackupKey = process.env.BACKUP_ENCRYPTION_KEY?.trim();
+  if (envBackupKey) {
+    return crypto2.createHash("sha256").update(envBackupKey, "utf8").digest();
+  }
+  return getKey();
+}
+function encryptBackupPayload(plaintext, overrideKey) {
+  const key = getBackupKey(overrideKey);
+  const iv = crypto2.randomBytes(12);
+  const cipher = crypto2.createCipheriv(ALGORITHM, key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `${BACKUP_PREFIX}${iv.toString("base64url")}.${authTag.toString("base64url")}.${encrypted.toString("base64url")}`;
+}
+function decryptBackupPayload(envelope, overrideKey) {
+  if (!envelope || !envelope.startsWith(BACKUP_PREFIX)) {
+    throw new Error("Invalid backup envelope format.");
+  }
+  const body = envelope.slice(BACKUP_PREFIX.length);
+  const parts = body.split(".");
+  if (parts.length !== 3) {
+    throw new Error("Corrupted backup envelope structure.");
+  }
+  const [ivB64, tagB64, dataB64] = parts;
+  const key = getBackupKey(overrideKey);
+  const iv = Buffer.from(ivB64, "base64url");
+  const authTag = Buffer.from(tagB64, "base64url");
+  const ciphertext = Buffer.from(dataB64, "base64url");
+  const decipher = crypto2.createDecipheriv(ALGORITHM, key, iv);
+  decipher.setAuthTag(authTag);
+  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  return decrypted.toString("utf8");
+}
+function redactSecrets(input) {
+  if (!input) return "";
+  let out = String(input);
+  const envSecrets = [
+    process.env.ENCRYPTION_KEY,
+    process.env.BACKUP_ENCRYPTION_KEY,
+    process.env.SESSION_SECRET,
+    process.env.ADMIN_PASSWORD,
+    process.env.BACKUP_S3_SECRET_KEY,
+    process.env.BACKUP_S3_ACCESS_KEY
+  ];
+  for (const s of envSecrets) {
+    if (s && s.trim().length >= 6) {
+      out = out.split(s.trim()).join("[REDACTED]");
+    }
+  }
+  out = out.replace(/enc:(?:bak:)?v1:[A-Za-z0-9_.-]+/g, "[ENCRYPTED_BLOB]").replace(/("privateKey"\s*:\s*")[^"]+(")/gi, "$1[REDACTED]$2").replace(/("password"\s*:\s*")[^"]+(")/gi, "$1[REDACTED]$2");
+  return out;
+}
+
+// server/serverProbe.ts
+import fs2 from "node:fs";
+import net from "node:net";
+import os2 from "node:os";
+var prevCpuInfo = os2.cpus();
+function sampleHostCpuPercent() {
+  const current = os2.cpus();
+  let idleDiff = 0;
+  let totalDiff = 0;
+  for (let i = 0; i < Math.min(current.length, prevCpuInfo.length); i++) {
+    const prev = prevCpuInfo[i].times;
+    const curr = current[i].times;
+    const prevTotal = prev.user + prev.nice + prev.sys + prev.idle + prev.irq;
+    const currTotal = curr.user + curr.nice + curr.sys + curr.idle + curr.irq;
+    idleDiff += curr.idle - prev.idle;
+    totalDiff += currTotal - prevTotal;
+  }
+  prevCpuInfo = current;
+  if (totalDiff <= 0) {
+    const load = os2.loadavg()[0] || 0;
+    return Math.min(100, Math.max(0, Number((load / Math.max(1, current.length) * 100).toFixed(1))));
+  }
+  const usage = (totalDiff - idleDiff) / totalDiff * 100;
+  return Math.min(100, Math.max(0, Number(usage.toFixed(1))));
+}
+function getLocalHostMetrics(dataDir) {
+  const totalMem = os2.totalmem();
+  const freeMem = os2.freemem();
+  const usedMem = Math.max(0, totalMem - freeMem);
+  const load = os2.loadavg();
+  let diskPercent = null;
+  if (typeof fs2.statfsSync === "function") {
+    try {
+      const st = fs2.statfsSync(dataDir);
+      const total = Number(st.blocks) * Number(st.bsize);
+      const avail = Number(st.bavail) * Number(st.bsize);
+      if (total > 0) {
+        diskPercent = Number(Math.max(0, Math.min(100, (total - avail) / total * 100)).toFixed(1));
+      }
+    } catch {
+      diskPercent = null;
+    }
+  }
+  return {
+    cpuPercent: sampleHostCpuPercent(),
+    ramPercent: Number((usedMem / Math.max(1, totalMem) * 100).toFixed(1)),
+    ramUsedBytes: usedMem,
+    ramTotalBytes: totalMem,
+    diskPercent,
+    loadAvg1m: Number((load[0] || 0).toFixed(2)),
+    loadAvg5m: Number((load[1] || 0).toFixed(2)),
+    uptimeSeconds: Math.floor(os2.uptime())
+  };
+}
+function isPlaceholderHost(address) {
+  const host = address.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  if (host === "example.com" || host.endsWith(".example.com") || host === "example.org" || host.endsWith(".example.org") || host === "example.net" || host.endsWith(".example.net") || host.endsWith(".invalid")) {
+    return true;
+  }
+  return false;
+}
+function isBlockedMetadataUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return true;
+    const h = parsed.hostname.toLowerCase();
+    if (h === "169.254.169.254" || h === "metadata.google.internal" || h === "metadata.goog") {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+function isLocalAddress(address) {
+  const host = address.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const selfName = os2.hostname().toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "::1" || Boolean(selfName) && host === selfName;
+}
+function probeTcpPort(host, port, timeoutMs = 2500) {
+  const cleanHost = host.trim().replace(/^\[|\]$/g, "");
+  if (!cleanHost || !Number.isFinite(port) || port < 1 || port > 65535) {
+    return Promise.resolve({ reachable: false, latencyMs: null, error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u0430\u0434\u0440\u0435\u0441 \u0438\u043B\u0438 \u043F\u043E\u0440\u0442" });
+  }
+  if (isPlaceholderHost(cleanHost)) {
+    return Promise.resolve({
+      reachable: false,
+      latencyMs: null,
+      error: "\u0423\u043A\u0430\u0437\u0430\u043D \u0442\u0435\u0441\u0442\u043E\u0432\u044B\u0439 \u0434\u043E\u043C\u0435\u043D example.com \u2014 \u0437\u0430\u043C\u0435\u043D\u0438\u0442\u0435 \u043D\u0430 IP/\u0434\u043E\u043C\u0435\u043D \u0432\u0430\u0448\u0435\u0433\u043E VPS"
+    });
+  }
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const socket = new net.Socket();
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(result);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => {
+      finish({ reachable: true, latencyMs: Math.max(1, Date.now() - start) });
+    });
+    socket.once("timeout", () => {
+      finish({ reachable: false, latencyMs: null, error: `\u0422\u0430\u0439\u043C\u0430\u0443\u0442 TCP (${timeoutMs} \u043C\u0441)` });
+    });
+    socket.once("error", (err) => {
+      finish({ reachable: false, latencyMs: null, error: err.message || "TCP \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D" });
+    });
+    try {
+      socket.connect(Math.floor(port), cleanHost);
+    } catch (err) {
+      finish({
+        reachable: false,
+        latencyMs: null,
+        error: err instanceof Error ? err.message : "\u041E\u0448\u0438\u0431\u043A\u0430 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F"
+      });
+    }
+  });
+}
+function finitePercentOrNull(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  if (value < 0 || value > 100) return null;
+  return Number(value.toFixed(1));
+}
+async function probeRemoteAgent(endpointUrl, bearerToken, timeoutMs = 3500) {
+  const cleanBase = endpointUrl.trim().replace(/\/+$/, "");
+  if (!cleanBase) {
+    return {
+      ok: false,
+      cpuPercent: null,
+      ramPercent: null,
+      diskPercent: null,
+      xrayRunning: null,
+      latencyMs: null,
+      error: "Endpoint \u0430\u0433\u0435\u043D\u0442\u0430 \u043D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D"
+    };
+  }
+  if (isBlockedMetadataUrl(cleanBase)) {
+    return {
+      ok: false,
+      cpuPercent: null,
+      ramPercent: null,
+      diskPercent: null,
+      xrayRunning: null,
+      latencyMs: null,
+      error: "\u041D\u0435\u0434\u043E\u043F\u0443\u0441\u0442\u0438\u043C\u044B\u0439 URL \u0430\u0433\u0435\u043D\u0442\u0430"
+    };
+  }
+  let parsedHost = "";
+  try {
+    parsedHost = new URL(cleanBase).hostname;
+  } catch {
+    return {
+      ok: false,
+      cpuPercent: null,
+      ramPercent: null,
+      diskPercent: null,
+      xrayRunning: null,
+      latencyMs: null,
+      error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 URL \u0430\u0433\u0435\u043D\u0442\u0430"
+    };
+  }
+  if (isPlaceholderHost(parsedHost)) {
+    return {
+      ok: false,
+      cpuPercent: null,
+      ramPercent: null,
+      diskPercent: null,
+      xrayRunning: null,
+      latencyMs: null,
+      error: "\u0422\u0435\u0441\u0442\u043E\u0432\u044B\u0439 endpoint example.com \u2014 \u0443\u043A\u0430\u0436\u0438\u0442\u0435 \u0440\u0435\u0430\u043B\u044C\u043D\u044B\u0439 URL \u0430\u0433\u0435\u043D\u0442\u0430 VPS"
+    };
+  }
+  const targetUrl = cleanBase.endsWith("/health") ? cleanBase : `${cleanBase}/health`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const start = Date.now();
+  try {
+    const headers = { Accept: "application/json" };
+    if (bearerToken && bearerToken.trim() && !bearerToken.includes("placeholder")) {
+      headers.Authorization = `Bearer ${bearerToken.trim()}`;
+    }
+    const res = await fetch(targetUrl, {
+      method: "GET",
+      headers,
+      signal: controller.signal
+    });
+    const latencyMs = Math.max(1, Date.now() - start);
+    if (!res.ok) {
+      return {
+        ok: false,
+        cpuPercent: null,
+        ramPercent: null,
+        diskPercent: null,
+        xrayRunning: null,
+        latencyMs,
+        error: `\u0410\u0433\u0435\u043D\u0442 \u043E\u0442\u0432\u0435\u0442\u0438\u043B HTTP ${res.status}`
+      };
+    }
+    const data = await res.json();
+    const cpuPercent = finitePercentOrNull(data.cpuPercent) ?? finitePercentOrNull(data.cpu_percent) ?? finitePercentOrNull(data.cpu);
+    const ramPercent = finitePercentOrNull(data.ramPercent) ?? finitePercentOrNull(data.ram_percent) ?? finitePercentOrNull(data.memoryPercent) ?? finitePercentOrNull(data.ram);
+    const diskPercent = finitePercentOrNull(data.diskPercent) ?? finitePercentOrNull(data.disk_percent) ?? finitePercentOrNull(data.disk);
+    const xrayRunning = typeof data.xrayRunning === "boolean" ? data.xrayRunning : typeof data.xray_running === "boolean" ? data.xray_running : null;
+    return {
+      ok: true,
+      cpuPercent,
+      ramPercent,
+      diskPercent,
+      xrayRunning,
+      latencyMs
+    };
+  } catch (err) {
+    const msg = err instanceof Error && err.name === "AbortError" ? `\u0422\u0430\u0439\u043C\u0430\u0443\u0442 \u0430\u0433\u0435\u043D\u0442\u0430 (${timeoutMs} \u043C\u0441)` : err instanceof Error ? err.message : "\u041E\u0448\u0438\u0431\u043A\u0430 \u0437\u0430\u043F\u0440\u043E\u0441\u0430 \u043A \u0430\u0433\u0435\u043D\u0442\u0443";
+    return {
+      ok: false,
+      cpuPercent: null,
+      ramPercent: null,
+      diskPercent: null,
+      xrayRunning: null,
+      latencyMs: null,
+      error: msg
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// server/store.ts
+var DATA_DIR = path2.resolve(process.cwd(), "data");
+var DB_FILE = path2.join(DATA_DIR, "panel-db.json");
+var SESSIONS_FILE = path2.join(DATA_DIR, "sessions.json");
+var XRAY_CONFIG_PATH = path2.resolve(process.env.XRAY_CONFIG_PATH || path2.join(DATA_DIR, "xray", "config.json"));
+var XRAY_BACKUP_DIR = path2.resolve(process.env.XRAY_BACKUP_DIR || path2.join(DATA_DIR, "xray", "backups"));
+var XRAY_LOG_PATH = path2.resolve(process.env.XRAY_LOG_PATH || path2.join(DATA_DIR, "xray", "access.log"));
+var SESSION_TTL_MS = 1e3 * 60 * 60 * 24 * 7;
+var RATE_LIMIT_WINDOW_MS = 1e3 * 60 * 15;
+var RATE_LIMIT_MAX_ATTEMPTS = 5;
+var failedLoginAttempts = /* @__PURE__ */ new Map();
+var sessions = [];
+var dbState = null;
+var lastDbMtimeMs = 0;
+var lastDbSize = 0;
+function ensureDirs() {
+  fs3.mkdirSync(DATA_DIR, { recursive: true });
+  fs3.mkdirSync(path2.dirname(XRAY_CONFIG_PATH), { recursive: true });
+  fs3.mkdirSync(XRAY_BACKUP_DIR, { recursive: true });
+  fs3.mkdirSync(path2.dirname(XRAY_LOG_PATH), { recursive: true });
+}
+function atomicWriteJson(targetPath, data) {
+  ensureDirs();
+  const dir = path2.dirname(targetPath);
+  const tmpPath = path2.join(dir, `.${path2.basename(targetPath)}.${crypto3.randomBytes(4).toString("hex")}.tmp`);
+  const payload = JSON.stringify(data, null, 2);
+  const fd = fs3.openSync(tmpPath, "w", 384);
+  try {
+    fs3.writeFileSync(fd, payload, "utf8");
+    fs3.fsyncSync(fd);
+  } finally {
+    fs3.closeSync(fd);
+  }
+  fs3.renameSync(tmpPath, targetPath);
+  try {
+    const dirFd = fs3.openSync(dir, "r");
+    try {
+      fs3.fsyncSync(dirFd);
+    } finally {
+      fs3.closeSync(dirFd);
+    }
+  } catch {
+  }
+}
+function recordDbFileStat() {
+  try {
+    const stat = fs3.statSync(DB_FILE);
+    lastDbMtimeMs = stat.mtimeMs;
+    lastDbSize = stat.size;
+  } catch {
+    lastDbMtimeMs = 0;
+    lastDbSize = 0;
+  }
+}
+function getPaths() {
+  return {
+    dataDir: DATA_DIR,
+    configPath: XRAY_CONFIG_PATH,
+    backupDir: XRAY_BACKUP_DIR,
+    logPath: XRAY_LOG_PATH
+  };
+}
+function buildSubscriptionRecord(user, existing) {
+  return {
+    id: existing?.id || crypto3.randomUUID(),
+    userId: user.id,
+    tokenHash: sha256Hex(user.subToken),
+    tokenPreview: `${user.subToken.slice(0, 6)}\u2022\u2022\u2022\u2022${user.subToken.slice(-4)}`,
+    revoked: existing?.revoked ?? false,
+    lastFetchedAt: existing?.lastFetchedAt ?? null,
+    lastUserAgent: existing?.lastUserAgent ?? null,
+    fetchCount: existing?.fetchCount ?? 0,
+    rotatedAt: existing?.rotatedAt ?? null,
+    devices: Array.isArray(existing?.devices) ? existing.devices : []
+  };
+}
+function serverToPanelSettings(srv, base) {
+  return {
+    ...base,
+    serverAddress: srv.address,
+    port: srv.port,
+    sni: srv.sni,
+    serverNames: srv.serverNames,
+    dest: srv.dest,
+    fingerprint: srv.fingerprint,
+    flow: srv.flow,
+    networkType: srv.networkType,
+    publicKey: srv.publicKey,
+    privateKey: decryptSecret(srv.privateKeyEncrypted),
+    shortIds: srv.shortIds,
+    statsApiPort: srv.statsApiPort
+  };
+}
+function serverToSsOptions(srv) {
+  return {
+    enabled: Boolean(srv.ssEnabled),
+    port: srv.ssPort || 8388,
+    cipher: srv.ssCipher || "2022-blake3-aes-256-gcm",
+    serverKey: srv.ssServerKeyEncrypted ? decryptSecret(srv.ssServerKeyEncrypted) : ""
+  };
+}
+function serverToVmessOptions(srv) {
+  return {
+    enabled: Boolean(srv.vmessEnabled),
+    port: srv.vmessPort || 10086,
+    network: srv.vmessNetwork === "tcp" ? "tcp" : "ws",
+    security: srv.vmessSecurity || "auto",
+    path: srv.vmessPath || "/vmess",
+    host: srv.vmessHost || srv.sni || "",
+    tls: Boolean(srv.vmessTls)
+  };
+}
+function serverToTrojanOptions(srv) {
+  return {
+    enabled: Boolean(srv.trojanEnabled),
+    port: srv.trojanPort || 8444,
+    sni: srv.trojanSni || srv.sni || "",
+    allowInsecure: Boolean(srv.trojanAllowInsecure)
+  };
+}
+function serverToSubTarget(srv) {
+  return {
+    id: srv.id,
+    name: srv.name,
+    country: srv.country,
+    address: srv.address,
+    port: srv.port,
+    sni: srv.sni,
+    fingerprint: srv.fingerprint,
+    flow: srv.flow,
+    networkType: srv.networkType,
+    publicKey: srv.publicKey,
+    shortIds: srv.shortIds,
+    ssEnabled: Boolean(srv.ssEnabled),
+    ssPort: srv.ssPort || 8388,
+    ssCipher: srv.ssCipher || "2022-blake3-aes-256-gcm",
+    ssServerKey: srv.ssServerKeyEncrypted ? decryptSecret(srv.ssServerKeyEncrypted) : "",
+    hy2Enabled: Boolean(srv.hy2Enabled),
+    hy2Port: srv.hy2Port || 8443,
+    hy2Sni: srv.hy2Sni || srv.sni,
+    hy2Insecure: Boolean(srv.hy2Insecure),
+    hy2ObfsPassword: srv.hy2ObfsPasswordEncrypted ? decryptSecret(srv.hy2ObfsPasswordEncrypted) : "",
+    vmessEnabled: Boolean(srv.vmessEnabled),
+    vmessPort: srv.vmessPort || 10086,
+    vmessNetwork: srv.vmessNetwork === "tcp" ? "tcp" : "ws",
+    vmessSecurity: srv.vmessSecurity || "auto",
+    vmessPath: srv.vmessPath || "/vmess",
+    vmessHost: srv.vmessHost || srv.sni || "",
+    vmessTls: Boolean(srv.vmessTls),
+    trojanEnabled: Boolean(srv.trojanEnabled),
+    trojanPort: srv.trojanPort || 8444,
+    trojanSni: srv.trojanSni || srv.sni || "",
+    trojanAllowInsecure: Boolean(srv.trojanAllowInsecure)
+  };
+}
+function createInitialState() {
+  const now = /* @__PURE__ */ new Date();
+  const nowIso = now.toISOString();
+  const keypair = generateRealityKeypair();
+  const shortId = generateShortId(8);
+  const settings = {
+    serverAddress: "",
+    port: 443,
+    sni: "www.microsoft.com",
+    serverNames: ["www.microsoft.com"],
+    dest: "www.microsoft.com:443",
+    fingerprint: "chrome",
+    flow: "xtls-rprx-vision",
+    networkType: "tcp",
+    publicKey: keypair.publicKey,
+    privateKey: keypair.privateKey,
+    shortIds: [shortId],
+    statsApiPort: 10085,
+    statsIntervalSeconds: Number(process.env.STATS_INTERVAL_SECONDS || 180),
+    panelPublicUrl: process.env.PANEL_PUBLIC_URL?.trim() || "",
+    xrayLogLevel: "warning",
+    subProfileTitle: "Xray Reality VPN",
+    subUpdateIntervalHours: 6,
+    subSupportUrl: "",
+    subWebPageUrl: "",
+    subAnnounceText: "",
+    happRoutingPreset: "balanced-ru",
+    happEnableFragment: true,
+    subRemarkTemplate: "",
+    routing: defaultRoutingSettings(),
+    warp: defaultWarpSettings()
+  };
+  const ownerAdmin = {
+    id: "adm-owner",
+    username: process.env.ADMIN_USERNAME?.trim() || "admin",
+    passwordHash: null,
+    passwordSalt: null,
+    role: "owner",
+    enabled: true,
+    mustChangePassword: false,
+    canManageAllUsers: true,
+    maxUsers: null,
+    maxTotalTrafficGb: null,
+    allowedServerIds: [],
+    allowedProtocols: ["vless-reality", "vmess", "trojan", "shadowsocks", "hysteria2"],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    lastLoginAt: null
+  };
+  return {
+    schemaVersion: 5,
+    admin: {
+      username: ownerAdmin.username,
+      passwordHash: null,
+      passwordSalt: null,
+      updatedAt: null
+    },
+    admins: [ownerAdmin],
+    servers: [],
+    squads: [],
+    settings,
+    users: [],
+    userServerTraffic: {},
+    subscriptions: [],
+    appliedConfigJson: "",
+    appliedConfigByServer: {},
+    lastAppliedAt: null,
+    lastAppliedByServer: {},
+    statsLastSyncedAt: nowIso,
+    backups: [],
+    fullBackups: [],
+    audits: [
+      {
+        id: crypto3.randomUUID(),
+        timestamp: nowIso,
+        actor: "system",
+        actorAdminId: null,
+        actorRole: "system",
+        action: "panel.initialized",
+        target: "xray-panel",
+        objectType: "system",
+        objectId: "bootstrap",
+        detail: "Clean database initialized without demo servers or clients",
+        ip: "127.0.0.1",
+        outcome: "success"
+      }
+    ],
+    trafficSeries: [],
+    logs: []
+  };
+}
+function migrateLegacyDb(state) {
+  let dirty = false;
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  if (!Array.isArray(state.admins) || state.admins.length === 0) {
+    state.admins = [
+      {
+        id: "adm-owner",
+        username: state.admin?.username || process.env.ADMIN_USERNAME?.trim() || "admin",
+        passwordHash: state.admin?.passwordHash || null,
+        passwordSalt: state.admin?.passwordSalt || null,
+        role: "owner",
+        enabled: true,
+        mustChangePassword: false,
+        canManageAllUsers: true,
+        maxUsers: null,
+        maxTotalTrafficGb: null,
+        allowedServerIds: [],
+        allowedProtocols: ["vless-reality", "vmess", "trojan", "shadowsocks", "hysteria2"],
+        createdAt: state.admin?.updatedAt || nowIso,
+        updatedAt: nowIso,
+        lastLoginAt: null
+      }
+    ];
+    dirty = true;
+  }
+  const owner = state.admins.find((a) => a.role === "owner") || state.admins[0];
+  if (!Array.isArray(state.servers)) {
+    state.servers = [];
+    dirty = true;
+  } else if (state.servers.length > 0) {
+    for (const srv of state.servers) {
+      if (srv.privateKeyEncrypted && !srv.privateKeyEncrypted.startsWith("enc:v1:")) {
+        srv.privateKeyEncrypted = encryptSecret(srv.privateKeyEncrypted);
+        dirty = true;
+      }
+      if (srv.credentialsEncrypted && !srv.credentialsEncrypted.startsWith("enc:v1:")) {
+        srv.credentialsEncrypted = encryptSecret(srv.credentialsEncrypted);
+        dirty = true;
+      }
+      if (srv.ssEnabled === void 0) {
+        srv.ssEnabled = true;
+        dirty = true;
+      }
+      if (!srv.ssPort) {
+        srv.ssPort = 8388;
+        dirty = true;
+      }
+      if (!srv.ssCipher) {
+        srv.ssCipher = "2022-blake3-aes-256-gcm";
+        dirty = true;
+      }
+      if (!srv.ssServerKeyEncrypted) {
+        srv.ssServerKeyEncrypted = encryptSecret(generateShadowsocks2022Key(srv.ssCipher));
+        dirty = true;
+      }
+      if (srv.hy2Enabled === void 0) {
+        srv.hy2Enabled = true;
+        dirty = true;
+      }
+      if (!srv.hy2Port) {
+        srv.hy2Port = 8443;
+        dirty = true;
+      }
+      if (!srv.hy2Sni) {
+        srv.hy2Sni = srv.sni || "www.microsoft.com";
+        dirty = true;
+      }
+      if (srv.hy2Insecure === void 0) {
+        srv.hy2Insecure = false;
+        dirty = true;
+      }
+      if (!srv.hy2ObfsPasswordEncrypted) {
+        srv.hy2ObfsPasswordEncrypted = encryptSecret(generateHysteriaPassword(18));
+        dirty = true;
+      }
+      if (srv.vmessEnabled === void 0) {
+        srv.vmessEnabled = false;
+        dirty = true;
+      }
+      if (!srv.vmessPort) {
+        srv.vmessPort = 10086;
+        dirty = true;
+      }
+      if (!srv.vmessNetwork) {
+        srv.vmessNetwork = "ws";
+        dirty = true;
+      }
+      if (!srv.vmessSecurity) {
+        srv.vmessSecurity = "auto";
+        dirty = true;
+      }
+      if (!srv.vmessPath) {
+        srv.vmessPath = "/vmess";
+        dirty = true;
+      }
+      if (srv.vmessHost === void 0) {
+        srv.vmessHost = srv.sni || "";
+        dirty = true;
+      }
+      if (srv.vmessTls === void 0) {
+        srv.vmessTls = false;
+        dirty = true;
+      }
+      if (srv.trojanEnabled === void 0) {
+        srv.trojanEnabled = false;
+        dirty = true;
+      }
+      if (!srv.trojanPort) {
+        srv.trojanPort = 8444;
+        dirty = true;
+      }
+      if (srv.trojanSni === void 0) {
+        srv.trojanSni = srv.sni || "";
+        dirty = true;
+      }
+      if (srv.trojanAllowInsecure === void 0) {
+        srv.trojanAllowInsecure = false;
+        dirty = true;
+      }
+      if (!srv.shareTrojanPassword) {
+        srv.shareTrojanPassword = generateTrojanPassword(20);
+        dirty = true;
+      }
+      if (!srv.shareToken) {
+        srv.shareToken = crypto3.randomBytes(18).toString("base64url");
+        dirty = true;
+      }
+      if (srv.shareEnabled === void 0) {
+        srv.shareEnabled = true;
+        dirty = true;
+      }
+      if (!srv.shareUuid) {
+        srv.shareUuid = crypto3.randomUUID();
+        dirty = true;
+      }
+      if (!srv.shareSsPassword) {
+        srv.shareSsPassword = generateShadowsocks2022Key(srv.ssCipher || "2022-blake3-aes-256-gcm");
+        dirty = true;
+      }
+      if (!srv.shareHy2Password) {
+        srv.shareHy2Password = generateHysteriaPassword(18);
+        dirty = true;
+      }
+      if (!srv.metricsSource) {
+        srv.metricsSource = srv.isPrimary ? "local_host" : "unavailable";
+        if (!srv.isPrimary && isPlaceholderHost(srv.address)) {
+          srv.cpuPercent = null;
+          srv.ramPercent = null;
+          srv.diskPercent = null;
+        }
+        dirty = true;
+      }
+      if (srv.latencyMs === void 0) {
+        srv.latencyMs = null;
+        dirty = true;
+      }
+      if (srv.lastProbeError === void 0) {
+        srv.lastProbeError = null;
+        dirty = true;
+      }
+      if (srv.diskPercent === void 0) {
+        srv.diskPercent = null;
+        dirty = true;
+      }
+      if (srv.tlsCertExpiresAt === void 0) {
+        srv.tlsCertExpiresAt = new Date(Date.now() + (srv.isPrimary ? 64 : 45) * 86400 * 1e3).toISOString();
+        dirty = true;
+      }
+      if (srv.realityKeyRotatedAt === void 0) {
+        srv.realityKeyRotatedAt = nowIso;
+        dirty = true;
+      }
+      if (srv.realityKeyExpiresAt === void 0) {
+        srv.realityKeyExpiresAt = new Date(Date.now() + (srv.isPrimary ? 72 : 58) * 86400 * 1e3).toISOString();
+        dirty = true;
+      }
+    }
+  }
+  if (!state.settings.subProfileTitle) {
+    state.settings.subProfileTitle = "Xray Reality VPN";
+    dirty = true;
+  }
+  if (!state.settings.subUpdateIntervalHours) {
+    state.settings.subUpdateIntervalHours = 6;
+    dirty = true;
+  }
+  if (state.settings.subSupportUrl === void 0) {
+    state.settings.subSupportUrl = "";
+    dirty = true;
+  }
+  if (state.settings.subWebPageUrl === void 0) {
+    state.settings.subWebPageUrl = "";
+    dirty = true;
+  }
+  if (state.settings.subAnnounceText === void 0) {
+    state.settings.subAnnounceText = "";
+    dirty = true;
+  }
+  if (!state.settings.happRoutingPreset) {
+    state.settings.happRoutingPreset = "balanced-ru";
+    dirty = true;
+  }
+  if (state.settings.happEnableFragment === void 0) {
+    state.settings.happEnableFragment = true;
+    dirty = true;
+  }
+  if (state.settings.subRemarkTemplate === void 0) {
+    state.settings.subRemarkTemplate = "";
+    dirty = true;
+  }
+  if (!state.settings.routing) {
+    state.settings.routing = defaultRoutingSettings();
+    dirty = true;
+  }
+  if (!state.settings.warp) {
+    state.settings.warp = defaultWarpSettings();
+    dirty = true;
+  }
+  if (!Array.isArray(state.squads)) {
+    state.squads = [];
+    dirty = true;
+  }
+  const primaryServer = state.servers.find((s) => s.isPrimary) || state.servers[0];
+  for (const user of state.users) {
+    if (!user.ownerAdminId) {
+      user.ownerAdminId = owner.id;
+      dirty = true;
+    }
+    if (!Array.isArray(user.allowedServerIds)) {
+      user.allowedServerIds = primaryServer ? [primaryServer.id] : [];
+      dirty = true;
+    }
+    if (!user.protocol) {
+      user.protocol = "vless-reality";
+      dirty = true;
+    }
+    if (!user.ssPassword) {
+      user.ssPassword = generateShadowsocks2022Key("2022-blake3-aes-256-gcm");
+      dirty = true;
+    }
+    if (!user.hy2Password) {
+      user.hy2Password = generateHysteriaPassword(18);
+      dirty = true;
+    }
+    if (!user.trojanPassword) {
+      user.trojanPassword = generateTrojanPassword(20);
+      dirty = true;
+    }
+    if (!user.trafficResetStrategy) {
+      user.trafficResetStrategy = "no_reset";
+      dirty = true;
+    }
+    if (user.lastTrafficResetAt === void 0) {
+      user.lastTrafficResetAt = null;
+      dirty = true;
+    }
+    if (!Array.isArray(user.squadIds)) {
+      user.squadIds = [];
+      dirty = true;
+    }
+    if (user.maxDevices === void 0) {
+      user.maxDevices = null;
+      dirty = true;
+    }
+    if (user.onHold === void 0) {
+      user.onHold = false;
+      dirty = true;
+    }
+    if (user.onHoldDays === void 0) {
+      user.onHoldDays = null;
+      dirty = true;
+    }
+  }
+  if (!state.userServerTraffic || typeof state.userServerTraffic !== "object") {
+    state.userServerTraffic = {};
+    if (primaryServer) {
+      for (const user of state.users) {
+        const sid = user.allowedServerIds[0] || primaryServer.id;
+        state.userServerTraffic[`${user.id}:${sid}`] = {
+          uploadBytes: user.uploadBytes,
+          downloadBytes: user.downloadBytes,
+          updatedAt: nowIso
+        };
+      }
+    }
+    dirty = true;
+  }
+  if (!Array.isArray(state.subscriptions)) {
+    state.subscriptions = [];
+    dirty = true;
+  }
+  for (const user of state.users) {
+    if (!state.subscriptions.some((s) => s.userId === user.id)) {
+      state.subscriptions.push(buildSubscriptionRecord(user));
+      dirty = true;
+    }
+  }
+  for (const sub of state.subscriptions) {
+    if (!Array.isArray(sub.devices)) {
+      sub.devices = [];
+      dirty = true;
+    }
+  }
+  if (!state.appliedConfigByServer || typeof state.appliedConfigByServer !== "object") {
+    state.appliedConfigByServer = {};
+    if (primaryServer && state.appliedConfigJson) {
+      state.appliedConfigByServer[primaryServer.id] = state.appliedConfigJson;
+    }
+    dirty = true;
+  }
+  if (!state.lastAppliedByServer || typeof state.lastAppliedByServer !== "object") {
+    state.lastAppliedByServer = {};
+    if (primaryServer && state.lastAppliedAt) {
+      state.lastAppliedByServer[primaryServer.id] = state.lastAppliedAt;
+    }
+    dirty = true;
+  }
+  if (!Array.isArray(state.fullBackups)) {
+    state.fullBackups = [];
+    dirty = true;
+  }
+  if (state.schemaVersion !== 4) {
+    state.schemaVersion = 4;
+    dirty = true;
+  }
+  return dirty;
+}
+function loadDb() {
+  ensureDirs();
+  if (dbState) {
+    if (fs3.existsSync(DB_FILE)) {
+      try {
+        const stat = fs3.statSync(DB_FILE);
+        if (stat.mtimeMs !== lastDbMtimeMs || stat.size !== lastDbSize) {
+          const parsed = JSON.parse(fs3.readFileSync(DB_FILE, "utf8"));
+          const migrated = migrateLegacyDb(parsed);
+          dbState = parsed;
+          lastDbMtimeMs = stat.mtimeMs;
+          lastDbSize = stat.size;
+          if (migrated) saveDb();
+          loadSessions();
+        }
+      } catch {
+      }
+    }
+    return dbState;
+  }
+  if (fs3.existsSync(DB_FILE)) {
+    try {
+      const parsed = JSON.parse(fs3.readFileSync(DB_FILE, "utf8"));
+      const migrated = migrateLegacyDb(parsed);
+      dbState = parsed;
+      recordDbFileStat();
+      if (migrated) saveDb();
+    } catch {
+      try {
+        const backupPath = path2.join(DATA_DIR, `panel-db.corrupt.${Date.now()}.json`);
+        fs3.copyFileSync(DB_FILE, backupPath);
+      } catch {
+      }
+      dbState = createInitialState();
+      saveDb();
+    }
+  } else {
+    dbState = createInitialState();
+    saveDb();
+    fs3.writeFileSync(XRAY_CONFIG_PATH, dbState.appliedConfigJson || "{}", { mode: 384 });
+    fs3.writeFileSync(
+      path2.join(XRAY_BACKUP_DIR, `${dbState.backups[0].id}.json`),
+      dbState.backups[0].configJson,
+      { mode: 384 }
+    );
+  }
+  loadSessions();
+  return dbState;
+}
+function saveDb() {
+  if (!dbState) return;
+  atomicWriteJson(DB_FILE, dbState);
+  recordDbFileStat();
+}
+function replaceDbStateForRestore(restored, preserve) {
+  const cloned = JSON.parse(JSON.stringify(restored));
+  cloned.fullBackups = preserve.fullBackups;
+  migrateLegacyDb(cloned);
+  dbState = cloned;
+  saveDb();
+  return cloned;
+}
+function loadSessions() {
+  if (fs3.existsSync(SESSIONS_FILE)) {
+    try {
+      const parsed = JSON.parse(fs3.readFileSync(SESSIONS_FILE, "utf8"));
+      const now = Date.now();
+      const db = loadDb();
+      const validAdminById = new Map(db.admins.filter((a) => a.enabled).map((a) => [a.id, a]));
+      const beforeLen = Array.isArray(parsed) ? parsed.length : 0;
+      sessions = Array.isArray(parsed) ? parsed.filter(
+        (s) => typeof s.tokenHash === "string" && typeof s.expiresAt === "number" && s.expiresAt > now && typeof s.adminId === "string" && validAdminById.has(s.adminId)
+      ).map((s) => {
+        const admin = validAdminById.get(s.adminId);
+        return {
+          tokenHash: s.tokenHash,
+          adminId: admin.id,
+          username: admin.username,
+          role: admin.role,
+          createdAt: s.createdAt || now,
+          expiresAt: s.expiresAt,
+          ip: s.ip || "unknown"
+        };
+      }) : [];
+      if (sessions.length !== beforeLen) {
+        saveSessions();
+      }
+    } catch {
+      sessions = [];
+    }
+  }
+}
+function saveSessions() {
+  atomicWriteJson(SESSIONS_FILE, sessions);
+}
+function hashPassword(password, saltHex) {
+  const salt = saltHex || crypto3.randomBytes(16).toString("hex");
+  const derived = crypto3.scryptSync(password, salt, 64).toString("hex");
+  return { hash: derived, salt };
+}
+function verifyPassword(password, storedHash, storedSalt) {
+  const derived = crypto3.scryptSync(password, storedSalt, 64);
+  const expected = Buffer.from(storedHash, "hex");
+  if (derived.length !== expected.length) return false;
+  return crypto3.timingSafeEqual(derived, expected);
+}
+function isEnvPasswordConfigured() {
+  return Boolean(process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim().length > 0);
+}
+function getOwnerAdmin() {
+  const db = loadDb();
+  return db.admins.find((a) => a.role === "owner") || db.admins[0];
+}
+function getAdminById(id) {
+  const db = loadDb();
+  return db.admins.find((a) => a.id === id);
+}
+function getAdminByUsername(username) {
+  const db = loadDb();
+  const target = username.trim().toLowerCase();
+  return db.admins.find((a) => a.username.toLowerCase() === target);
+}
+function getAdminUsername() {
+  const owner = getOwnerAdmin();
+  return process.env.ADMIN_USERNAME?.trim() || owner.username || "admin";
+}
+function needsAdminSetup() {
+  if (isEnvPasswordConfigured()) return false;
+  const owner = getOwnerAdmin();
+  return !owner.passwordHash || !owner.passwordSalt;
+}
+function authenticateAdmin(usernameInput, password) {
+  const db = loadDb();
+  const owner = getOwnerAdmin();
+  const targetName = usernameInput?.trim() || owner.username;
+  const envPass = process.env.ADMIN_PASSWORD?.trim();
+  if (envPass && targetName.toLowerCase() === (process.env.ADMIN_USERNAME?.trim() || owner.username).toLowerCase()) {
+    if (!owner.enabled) return null;
+    const a = crypto3.createHash("sha256").update(password).digest();
+    const b = crypto3.createHash("sha256").update(envPass).digest();
+    if (crypto3.timingSafeEqual(a, b)) {
+      return owner;
+    }
+    return null;
+  }
+  const candidate = db.admins.find((a) => a.username.toLowerCase() === targetName.toLowerCase());
+  if (!candidate || !candidate.enabled || !candidate.passwordHash || !candidate.passwordSalt) {
+    return null;
+  }
+  if (!verifyPassword(password, candidate.passwordHash, candidate.passwordSalt)) {
+    return null;
+  }
+  return candidate;
+}
+function toSafeAdmin(admin) {
+  const db = loadDb();
+  const owned = db.users.filter((u) => u.ownerAdminId === admin.id);
+  const totalTrafficBytes = owned.reduce((acc, u) => acc + u.uploadBytes + u.downloadBytes, 0);
+  return {
+    id: admin.id,
+    username: admin.username,
+    role: admin.role,
+    enabled: admin.enabled,
+    mustChangePassword: admin.mustChangePassword,
+    canManageAllUsers: admin.role === "owner" ? true : admin.canManageAllUsers,
+    limits: {
+      maxUsers: admin.role === "owner" ? null : admin.maxUsers,
+      maxTotalTrafficGb: admin.role === "owner" ? null : admin.maxTotalTrafficGb,
+      allowedServerIds: admin.role === "owner" ? db.servers.map((s) => s.id) : admin.allowedServerIds,
+      allowedProtocols: admin.role === "owner" ? ["vless-reality", "vmess", "trojan", "shadowsocks", "hysteria2"] : admin.allowedProtocols
+    },
+    createdAt: admin.createdAt,
+    updatedAt: admin.updatedAt,
+    lastLoginAt: admin.lastLoginAt,
+    userCount: owned.length,
+    totalTrafficBytes
+  };
+}
+function getServerShareClient(srv) {
+  const safeName = srv.name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || srv.id;
+  return {
+    id: `share-${srv.id}`,
+    name: `node-${safeName}`,
+    uuid: srv.shareUuid,
+    subToken: srv.shareToken,
+    enabled: Boolean(srv.enabled && srv.shareEnabled),
+    trafficLimitGb: null,
+    uploadBytes: 0,
+    downloadBytes: 0,
+    expiresAt: null,
+    notes: `Auto share subscription client for server ${srv.name}`,
+    ownerAdminId: "system",
+    allowedServerIds: [srv.id],
+    protocol: "vless-reality",
+    ssPassword: srv.shareSsPassword,
+    hy2Password: srv.shareHy2Password,
+    trojanPassword: srv.shareTrojanPassword || "",
+    maxDevices: null,
+    onHold: false,
+    onHoldDays: null,
+    createdAt: srv.createdAt,
+    updatedAt: srv.updatedAt,
+    lastSeenAt: null,
+    disabledReason: null
+  };
+}
+function rotateServerShareCredentials(srv) {
+  srv.shareToken = crypto3.randomBytes(18).toString("base64url");
+  srv.shareUuid = crypto3.randomUUID();
+  srv.shareSsPassword = generateShadowsocks2022Key(srv.ssCipher || "2022-blake3-aes-256-gcm");
+  srv.shareHy2Password = generateHysteriaPassword(18);
+  srv.shareTrojanPassword = generateTrojanPassword(20);
+  srv.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveDb();
+  return srv;
+}
+function toSafeServer(srv, baseUrl = "") {
+  const db = loadDb();
+  const now = /* @__PURE__ */ new Date();
+  const activeUserCount = db.users.filter(
+    (u) => u.allowedServerIds.includes(srv.id) && isUserEligibleForConfig(u, now)
+  ).length;
+  const cleanBase = baseUrl.replace(/\/+$/, "");
+  const sharePreview = srv.shareToken ? `${srv.shareToken.slice(0, 6)}\u2022\u2022\u2022\u2022${srv.shareToken.slice(-4)}` : "";
+  return {
+    id: srv.id,
+    name: srv.name,
+    address: srv.address,
+    country: srv.country,
+    port: srv.port,
+    endpointUrl: srv.endpointUrl,
+    hasCredentials: Boolean(srv.credentialsEncrypted),
+    sni: srv.sni,
+    serverNames: srv.serverNames,
+    dest: srv.dest,
+    fingerprint: srv.fingerprint,
+    flow: srv.flow,
+    networkType: srv.networkType,
+    publicKey: srv.publicKey,
+    hasPrivateKey: Boolean(srv.privateKeyEncrypted),
+    privateKeyPreview: maskSecret(srv.privateKeyEncrypted),
+    shortIds: srv.shortIds,
+    statsApiPort: srv.statsApiPort,
+    maxUsers: srv.maxUsers,
+    maxMonthlyTrafficGb: srv.maxMonthlyTrafficGb,
+    monthlyUsedBytes: srv.monthlyUsedBytes,
+    enabled: srv.enabled,
+    isPrimary: srv.isPrimary,
+    healthStatus: srv.healthStatus,
+    xrayRunning: srv.xrayRunning,
+    configValid: srv.configValid,
+    cpuPercent: typeof srv.cpuPercent === "number" && Number.isFinite(srv.cpuPercent) ? srv.cpuPercent : null,
+    ramPercent: typeof srv.ramPercent === "number" && Number.isFinite(srv.ramPercent) ? srv.ramPercent : null,
+    metricsSource: srv.metricsSource || (srv.isPrimary ? "local_host" : "unavailable"),
+    latencyMs: typeof srv.latencyMs === "number" && Number.isFinite(srv.latencyMs) ? srv.latencyMs : null,
+    lastProbeError: srv.lastProbeError ?? null,
+    lastCheckedAt: srv.lastCheckedAt,
+    lastSyncedAt: srv.lastSyncedAt,
+    activeUserCount,
+    ssEnabled: Boolean(srv.ssEnabled),
+    ssPort: srv.ssPort || 8388,
+    ssCipher: srv.ssCipher || "2022-blake3-aes-256-gcm",
+    hasSsServerKey: Boolean(srv.ssServerKeyEncrypted),
+    hy2Enabled: Boolean(srv.hy2Enabled),
+    hy2Port: srv.hy2Port || 8443,
+    hy2Sni: srv.hy2Sni || srv.sni,
+    hy2Insecure: Boolean(srv.hy2Insecure),
+    hasHy2ObfsPassword: Boolean(srv.hy2ObfsPasswordEncrypted),
+    vmessEnabled: Boolean(srv.vmessEnabled),
+    vmessPort: srv.vmessPort || 10086,
+    vmessNetwork: srv.vmessNetwork === "tcp" ? "tcp" : "ws",
+    vmessSecurity: srv.vmessSecurity || "auto",
+    vmessPath: srv.vmessPath || "/vmess",
+    vmessHost: srv.vmessHost || srv.sni || "",
+    vmessTls: Boolean(srv.vmessTls),
+    trojanEnabled: Boolean(srv.trojanEnabled),
+    trojanPort: srv.trojanPort || 8444,
+    trojanSni: srv.trojanSni || srv.sni || "",
+    trojanAllowInsecure: Boolean(srv.trojanAllowInsecure),
+    shareEnabled: srv.shareEnabled !== false,
+    shareTokenPreview: sharePreview,
+    subscriptionUrl: cleanBase && srv.shareToken ? `${cleanBase}/api/sub/server/${srv.shareToken}` : `/api/sub/server/${srv.shareToken}`,
+    subPageUrl: cleanBase && srv.shareToken ? `${cleanBase}/sub/server/${srv.shareToken}` : `/sub/server/${srv.shareToken}`,
+    diskPercent: typeof srv.diskPercent === "number" && Number.isFinite(srv.diskPercent) ? srv.diskPercent : null,
+    tlsCertExpiresAt: srv.tlsCertExpiresAt ?? null,
+    realityKeyRotatedAt: srv.realityKeyRotatedAt ?? null,
+    realityKeyExpiresAt: srv.realityKeyExpiresAt ?? null,
+    createdAt: srv.createdAt,
+    updatedAt: srv.updatedAt
+  };
+}
+function getOrCreateSubscription(user) {
+  const db = loadDb();
+  let sub = db.subscriptions.find((s) => s.userId === user.id);
+  if (!sub) {
+    sub = buildSubscriptionRecord(user);
+    db.subscriptions.push(sub);
+    saveDb();
+  }
+  return sub;
+}
+function toSubscriptionInfo(sub, user, baseUrl) {
+  const db = loadDb();
+  const owner = db.admins.find((a) => a.id === user.ownerAdminId);
+  const serverCount = db.servers.filter(
+    (s) => s.enabled && user.allowedServerIds.includes(s.id)
+  ).length;
+  return {
+    id: sub.id,
+    userId: user.id,
+    userName: user.name,
+    ownerAdminId: user.ownerAdminId,
+    ownerUsername: owner?.username || "admin",
+    userStatus: !user.enabled ? isUserOverLimit(user) ? "over_limit" : isUserExpired(user) ? "expired" : "disabled" : isUserOverLimit(user) ? "over_limit" : isUserExpired(user) ? "expired" : "active",
+    serverCount,
+    maxDevices: user.maxDevices ?? null,
+    deviceCount: Array.isArray(sub.devices) ? sub.devices.length : 0,
+    devices: Array.isArray(sub.devices) ? [...sub.devices].sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt)) : [],
+    tokenPreview: sub.tokenPreview,
+    subscriptionUrl: `${baseUrl.replace(/\/+$/, "")}/api/sub/${user.subToken}`,
+    revoked: sub.revoked,
+    lastFetchedAt: sub.lastFetchedAt,
+    lastUserAgent: sub.lastUserAgent,
+    fetchCount: sub.fetchCount,
+    rotatedAt: sub.rotatedAt
+  };
+}
+function rotateUserSubscriptionToken(user) {
+  const db = loadDb();
+  user.subToken = crypto3.randomBytes(18).toString("base64url");
+  user.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const idx = db.subscriptions.findIndex((s) => s.userId === user.id);
+  const nextSub = {
+    id: idx >= 0 ? db.subscriptions[idx].id : crypto3.randomUUID(),
+    userId: user.id,
+    tokenHash: sha256Hex(user.subToken),
+    tokenPreview: `${user.subToken.slice(0, 6)}\u2022\u2022\u2022\u2022${user.subToken.slice(-4)}`,
+    revoked: false,
+    lastFetchedAt: null,
+    lastUserAgent: null,
+    fetchCount: 0,
+    rotatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    devices: []
+  };
+  if (idx >= 0) db.subscriptions[idx] = nextSub;
+  else db.subscriptions.push(nextSub);
+  saveDb();
+  return nextSub;
+}
+function revokeUserSubscriptionToken(user) {
+  const db = loadDb();
+  const sub = getOrCreateSubscription(user);
+  sub.revoked = true;
+  sub.rotatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  sub.devices = [];
+  user.subToken = crypto3.randomBytes(18).toString("base64url");
+  sub.tokenHash = sha256Hex(user.subToken);
+  sub.tokenPreview = "Revoked";
+  user.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveDb();
+  return sub;
+}
+function removeSubscriptionDevice(user, deviceId) {
+  const sub = getOrCreateSubscription(user);
+  if (!Array.isArray(sub.devices)) sub.devices = [];
+  const before = sub.devices.length;
+  sub.devices = sub.devices.filter((d) => d.id !== deviceId);
+  const removed = sub.devices.length < before;
+  if (removed) saveDb();
+  return { removed, sub };
+}
+function resetSubscriptionDevices(user) {
+  const sub = getOrCreateSubscription(user);
+  const clearedCount = Array.isArray(sub.devices) ? sub.devices.length : 0;
+  sub.devices = [];
+  saveDb();
+  return { clearedCount, sub };
+}
+function checkLoginRateLimit(ip) {
+  const now = Date.now();
+  const attempts = (failedLoginAttempts.get(ip) || []).filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
+  failedLoginAttempts.set(ip, attempts);
+  if (attempts.length >= RATE_LIMIT_MAX_ATTEMPTS) {
+    const oldest = attempts[0];
+    const retryAfterSeconds = Math.max(1, Math.ceil((RATE_LIMIT_WINDOW_MS - (now - oldest)) / 1e3));
+    return { allowed: false, retryAfterSeconds };
+  }
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+function recordFailedLogin(ip) {
+  const now = Date.now();
+  const attempts = (failedLoginAttempts.get(ip) || []).filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
+  attempts.push(now);
+  failedLoginAttempts.set(ip, attempts);
+}
+function clearFailedLogins(ip) {
+  failedLoginAttempts.delete(ip);
+}
+function createSession(admin, ip) {
+  const token = crypto3.randomBytes(32).toString("base64url");
+  const tokenHash = sha256Hex(token);
+  const now = Date.now();
+  sessions = sessions.filter((s) => s.expiresAt > now);
+  sessions.push({
+    tokenHash,
+    adminId: admin.id,
+    username: admin.username,
+    role: admin.role,
+    createdAt: now,
+    expiresAt: now + SESSION_TTL_MS,
+    ip
+  });
+  admin.lastLoginAt = new Date(now).toISOString();
+  saveDb();
+  saveSessions();
+  return { token, maxAgeSeconds: Math.floor(SESSION_TTL_MS / 1e3) };
+}
+function verifySession(token) {
+  if (!token) return null;
+  const tokenHash = sha256Hex(token);
+  const now = Date.now();
+  const found = sessions.find((s) => s.tokenHash === tokenHash && s.expiresAt > now);
+  if (!found) return null;
+  const admin = getAdminById(found.adminId);
+  if (!admin || !admin.enabled) return null;
+  return found;
+}
+function revokeSession(token) {
+  if (!token) return;
+  const tokenHash = sha256Hex(token);
+  sessions = sessions.filter((s) => s.tokenHash !== tokenHash);
+  saveSessions();
+}
+function revokeAllSessionsForAdmin(adminId, exceptToken) {
+  const exceptHash = exceptToken ? sha256Hex(exceptToken) : null;
+  sessions = sessions.filter((s) => s.adminId !== adminId || exceptHash !== null && s.tokenHash === exceptHash);
+  saveSessions();
+}
+function addAudit(entry) {
+  const db = loadDb();
+  db.audits.unshift({
+    id: crypto3.randomUUID(),
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    ...entry,
+    detail: redactSecrets(entry.detail)
+  });
+  if (db.audits.length > 1e3) {
+    db.audits = db.audits.slice(0, 1e3);
+  }
+  saveDb();
+}
+function appendLog(level, source, message) {
+  const db = loadDb();
+  db.logs.push({
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    level,
+    source: redactSecrets(source),
+    message: redactSecrets(message)
+  });
+  if (db.logs.length > 1e3) {
+    db.logs = db.logs.slice(db.logs.length - 1e3);
+  }
+  saveDb();
+}
+function writeBackupFile(backup) {
+  ensureDirs();
+  const safeId = backup.id.replace(/[^a-zA-Z0-9_-]/g, "");
+  const target = path2.resolve(XRAY_BACKUP_DIR, `${safeId}.json`);
+  if (!target.startsWith(XRAY_BACKUP_DIR + path2.sep)) {
+    throw new Error("Invalid backup path");
+  }
+  fs3.writeFileSync(target, backup.configJson, { mode: 384 });
+}
+function writeAppliedConfigFile(configJson) {
+  ensureDirs();
+  const tmpPath = `${XRAY_CONFIG_PATH}.tmp`;
+  fs3.writeFileSync(tmpPath, configJson, { mode: 384 });
+  fs3.renameSync(tmpPath, XRAY_CONFIG_PATH);
+}
+async function runServerHealthCheck(server) {
+  const db = loadDb();
+  const now = /* @__PURE__ */ new Date();
+  const eligibleUsers = db.users.filter(
+    (u) => u.allowedServerIds.includes(server.id) && isUserEligibleForConfig(u, now)
+  );
+  const configUsers = server.shareEnabled ? [...eligibleUsers, getServerShareClient(server)] : eligibleUsers;
+  const cfg = buildXrayConfig(
+    configUsers,
+    serverToPanelSettings(server, db.settings),
+    now,
+    serverToSsOptions(server),
+    serverToVmessOptions(server),
+    serverToTrojanOptions(server)
+  );
+  const validation = validateXrayConfig(cfg);
+  server.configValid = validation.valid;
+  server.lastCheckedAt = now.toISOString();
+  if (!server.enabled) {
+    server.xrayRunning = false;
+    server.healthStatus = "unreachable";
+    server.latencyMs = null;
+    server.lastProbeError = "\u0421\u0435\u0440\u0432\u0435\u0440 \u0432\u044B\u043A\u043B\u044E\u0447\u0435\u043D \u0430\u0434\u043C\u0438\u043D\u0438\u0441\u0442\u0440\u0430\u0442\u043E\u0440\u043E\u043C";
+    server.updatedAt = now.toISOString();
+    saveDb();
+    return server;
+  }
+  const overMonthly = server.maxMonthlyTrafficGb !== null && server.monthlyUsedBytes >= server.maxMonthlyTrafficGb * 1024 ** 3;
+  if (server.endpointUrl && server.endpointUrl.trim()) {
+    const token = server.credentialsEncrypted ? decryptSecret(server.credentialsEncrypted) : "";
+    const [agent, tcp] = await Promise.all([
+      probeRemoteAgent(server.endpointUrl, token),
+      probeTcpPort(server.address, server.port)
+    ]);
+    if (agent.ok) {
+      server.metricsSource = "remote_agent";
+      server.cpuPercent = agent.cpuPercent;
+      server.ramPercent = agent.ramPercent;
+      server.diskPercent = agent.diskPercent;
+      server.latencyMs = tcp.reachable ? tcp.latencyMs : agent.latencyMs;
+      server.xrayRunning = agent.xrayRunning ?? tcp.reachable;
+      server.lastProbeError = tcp.reachable ? null : tcp.error || null;
+      const highLoad = server.cpuPercent !== null && server.cpuPercent > 85 || server.ramPercent !== null && server.ramPercent > 90 || server.diskPercent !== null && server.diskPercent > 85;
+      server.healthStatus = !validation.valid || !server.xrayRunning || overMonthly || highLoad ? "degraded" : "healthy";
+    } else if (tcp.reachable) {
+      server.metricsSource = "tcp_only";
+      server.cpuPercent = null;
+      server.ramPercent = null;
+      server.diskPercent = null;
+      server.latencyMs = tcp.latencyMs;
+      server.xrayRunning = true;
+      server.lastProbeError = agent.error || null;
+      server.healthStatus = !validation.valid || overMonthly ? "degraded" : "healthy";
+    } else {
+      server.metricsSource = "unavailable";
+      server.cpuPercent = null;
+      server.ramPercent = null;
+      server.diskPercent = null;
+      server.latencyMs = null;
+      server.xrayRunning = false;
+      server.lastProbeError = agent.error || tcp.error || "\u0421\u0435\u0440\u0432\u0435\u0440 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D";
+      server.healthStatus = "unreachable";
+    }
+  } else if (server.isPrimary || isLocalAddress(server.address)) {
+    const local = getLocalHostMetrics(DATA_DIR);
+    server.metricsSource = "local_host";
+    server.cpuPercent = local.cpuPercent;
+    server.ramPercent = local.ramPercent;
+    server.diskPercent = local.diskPercent;
+    if (!isPlaceholderHost(server.address)) {
+      const tcp = await probeTcpPort(server.address, server.port);
+      server.latencyMs = tcp.latencyMs;
+      server.xrayRunning = tcp.reachable;
+      server.lastProbeError = tcp.reachable ? null : tcp.error || null;
+    } else {
+      server.latencyMs = null;
+      server.xrayRunning = false;
+      server.lastProbeError = "\u0417\u0430\u043C\u0435\u043D\u0438\u0442\u0435 example.com \u043D\u0430 IP/\u0434\u043E\u043C\u0435\u043D \u0432\u0430\u0448\u0435\u0433\u043E VPS \u0434\u043B\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438 \u043F\u043E\u0440\u0442\u0430";
+    }
+    const highLoad = server.cpuPercent > 85 || server.ramPercent > 90 || server.diskPercent !== null && server.diskPercent > 85;
+    server.healthStatus = !validation.valid || overMonthly || highLoad ? "degraded" : "healthy";
+  } else {
+    const tcp = await probeTcpPort(server.address, server.port);
+    server.cpuPercent = null;
+    server.ramPercent = null;
+    server.diskPercent = null;
+    server.latencyMs = tcp.latencyMs;
+    if (tcp.reachable) {
+      server.metricsSource = "tcp_only";
+      server.xrayRunning = true;
+      server.lastProbeError = null;
+      server.healthStatus = !validation.valid || overMonthly ? "degraded" : "healthy";
+    } else {
+      server.metricsSource = "unavailable";
+      server.xrayRunning = false;
+      server.lastProbeError = tcp.error || "\u041F\u043E\u0440\u0442 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D";
+      server.healthStatus = isPlaceholderHost(server.address) ? "unknown" : "unreachable";
+    }
+  }
+  server.updatedAt = now.toISOString();
+  saveDb();
+  return server;
+}
+function syncConfigForServer(server, actor, actorAdminId, actorRole, ip) {
+  const db = loadDb();
+  const now = /* @__PURE__ */ new Date();
+  const nowIso = now.toISOString();
+  const eligibleUsers = db.users.filter(
+    (u) => u.allowedServerIds.includes(server.id) && isUserEligibleForConfig(u, now)
+  );
+  const configUsers = server.shareEnabled ? [...eligibleUsers, getServerShareClient(server)] : eligibleUsers;
+  const cfg = buildXrayConfig(
+    configUsers,
+    serverToPanelSettings(server, db.settings),
+    now,
+    serverToSsOptions(server),
+    serverToVmessOptions(server),
+    serverToTrojanOptions(server)
+  );
+  const nextJson = JSON.stringify(cfg, null, 2);
+  const validation = validateXrayConfig(cfg);
+  if (!validation.valid) {
+    server.configValid = false;
+    server.healthStatus = "degraded";
+    saveDb();
+    appendLog("error", `sync:${server.name}`, `Validation failed: ${validation.errors.join("; ")}`);
+    addAudit({
+      actor,
+      actorAdminId,
+      actorRole,
+      action: "server.sync_failed",
+      target: server.name,
+      objectType: "server",
+      objectId: server.id,
+      detail: validation.errors.join("; "),
+      ip,
+      outcome: "failure"
+    });
+    return { ok: false, error: "Config validation failed; previous config preserved.", validation };
+  }
+  const prevJson = db.appliedConfigByServer[server.id] || (server.isPrimary ? db.appliedConfigJson : null);
+  let backupId;
+  if (prevJson) {
+    backupId = `bak-${server.id}-${Date.now()}`;
+    const backup = {
+      id: backupId,
+      serverId: server.id,
+      serverName: server.name,
+      createdAt: nowIso,
+      reason: `Pre-sync backup for ${server.name} (${eligibleUsers.length} active)`,
+      includedUsers: eligibleUsers.length,
+      sha256: sha256Hex(prevJson),
+      validationMode: validation.mode,
+      configJson: prevJson
+    };
+    db.backups.unshift(backup);
+    if (db.backups.length > 40) db.backups = db.backups.slice(0, 40);
+    writeBackupFile(backup);
+  }
+  db.appliedConfigByServer[server.id] = nextJson;
+  db.lastAppliedByServer[server.id] = nowIso;
+  if (server.isPrimary) {
+    db.appliedConfigJson = nextJson;
+    db.lastAppliedAt = nowIso;
+    writeAppliedConfigFile(nextJson);
+  }
+  server.lastSyncedAt = nowIso;
+  server.configValid = true;
+  if (server.enabled) server.healthStatus = "healthy";
+  server.updatedAt = nowIso;
+  saveDb();
+  appendLog(
+    "info",
+    `sync:${server.name}`,
+    `Synced validated config (${eligibleUsers.length} active user(s), sha256: ${sha256Hex(nextJson).slice(0, 12)})`
+  );
+  addAudit({
+    actor,
+    actorAdminId,
+    actorRole,
+    action: "server.config_synced",
+    target: server.name,
+    objectType: "server",
+    objectId: server.id,
+    detail: `Validated (${validation.mode}) and synced with ${eligibleUsers.length} active client(s)`,
+    ip,
+    outcome: "success"
+  });
+  return { ok: true, validation, backupId };
+}
+function runTrafficSyncAndEnforcement(actor = "scheduler", ip = "127.0.0.1") {
+  const db = loadDb();
+  const now = /* @__PURE__ */ new Date();
+  const nowIso = now.toISOString();
+  const disabledUsers = [];
+  for (const user of db.users) {
+    if (!user.enabled) continue;
+    if (isUserOverLimit(user)) {
+      user.enabled = false;
+      user.disabledReason = "Traffic limit exceeded";
+      user.updatedAt = nowIso;
+      disabledUsers.push({ id: user.id, name: user.name, reason: user.disabledReason });
+      appendLog("warning", "policy", `Auto-disabled user ${user.name}: traffic limit exceeded`);
+      addAudit({
+        actor,
+        actorAdminId: null,
+        actorRole: "system",
+        action: "user.auto_disabled",
+        target: user.name,
+        objectType: "user",
+        objectId: user.id,
+        detail: "Exceeded configured traffic limit",
+        ip,
+        outcome: "warning"
+      });
+    } else if (isUserExpired(user, now)) {
+      user.enabled = false;
+      user.disabledReason = "Account expired";
+      user.updatedAt = nowIso;
+      disabledUsers.push({ id: user.id, name: user.name, reason: user.disabledReason });
+      appendLog("warning", "policy", `Auto-disabled user ${user.name}: expiry date reached`);
+      addAudit({
+        actor,
+        actorAdminId: null,
+        actorRole: "system",
+        action: "user.auto_disabled",
+        target: user.name,
+        objectType: "user",
+        objectId: user.id,
+        detail: "Reached configured expiry date",
+        ip,
+        outcome: "warning"
+      });
+    }
+  }
+  const resetUsers = applyScheduledTrafficResets(now, ip);
+  const localMetrics = getLocalHostMetrics(DATA_DIR);
+  for (const srv of db.servers) {
+    if (srv.isPrimary || isLocalAddress(srv.address)) {
+      srv.cpuPercent = localMetrics.cpuPercent;
+      srv.ramPercent = localMetrics.ramPercent;
+      srv.diskPercent = localMetrics.diskPercent;
+      srv.metricsSource = "local_host";
+    }
+  }
+  const activeCount = db.users.filter((u) => u.enabled && !isUserExpired(u, now) && !isUserOverLimit(u)).length;
+  db.statsLastSyncedAt = nowIso;
+  appendLog(
+    "info",
+    "stats",
+    `Policy check & host metrics updated (${activeCount} active, ${disabledUsers.length} auto-disabled, ${resetUsers.length} reset, host CPU ${localMetrics.cpuPercent}%, RAM ${localMetrics.ramPercent}%)`
+  );
+  saveDb();
+  return {
+    syncedAt: nowIso,
+    disabledUsers,
+    resetUsers,
+    totalDeltaBytes: 0
+  };
+}
+function applyScheduledTrafficResets(now = /* @__PURE__ */ new Date(), ip = "127.0.0.1") {
+  const db = loadDb();
+  const nowIso = now.toISOString();
+  const resetNames = [];
+  for (const user of db.users) {
+    if (!shouldResetUserTraffic(user, now)) continue;
+    user.uploadBytes = 0;
+    user.downloadBytes = 0;
+    user.lastTrafficResetAt = nowIso;
+    user.updatedAt = nowIso;
+    if (!user.enabled && (user.disabledReason === "over_limit" || user.disabledReason === "Traffic limit exceeded") && !isUserExpired(user, now)) {
+      user.enabled = true;
+      user.disabledReason = null;
+    }
+    resetNames.push(user.name);
+    addAudit({
+      actor: "system",
+      actorAdminId: null,
+      actorRole: "system",
+      action: "user.traffic_auto_reset",
+      target: user.name,
+      objectType: "user",
+      objectId: user.id,
+      detail: `Cycle reset (${user.trafficResetStrategy})`,
+      ip,
+      outcome: "success"
+    });
+  }
+  if (resetNames.length > 0) {
+    saveDb();
+  }
+  return resetNames;
+}
+
+// server/deviceLimit.ts
+import crypto4 from "node:crypto";
+function cleanText(raw, maxLen) {
+  return String(raw || "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, maxLen);
+}
+function detectClientName(uaRaw) {
+  const ua = uaRaw.toLowerCase();
+  if (ua.includes("happ")) return "Happ";
+  if (ua.includes("v2rayng")) return "v2rayNG";
+  if (ua.includes("v2rayn")) return "v2rayN";
+  if (ua.includes("shadowrocket")) return "Shadowrocket";
+  if (ua.includes("streisand")) return "Streisand";
+  if (ua.includes("hiddify")) return "Hiddify";
+  if (ua.includes("flclash")) return "FlClash";
+  if (ua.includes("clash") || ua.includes("mihomo") || ua.includes("stash")) return "Clash";
+  if (ua.includes("sing-box") || ua.includes("sfa") || ua.includes("sfi") || ua.includes("sfm")) return "sing-box";
+  if (ua.includes("v2box")) return "V2Box";
+  if (ua.includes("nekobox") || ua.includes("nekoray")) return "NekoBox";
+  if (ua.includes("mozilla")) return "\u0411\u0440\u0430\u0443\u0437\u0435\u0440";
+  return uaRaw.split("/")[0]?.slice(0, 18) || "\u041A\u043B\u0438\u0435\u043D\u0442";
+}
+function detectOs(uaRaw, osHeader) {
+  const headerClean = cleanText(osHeader, 32);
+  if (headerClean) return headerClean;
+  const ua = uaRaw.toLowerCase();
+  if (ua.includes("iphone") || ua.includes("ipad") || ua.includes("ios")) return "iOS";
+  if (ua.includes("android")) return "Android";
+  if (ua.includes("windows")) return "Windows";
+  if (ua.includes("mac os") || ua.includes("macos") || ua.includes("macintosh")) return "macOS";
+  if (ua.includes("linux")) return "Linux";
+  return "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u043E";
+}
+function resolveDeviceIdentity(req) {
+  const rawHwid = cleanText(req.hwidHeader, 128) || cleanText(req.deviceIdHeader, 128) || cleanText(req.queryDeviceId, 128);
+  const userAgent = cleanText(req.userAgent, 180) || "Unknown client";
+  const ip = cleanText(req.ip, 64) || "0.0.0.0";
+  const os5 = detectOs(userAgent, cleanText(req.deviceOsHeader, 32));
+  const model = cleanText(req.deviceModelHeader, 48);
+  const clientName = detectClientName(userAgent);
+  const label = model ? `${clientName} \xB7 ${model}` : os5 !== "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u043E" ? `${clientName} \xB7 ${os5}` : clientName;
+  if (rawHwid) {
+    const hash2 = crypto4.createHash("sha256").update(`hwid:${rawHwid}`).digest("hex").slice(0, 16);
+    return { id: `h_${hash2}`, label, os: os5, userAgent, ip, source: "hwid" };
+  }
+  const hash = crypto4.createHash("sha256").update(`fp:${ip}|${userAgent.toLowerCase()}`).digest("hex").slice(0, 16);
+  return { id: `f_${hash}`, label, os: os5, userAgent, ip, source: "fingerprint" };
+}
+function registerSubscriptionDevice(devices, identity, maxDevices, nowIso = (/* @__PURE__ */ new Date()).toISOString()) {
+  const normalizedLimit = typeof maxDevices === "number" && Number.isFinite(maxDevices) && maxDevices > 0 ? Math.floor(maxDevices) : null;
+  const existing = devices.find((d) => d.id === identity.id);
+  if (existing) {
+    existing.label = identity.label;
+    existing.os = identity.os;
+    existing.userAgent = identity.userAgent;
+    existing.ip = identity.ip;
+    existing.lastSeenAt = nowIso;
+    existing.fetchCount = (existing.fetchCount || 0) + 1;
+    return {
+      allowed: true,
+      device: existing,
+      isNew: false,
+      currentCount: devices.length,
+      maxDevices: normalizedLimit
+    };
+  }
+  if (normalizedLimit !== null && devices.length >= normalizedLimit) {
+    return {
+      allowed: false,
+      reason: "device_limit_reached",
+      isNew: true,
+      currentCount: devices.length,
+      maxDevices: normalizedLimit
+    };
+  }
+  const nextDevice = {
+    id: identity.id,
+    label: identity.label,
+    os: identity.os,
+    userAgent: identity.userAgent,
+    ip: identity.ip,
+    source: identity.source,
+    firstSeenAt: nowIso,
+    lastSeenAt: nowIso,
+    fetchCount: 1
+  };
+  devices.push(nextDevice);
+  if (normalizedLimit === null && devices.length > 50) {
+    devices.sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt));
+    devices.length = 50;
+  }
+  return {
+    allowed: true,
+    device: nextDevice,
+    isNew: true,
+    currentCount: devices.length,
+    maxDevices: normalizedLimit
+  };
+}
+
+// server/backups.ts
+import crypto5 from "node:crypto";
+import fs4 from "node:fs";
+import os3 from "node:os";
+import path3 from "node:path";
+import { execFileSync as execFileSync2 } from "node:child_process";
+function getBackupConfig() {
+  const dir = path3.resolve(process.env.BACKUP_DIR?.trim() || path3.join(process.cwd(), "data", "backups"));
+  const retentionRaw = Number(process.env.BACKUP_RETENTION_COUNT || 14);
+  const retentionCount = Number.isFinite(retentionRaw) && retentionRaw >= 1 ? Math.floor(retentionRaw) : 14;
+  const scheduleRaw = Number(process.env.BACKUP_SCHEDULE_HOURS || 24);
+  const scheduleHours = Number.isFinite(scheduleRaw) && scheduleRaw >= 1 ? Math.floor(scheduleRaw) : 24;
+  const remoteRaw = (process.env.BACKUP_REMOTE_TYPE || "none").trim().toLowerCase();
+  const remoteTarget = remoteRaw === "s3" ? "s3" : remoteRaw === "sftp" ? "sftp" : "none";
+  const s3Configured = Boolean(
+    process.env.BACKUP_S3_ENDPOINT?.trim() && process.env.BACKUP_S3_BUCKET?.trim() && process.env.BACKUP_S3_ACCESS_KEY?.trim() && process.env.BACKUP_S3_SECRET_KEY?.trim()
+  );
+  const sftpConfigured = Boolean(
+    process.env.BACKUP_SFTP_HOST?.trim() && process.env.BACKUP_SFTP_USER?.trim() && process.env.BACKUP_SFTP_KEY_PATH?.trim()
+  );
+  return {
+    dir,
+    retentionCount,
+    scheduleHours,
+    remoteTarget,
+    remoteConfigured: remoteTarget === "s3" ? s3Configured : remoteTarget === "sftp" ? sftpConfigured : false,
+    encryptionConfigured: isBackupEncryptionEnvConfigured(),
+    encryptionSource: getBackupKeySource()
+  };
+}
+function ensureBackupDir(dir = getBackupConfig().dir) {
+  fs4.mkdirSync(dir, { recursive: true, mode: 448 });
+  return dir;
+}
+function resolveSafeBackupPath(fileName, dir = getBackupConfig().dir) {
+  const base = path3.basename(fileName);
+  if (!base || base !== fileName || !/^[a-zA-Z0-9._-]+\.enc$/.test(base)) {
+    throw new Error("Invalid backup filename.");
+  }
+  const resolvedDir = path3.resolve(dir);
+  const resolvedTarget = path3.resolve(resolvedDir, base);
+  if (!resolvedTarget.startsWith(`${resolvedDir}${path3.sep}`)) {
+    throw new Error("Backup path outside allowed directory.");
+  }
+  return resolvedTarget;
+}
+function createEncryptedBackupArchive(params) {
+  const cfg = getBackupConfig();
+  const dir = ensureBackupDir(params.backupDir || cfg.dir);
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const stamp = nowIso.replace(/[:.]/g, "-");
+  const id = `bk-${Date.now()}-${crypto5.randomBytes(3).toString("hex")}`;
+  const fileName = `xray-backup-${stamp}-${crypto5.randomBytes(2).toString("hex")}.enc`;
+  const filePath = resolveSafeBackupPath(fileName, dir);
+  const payload = {
+    manifest: {
+      version: 1,
+      createdAt: nowIso,
+      trigger: params.trigger,
+      serverIds: Object.keys(params.serverConfigs),
+      serverConfigCount: Object.keys(params.serverConfigs).length,
+      dbSchemaVersion: Number(params.dbSnapshot.schemaVersion || 4)
+    },
+    db: params.dbSnapshot,
+    configs: params.serverConfigs
+  };
+  const envelope = encryptBackupPayload(JSON.stringify(payload), params.encryptionKeyOverride);
+  const buf = Buffer.from(envelope, "utf8");
+  const tmpPath = path3.join(dir, `.${fileName}.tmp`);
+  fs4.writeFileSync(tmpPath, buf, { mode: 384 });
+  fs4.renameSync(tmpPath, filePath);
+  const record = {
+    id,
+    createdAt: nowIso,
+    trigger: params.trigger,
+    fileName,
+    sizeBytes: buf.byteLength,
+    sha256: sha256Hex(envelope),
+    encrypted: true,
+    includesDb: true,
+    serverConfigCount: Object.keys(params.serverConfigs).length,
+    remoteTarget: cfg.remoteTarget,
+    remoteStatus: "local_only",
+    remoteError: null,
+    status: "ok",
+    errorMessage: null
+  };
+  return { record, filePath };
+}
+function rotateBackups(records, retentionCount = getBackupConfig().retentionCount, backupDir = getBackupConfig().dir) {
+  const limit = Math.max(1, Math.floor(retentionCount));
+  const sorted = [...records].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const kept = sorted.slice(0, limit);
+  const deleted = sorted.slice(limit);
+  for (const old of deleted) {
+    try {
+      const target = resolveSafeBackupPath(old.fileName, backupDir);
+      if (fs4.existsSync(target)) fs4.unlinkSync(target);
+    } catch {
+    }
+  }
+  return { kept, deleted };
+}
+function decryptAndValidateBackup(params) {
+  const errors = [];
+  let validationMode = "schema";
+  let rawEnvelope;
+  try {
+    rawEnvelope = fs4.readFileSync(params.filePath, "utf8");
+  } catch {
+    return { valid: false, errors: ["Backup archive file could not be read."], validationMode };
+  }
+  if (params.expectedSha256 && sha256Hex(rawEnvelope) !== params.expectedSha256) {
+    return {
+      valid: false,
+      errors: ["Backup checksum mismatch (archive may be corrupted or modified)."],
+      validationMode
+    };
+  }
+  let parsed;
+  try {
+    const plaintext = decryptBackupPayload(rawEnvelope, params.encryptionKeyOverride);
+    parsed = JSON.parse(plaintext);
+  } catch {
+    return {
+      valid: false,
+      errors: ["Failed to decrypt backup archive. Check BACKUP_ENCRYPTION_KEY / ENCRYPTION_KEY."],
+      validationMode
+    };
+  }
+  if (!parsed?.manifest || !parsed?.db || typeof parsed.db !== "object" || !parsed?.configs) {
+    return { valid: false, errors: ["Backup archive manifest or database snapshot is missing."], validationMode };
+  }
+  if (!Array.isArray(parsed.db.users)) {
+    errors.push("Database snapshot is missing the users collection.");
+  }
+  for (const [serverId, cfgJson] of Object.entries(parsed.configs)) {
+    try {
+      const cfgObj = JSON.parse(cfgJson);
+      const res = validateXrayConfig(cfgObj);
+      validationMode = res.mode;
+      if (!res.valid) {
+        errors.push(`Server ${serverId} config invalid: ${res.errors.join("; ")}`);
+      }
+    } catch {
+      errors.push(`Server ${serverId} config is not valid JSON.`);
+    }
+  }
+  return { valid: errors.length === 0, archive: errors.length === 0 ? parsed : void 0, errors, validationMode };
+}
+function hmacSha256(key, data) {
+  return crypto5.createHmac("sha256", key).update(data, "utf8").digest();
+}
+async function uploadToS3Compatible(filePath, fileName) {
+  const endpointRaw = process.env.BACKUP_S3_ENDPOINT?.trim() || "";
+  const bucket = process.env.BACKUP_S3_BUCKET?.trim() || "";
+  const region = process.env.BACKUP_S3_REGION?.trim() || "auto";
+  const prefix = (process.env.BACKUP_S3_PREFIX || "xray-panel-backups").replace(/^\/+|\/+$/g, "");
+  const accessKey = process.env.BACKUP_S3_ACCESS_KEY?.trim() || "";
+  const secretKey = process.env.BACKUP_S3_SECRET_KEY?.trim() || "";
+  if (!endpointRaw || !bucket || !accessKey || !secretKey) {
+    return { status: "local_only", error: null };
+  }
+  try {
+    const endpoint = new URL(endpointRaw);
+    const objectKey = prefix ? `${prefix}/${fileName}` : fileName;
+    const pathName = `${endpoint.pathname.replace(/\/+$/, "")}/${bucket}/${objectKey}`.replace(/\/{2,}/g, "/");
+    const url = `${endpoint.origin}${pathName}`;
+    const body = fs4.readFileSync(filePath);
+    const payloadHash = crypto5.createHash("sha256").update(body).digest("hex");
+    const now = /* @__PURE__ */ new Date();
+    const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+    const dateStamp = amzDate.slice(0, 8);
+    const host = endpoint.host;
+    const canonicalHeaders = `host:${host}
+x-amz-content-sha256:${payloadHash}
+x-amz-date:${amzDate}
+`;
+    const signedHeaders = "host;x-amz-content-sha256;x-amz-date";
+    const canonicalRequest = ["PUT", pathName, "", canonicalHeaders, signedHeaders, payloadHash].join("\n");
+    const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
+    const stringToSign = [
+      "AWS4-HMAC-SHA256",
+      amzDate,
+      credentialScope,
+      crypto5.createHash("sha256").update(canonicalRequest, "utf8").digest("hex")
+    ].join("\n");
+    const kDate = hmacSha256(`AWS4${secretKey}`, dateStamp);
+    const kRegion = hmacSha256(kDate, region);
+    const kService = hmacSha256(kRegion, "s3");
+    const kSigning = hmacSha256(kService, "aws4_request");
+    const signature = crypto5.createHmac("sha256", kSigning).update(stringToSign, "utf8").digest("hex");
+    const authHeader = `AWS4-HMAC-SHA256 Credential=${accessKey}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+    const res = await fetch(url, {
+      method: "PUT",
+      headers: {
+        Host: host,
+        "x-amz-date": amzDate,
+        "x-amz-content-sha256": payloadHash,
+        Authorization: authHeader,
+        "Content-Type": "application/octet-stream"
+      },
+      body,
+      signal: AbortSignal.timeout(2e4)
+    });
+    if (!res.ok) {
+      return { status: "failed", error: redactSecrets(`S3 upload returned HTTP ${res.status}`) };
+    }
+    return { status: "uploaded", error: null };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "S3 upload failed";
+    return { status: "failed", error: redactSecrets(msg).slice(0, 180) };
+  }
+}
+function uploadViaSftp(filePath, fileName) {
+  const host = process.env.BACKUP_SFTP_HOST?.trim() || "";
+  const port = String(Number(process.env.BACKUP_SFTP_PORT || 22));
+  const user = process.env.BACKUP_SFTP_USER?.trim() || "";
+  const keyPath = process.env.BACKUP_SFTP_KEY_PATH?.trim() || "";
+  const remoteDir = (process.env.BACKUP_SFTP_REMOTE_DIR || "/backups/xray-panel").replace(/\/+$/, "");
+  if (!host || !user || !keyPath) {
+    return { status: "local_only", error: null };
+  }
+  const batchFile = path3.join(os3.tmpdir(), `xray-sftp-${crypto5.randomBytes(6).toString("hex")}.batch`);
+  try {
+    const remotePath = `${remoteDir}/${path3.basename(fileName)}`;
+    fs4.writeFileSync(batchFile, `put ${filePath} ${remotePath}
+`, { mode: 384 });
+    execFileSync2(
+      "sftp",
+      ["-i", keyPath, "-P", port, "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes", "-b", batchFile, `${user}@${host}`],
+      { timeout: 25e3, stdio: ["ignore", "pipe", "pipe"] }
+    );
+    return { status: "uploaded", error: null };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "SFTP upload failed";
+    return { status: "failed", error: redactSecrets(msg).slice(0, 180) };
+  } finally {
+    try {
+      if (fs4.existsSync(batchFile)) fs4.unlinkSync(batchFile);
+    } catch {
+    }
+  }
+}
+async function uploadBackupToRemoteTarget(filePath, fileName) {
+  const cfg = getBackupConfig();
+  if (cfg.remoteTarget === "s3") {
+    const r = await uploadToS3Compatible(filePath, fileName);
+    return { target: "s3", status: r.status, error: r.error };
+  }
+  if (cfg.remoteTarget === "sftp") {
+    const r = uploadViaSftp(filePath, fileName);
+    return { target: "sftp", status: r.status, error: r.error };
+  }
+  return { target: "none", status: "local_only", error: null };
+}
+
+// server/policies.ts
+var GIB2 = 1024 * 1024 * 1024;
+function canAdminAccessUser(actor, user) {
+  if (actor.role === "owner" || actor.canManageAllUsers) return true;
+  return user.ownerAdminId === actor.id;
+}
+function canAdminAccessServer(actor, serverId) {
+  if (actor.role === "owner") return true;
+  return actor.limits.allowedServerIds.includes(serverId);
+}
+function checkAdminLimitsForUserCreate(actor, ownedUsers, payload, serverById, activeCountByServer) {
+  if (actor.role !== "owner") {
+    if (actor.limits.maxUsers !== null && ownedUsers.length >= actor.limits.maxUsers) {
+      return {
+        allowed: false,
+        error: `Admin user limit reached (${ownedUsers.length}/${actor.limits.maxUsers}). Contact the owner to raise your quota.`
+      };
+    }
+    if (!actor.limits.allowedProtocols.includes(payload.protocol)) {
+      return {
+        allowed: false,
+        error: `Protocol "${payload.protocol}" is not permitted for your account. Allowed: ${actor.limits.allowedProtocols.join(", ")}.`
+      };
+    }
+    for (const sid of payload.allowedServerIds) {
+      if (!actor.limits.allowedServerIds.includes(sid)) {
+        const srv = serverById.get(sid);
+        return {
+          allowed: false,
+          error: `You do not have permission to assign server "${srv?.name || sid}".`
+        };
+      }
+    }
+    if (actor.limits.maxTotalTrafficGb !== null) {
+      const existingAllocatedGb = ownedUsers.reduce((sum, u) => {
+        if (u.trafficLimitGb !== null && u.trafficLimitGb > 0) return sum + u.trafficLimitGb;
+        return sum + (u.uploadBytes + u.downloadBytes) / GIB2;
+      }, 0);
+      if (payload.trafficLimitGb === null) {
+        return {
+          allowed: false,
+          error: `Your account has a total traffic quota of ${actor.limits.maxTotalTrafficGb} GB, so you must assign a finite traffic limit to new users.`
+        };
+      }
+      if (existingAllocatedGb + payload.trafficLimitGb > actor.limits.maxTotalTrafficGb) {
+        return {
+          allowed: false,
+          error: `Traffic quota exceeded: existing ${existingAllocatedGb.toFixed(1)} GB + requested ${payload.trafficLimitGb} GB > limit ${actor.limits.maxTotalTrafficGb} GB.`
+        };
+      }
+    }
+  }
+  for (const sid of payload.allowedServerIds) {
+    const srv = serverById.get(sid);
+    if (!srv) {
+      return { allowed: false, error: `Selected server "${sid}" does not exist.` };
+    }
+    if (srv.maxUsers !== null) {
+      const current = activeCountByServer.get(sid) || 0;
+      if (current >= srv.maxUsers) {
+        return {
+          allowed: false,
+          error: `Server "${srv.name}" is at user capacity (${current}/${srv.maxUsers}).`
+        };
+      }
+    }
+  }
+  return { allowed: true };
+}
+function checkAdminLimitsForUserUpdate(actor, ownedUsers, targetUser, patch, serverById, activeCountByServer) {
+  if (!canAdminAccessUser(actor, targetUser)) {
+    return { allowed: false, error: "You do not have permission to modify this user." };
+  }
+  if (actor.role !== "owner") {
+    if (patch.protocol && !actor.limits.allowedProtocols.includes(patch.protocol)) {
+      return {
+        allowed: false,
+        error: `Protocol "${patch.protocol}" is not permitted for your account.`
+      };
+    }
+    if (patch.allowedServerIds) {
+      for (const sid of patch.allowedServerIds) {
+        if (!actor.limits.allowedServerIds.includes(sid)) {
+          const srv = serverById.get(sid);
+          return {
+            allowed: false,
+            error: `You do not have permission to assign server "${srv?.name || sid}".`
+          };
+        }
+      }
+    }
+    if (patch.trafficLimitGb !== void 0 && actor.limits.maxTotalTrafficGb !== null) {
+      if (patch.trafficLimitGb === null) {
+        return {
+          allowed: false,
+          error: `Unlimited traffic is not allowed under your ${actor.limits.maxTotalTrafficGb} GB admin quota.`
+        };
+      }
+      const otherUsersGb = ownedUsers.filter((u) => u.id !== targetUser.id).reduce((sum, u) => {
+        if (u.trafficLimitGb !== null && u.trafficLimitGb > 0) return sum + u.trafficLimitGb;
+        return sum + (u.uploadBytes + u.downloadBytes) / GIB2;
+      }, 0);
+      if (otherUsersGb + patch.trafficLimitGb > actor.limits.maxTotalTrafficGb) {
+        return {
+          allowed: false,
+          error: `Traffic quota exceeded: ${otherUsersGb.toFixed(1)} GB allocated + ${patch.trafficLimitGb} GB > ${actor.limits.maxTotalTrafficGb} GB.`
+        };
+      }
+    }
+  }
+  if (patch.allowedServerIds) {
+    for (const sid of patch.allowedServerIds) {
+      const srv = serverById.get(sid);
+      if (!srv) {
+        return { allowed: false, error: `Selected server "${sid}" does not exist.` };
+      }
+      const alreadyAssigned = targetUser.allowedServerIds.includes(sid);
+      if (!alreadyAssigned && srv.maxUsers !== null) {
+        const current = activeCountByServer.get(sid) || 0;
+        if (current >= srv.maxUsers) {
+          return {
+            allowed: false,
+            error: `Server "${srv.name}" is at user capacity (${current}/${srv.maxUsers}).`
+          };
+        }
+      }
+    }
+  }
+  return { allowed: true };
+}
+
+// server/subscriptions.ts
+function countryToFlag(code) {
+  const cc = (code || "").trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(cc)) return "";
+  return String.fromCodePoint(...[...cc].map((ch) => 127397 + ch.charCodeAt(0)));
+}
+function formatRemarkTemplate(template, ctx) {
+  const rawTpl = (template || "").trim();
+  const country = (ctx.srv.country || "").trim().toUpperCase();
+  const flag = countryToFlag(country);
+  if (!rawTpl) {
+    const countryPrefix = country ? `[${country}] ` : "";
+    const protoSuffix = ctx.proto ? ` [${ctx.proto}]` : "";
+    return `${countryPrefix}${ctx.srv.name}${protoSuffix} - ${ctx.user.name}`;
+  }
+  const used = (ctx.user.uploadBytes || 0) + (ctx.user.downloadBytes || 0);
+  const limitBytes = ctx.user.trafficLimitGb ? ctx.user.trafficLimitGb * 1024 ** 3 : 0;
+  const leftText = limitBytes > 0 ? formatBytes(Math.max(0, limitBytes - used)) : "\u221E";
+  const usedText = formatBytes(used);
+  const limitText = ctx.user.trafficLimitGb ? `${ctx.user.trafficLimitGb} GB` : "\u221E";
+  let daysText = "\u221E";
+  let expireText = "\u221E";
+  if (ctx.user.onHold) {
+    daysText = "hold";
+    expireText = "hold";
+  } else if (ctx.user.expiresAt) {
+    expireText = ctx.user.expiresAt;
+    const ms = Date.parse(`${ctx.user.expiresAt}T23:59:59Z`) - Date.now();
+    if (!Number.isNaN(ms)) {
+      daysText = String(Math.max(0, Math.ceil(ms / 864e5)));
+    }
+  }
+  const result = rawTpl.replace(/\{FLAG\}/gi, flag).replace(/\{COUNTRY\}/gi, country).replace(/\{NAME\}/gi, ctx.srv.name).replace(/\{PROTO\}/gi, ctx.proto).replace(/\{USER\}/gi, ctx.user.name).replace(/\{LEFT\}/gi, leftText).replace(/\{USED\}/gi, usedText).replace(/\{LIMIT\}/gi, limitText).replace(/\{DAYS\}/gi, daysText).replace(/\{EXPIRE\}/gi, expireText).replace(/\s{2,}/g, " ").replace(/^[\s·|-]+|[\s·|-]+$/g, "").trim();
+  return result || `${ctx.srv.name} - ${ctx.user.name}`;
+}
+function buildServerTag(user, srv, suffix = "", remarkTemplate) {
+  return formatRemarkTemplate(remarkTemplate, { user, srv, proto: suffix });
+}
+function buildUserVlessLinks(user, servers, remarkTemplate) {
+  return servers.map((srv) => ({
+    serverId: srv.id,
+    serverName: srv.name,
+    country: srv.country,
+    link: buildVlessLink(
+      { name: buildServerTag(user, srv, "VLESS", remarkTemplate), uuid: user.uuid },
+      {
+        serverAddress: srv.address,
+        port: srv.port,
+        sni: srv.sni,
+        fingerprint: srv.fingerprint,
+        flow: srv.flow,
+        networkType: srv.networkType,
+        publicKey: srv.publicKey,
+        shortIds: srv.shortIds
+      }
+    )
+  }));
+}
+function buildUserShadowsocksLinks(user, servers, remarkTemplate) {
+  if (!user.ssPassword) return [];
+  return servers.filter((srv) => srv.ssEnabled && srv.ssPort > 0).map((srv) => ({
+    serverId: srv.id,
+    serverName: srv.name,
+    country: srv.country,
+    protocol: "shadowsocks",
+    link: buildShadowsocksLink({
+      tag: buildServerTag(user, srv, "SS-2022", remarkTemplate),
+      serverAddress: srv.address,
+      port: srv.ssPort,
+      cipher: srv.ssCipher || "2022-blake3-aes-256-gcm",
+      serverKey: srv.ssServerKey || "",
+      userKey: user.ssPassword
+    })
+  }));
+}
+function buildUserHysteria2Links(user, servers, remarkTemplate) {
+  if (!user.hy2Password) return [];
+  return servers.filter((srv) => srv.hy2Enabled && srv.hy2Port > 0).map((srv) => ({
+    serverId: srv.id,
+    serverName: srv.name,
+    country: srv.country,
+    protocol: "hysteria2",
+    link: buildHysteria2Link({
+      tag: buildServerTag(user, srv, "Hy2", remarkTemplate),
+      serverAddress: srv.address,
+      port: srv.hy2Port,
+      password: `${user.name}:${user.hy2Password}`,
+      sni: srv.hy2Sni || srv.sni,
+      insecure: srv.hy2Insecure,
+      obfsPassword: srv.hy2ObfsPassword || void 0
+    })
+  }));
+}
+function buildUserVmessLinks(user, servers, remarkTemplate) {
+  return servers.filter((srv) => Boolean(srv.vmessEnabled) && (srv.vmessPort || 0) > 0).map((srv) => ({
+    serverId: srv.id,
+    serverName: srv.name,
+    country: srv.country,
+    protocol: "vmess",
+    link: buildVmessLink({
+      tag: buildServerTag(user, srv, "VMess", remarkTemplate),
+      serverAddress: srv.address,
+      port: srv.vmessPort || 10086,
+      uuid: user.uuid,
+      security: srv.vmessSecurity || "auto",
+      network: srv.vmessNetwork || "ws",
+      path: srv.vmessPath || "/vmess",
+      host: srv.vmessHost || srv.sni,
+      tls: Boolean(srv.vmessTls),
+      sni: srv.vmessHost || srv.sni
+    })
+  }));
+}
+function buildUserTrojanLinks(user, servers, remarkTemplate) {
+  if (!user.trojanPassword) return [];
+  return servers.filter((srv) => Boolean(srv.trojanEnabled) && (srv.trojanPort || 0) > 0).map((srv) => ({
+    serverId: srv.id,
+    serverName: srv.name,
+    country: srv.country,
+    protocol: "trojan",
+    link: buildTrojanLink({
+      tag: buildServerTag(user, srv, "Trojan", remarkTemplate),
+      serverAddress: srv.address,
+      port: srv.trojanPort || 8444,
+      password: user.trojanPassword || "",
+      sni: srv.trojanSni || srv.sni,
+      allowInsecure: Boolean(srv.trojanAllowInsecure)
+    })
+  }));
+}
+function buildAllProtocolLinks(user, servers, remarkTemplate) {
+  const vless = buildUserVlessLinks(user, servers, remarkTemplate).map((item) => ({
+    ...item,
+    protocol: "vless-reality"
+  }));
+  const vmess = buildUserVmessLinks(user, servers, remarkTemplate);
+  const trojan = buildUserTrojanLinks(user, servers, remarkTemplate);
+  const ss = buildUserShadowsocksLinks(user, servers, remarkTemplate);
+  const hy2 = buildUserHysteria2Links(user, servers, remarkTemplate);
+  return [...vless, ...vmess, ...trojan, ...ss, ...hy2];
+}
+function buildLinesBase64(lines) {
+  return Buffer.from(lines.join("\n") + (lines.length ? "\n" : ""), "utf8").toString("base64");
+}
+function buildHappRoutingProfile(preset = "balanced-ru") {
+  if (preset === "global-proxy") {
+    return {
+      Name: "Global-Proxy",
+      GlobalProxy: "true",
+      RemoteDNSType: "DoH",
+      RemoteDNSDomain: "https://1.1.1.1/dns-query",
+      RemoteDNSIP: "1.1.1.1",
+      DomesticDNSType: "DoH",
+      DomesticDNSDomain: "https://77.88.8.8/dns-query",
+      DomesticDNSIP: "77.88.8.8",
+      DomainStrategy: "IPIfNonMatch",
+      RouteOrder: "block-proxy-direct",
+      DirectSites: [],
+      DirectIp: ["geoip:private"],
+      ProxySites: [],
+      ProxyIp: [],
+      BlockSites: ["geosite:category-ads-all"],
+      BlockIp: [],
+      FakeDNS: "false"
+    };
+  }
+  if (preset === "privacy-strict") {
+    return {
+      Name: "Privacy-Strict",
+      GlobalProxy: "true",
+      RemoteDNSType: "DoH",
+      RemoteDNSDomain: "https://dns.quad9.net/dns-query",
+      RemoteDNSIP: "9.9.9.9",
+      DomesticDNSType: "DoH",
+      DomesticDNSDomain: "https://77.88.8.8/dns-query",
+      DomesticDNSIP: "77.88.8.8",
+      DomainStrategy: "IPIfNonMatch",
+      RouteOrder: "block-direct-proxy",
+      DirectSites: ["geosite:private"],
+      DirectIp: ["geoip:private"],
+      ProxySites: [],
+      ProxyIp: [],
+      BlockSites: ["geosite:category-ads-all", "geosite:win-spy", "domain:bittorrent.com"],
+      BlockIp: [],
+      FakeDNS: "false"
+    };
+  }
+  return {
+    Name: "Smart-RU-Direct",
+    GlobalProxy: "true",
+    RemoteDNSType: "DoH",
+    RemoteDNSDomain: "https://1.1.1.1/dns-query",
+    RemoteDNSIP: "1.1.1.1",
+    DomesticDNSType: "DoH",
+    DomesticDNSDomain: "https://77.88.8.8/dns-query",
+    DomesticDNSIP: "77.88.8.8",
+    DomainStrategy: "IPIfNonMatch",
+    RouteOrder: "block-direct-proxy",
+    DirectSites: ["geosite:category-ru", "geosite:private", "domain:.ru", "domain:.su", "domain:.\u0440\u0444"],
+    DirectIp: ["geoip:ru", "geoip:private"],
+    ProxySites: ["geosite:youtube", "geosite:telegram", "geosite:openai", "geosite:google"],
+    ProxyIp: [],
+    BlockSites: ["geosite:category-ads-all"],
+    BlockIp: [],
+    FakeDNS: "false"
+  };
+}
+function buildHappRoutingDeepLink(preset = "balanced-ru") {
+  const json = JSON.stringify(buildHappRoutingProfile(preset));
+  const b64 = Buffer.from(json, "utf8").toString("base64");
+  return `happ://routing/onadd/${b64}`;
+}
+function buildHappAddDeepLink(subscriptionUrl) {
+  return `happ://add/${subscriptionUrl}`;
+}
+function b64Utf8(value) {
+  return Buffer.from(value, "utf8").toString("base64");
+}
+function buildHappHeaders(meta) {
+  const safeTitle = (meta.profileTitle || "Xray Panel").trim().slice(0, 25);
+  const routingB64 = Buffer.from(JSON.stringify(buildHappRoutingProfile(meta.routingPreset)), "utf8").toString("base64");
+  const headers = {
+    "Profile-Title": `base64:${b64Utf8(safeTitle)}`,
+    "Profile-Update-Interval": String(Math.max(1, Math.min(168, Math.round(meta.updateIntervalHours || 6)))),
+    "Subscription-Userinfo": `upload=${Math.max(0, Math.round(meta.uploadBytes))}; download=${Math.max(0, Math.round(meta.downloadBytes))}; total=${Math.max(0, Math.round(meta.totalBytes))}; expire=${Math.max(0, Math.round(meta.expireEpoch))}`,
+    "Happ-Routing": `happ://routing/onadd/${routingB64}`
+  };
+  if (meta.webPageUrl) headers["Profile-Web-Page-Url"] = meta.webPageUrl;
+  if (meta.supportUrl) headers["Support-Url"] = meta.supportUrl;
+  if (meta.announceText) headers["Announce"] = `base64:${b64Utf8(meta.announceText.slice(0, 240))}`;
+  return headers;
+}
+function buildHappSubscriptionBody(user, servers, meta) {
+  const safeTitle = (meta.profileTitle || "Xray Panel").trim().slice(0, 25);
+  const routingB64 = Buffer.from(JSON.stringify(buildHappRoutingProfile(meta.routingPreset)), "utf8").toString("base64");
+  const directives = [
+    `#profile-title: base64:${b64Utf8(safeTitle)}`,
+    `#profile-update-interval: ${Math.max(1, Math.min(168, Math.round(meta.updateIntervalHours || 6)))}`,
+    `#subscription-userinfo: upload=${Math.max(0, Math.round(meta.uploadBytes))}; download=${Math.max(0, Math.round(meta.downloadBytes))}; total=${Math.max(0, Math.round(meta.totalBytes))}; expire=${Math.max(0, Math.round(meta.expireEpoch))}`,
+    `#routing: happ://routing/onadd/${routingB64}`
+  ];
+  if (meta.webPageUrl) directives.push(`#profile-web-page-url: ${meta.webPageUrl}`);
+  if (meta.supportUrl) directives.push(`#support-url: ${meta.supportUrl}`);
+  if (meta.announceText) directives.push(`#announce: base64:${b64Utf8(meta.announceText.slice(0, 240))}`);
+  if (meta.enableFragment) directives.push("#enable-fragment: true");
+  const links = buildAllProtocolLinks(user, servers, meta.remarkTemplate).map((item) => item.link);
+  return [...directives, "", ...links, ""].join("\n");
+}
+function yamlStr(value) {
+  return JSON.stringify(value);
+}
+function buildClashYaml(user, servers, remarkTemplate) {
+  const proxyNames = [];
+  const proxyEntries = [];
+  for (const srv of servers) {
+    const vlessName = buildServerTag(user, srv, "VLESS", remarkTemplate);
+    proxyNames.push(vlessName);
+    const vlessLines = [
+      `  - name: ${yamlStr(vlessName)}`,
+      `    type: vless`,
+      `    server: ${yamlStr(srv.address)}`,
+      `    port: ${srv.port}`,
+      `    uuid: ${yamlStr(user.uuid)}`,
+      `    network: ${yamlStr(srv.networkType)}`,
+      `    tls: true`,
+      `    udp: true`,
+      `    servername: ${yamlStr(srv.sni)}`,
+      `    client-fingerprint: ${yamlStr(srv.fingerprint)}`
+    ];
+    if (srv.flow && srv.networkType === "tcp") {
+      vlessLines.push(`    flow: ${yamlStr(srv.flow)}`);
+    }
+    vlessLines.push(`    reality-opts:`);
+    vlessLines.push(`      public-key: ${yamlStr(srv.publicKey)}`);
+    vlessLines.push(`      short-id: ${yamlStr(srv.shortIds[0] || "")}`);
+    proxyEntries.push(vlessLines.join("\n"));
+    if (srv.vmessEnabled && (srv.vmessPort || 0) > 0) {
+      const vmessName = buildServerTag(user, srv, "VMess", remarkTemplate);
+      const net2 = srv.vmessNetwork === "tcp" ? "tcp" : "ws";
+      proxyNames.push(vmessName);
+      const vmLines = [
+        `  - name: ${yamlStr(vmessName)}`,
+        `    type: vmess`,
+        `    server: ${yamlStr(srv.address)}`,
+        `    port: ${srv.vmessPort}`,
+        `    uuid: ${yamlStr(user.uuid)}`,
+        `    alterId: 0`,
+        `    cipher: ${yamlStr(srv.vmessSecurity || "auto")}`,
+        `    udp: true`,
+        `    tls: ${srv.vmessTls ? "true" : "false"}`,
+        `    network: ${yamlStr(net2)}`
+      ];
+      if (srv.vmessTls && (srv.vmessHost || srv.sni)) {
+        vmLines.push(`    servername: ${yamlStr(srv.vmessHost || srv.sni)}`);
+      }
+      if (net2 === "ws") {
+        vmLines.push(`    ws-opts:`);
+        vmLines.push(`      path: ${yamlStr(srv.vmessPath || "/vmess")}`);
+        if (srv.vmessHost || srv.sni) {
+          vmLines.push(`      headers:`);
+          vmLines.push(`        Host: ${yamlStr(srv.vmessHost || srv.sni)}`);
+        }
+      }
+      proxyEntries.push(vmLines.join("\n"));
+    }
+    if (srv.ssEnabled && srv.ssPort > 0 && user.ssPassword) {
+      const ssName = buildServerTag(user, srv, "SS-2022", remarkTemplate);
+      proxyNames.push(ssName);
+      const cipher = srv.ssCipher || "2022-blake3-aes-256-gcm";
+      const password = cipher.startsWith("2022-") && srv.ssServerKey ? `${srv.ssServerKey}:${user.ssPassword}` : user.ssPassword;
+      proxyEntries.push(
+        [
+          `  - name: ${yamlStr(ssName)}`,
+          `    type: ss`,
+          `    server: ${yamlStr(srv.address)}`,
+          `    port: ${srv.ssPort}`,
+          `    cipher: ${yamlStr(cipher)}`,
+          `    password: ${yamlStr(password)}`,
+          `    udp: true`
+        ].join("\n")
+      );
+    }
+    if (srv.trojanEnabled && (srv.trojanPort || 0) > 0 && user.trojanPassword) {
+      const trojanName = buildServerTag(user, srv, "Trojan", remarkTemplate);
+      proxyNames.push(trojanName);
+      proxyEntries.push(
+        [
+          `  - name: ${yamlStr(trojanName)}`,
+          `    type: trojan`,
+          `    server: ${yamlStr(srv.address)}`,
+          `    port: ${srv.trojanPort}`,
+          `    password: ${yamlStr(user.trojanPassword)}`,
+          `    sni: ${yamlStr(srv.trojanSni || srv.sni)}`,
+          `    skip-cert-verify: ${srv.trojanAllowInsecure ? "true" : "false"}`,
+          `    udp: true`
+        ].join("\n")
+      );
+    }
+    if (srv.hy2Enabled && srv.hy2Port > 0 && user.hy2Password) {
+      const hy2Name = buildServerTag(user, srv, "Hy2", remarkTemplate);
+      proxyNames.push(hy2Name);
+      const hy2Lines = [
+        `  - name: ${yamlStr(hy2Name)}`,
+        `    type: hysteria2`,
+        `    server: ${yamlStr(srv.address)}`,
+        `    port: ${srv.hy2Port}`,
+        `    password: ${yamlStr(`${user.name}:${user.hy2Password}`)}`,
+        `    sni: ${yamlStr(srv.hy2Sni || srv.sni)}`,
+        `    skip-cert-verify: ${srv.hy2Insecure ? "true" : "false"}`
+      ];
+      if (srv.hy2ObfsPassword) {
+        hy2Lines.push(`    obfs: salamander`);
+        hy2Lines.push(`    obfs-password: ${yamlStr(srv.hy2ObfsPassword)}`);
+      }
+      proxyEntries.push(hy2Lines.join("\n"));
+    }
+  }
+  const groupMembers = proxyNames.map((n) => `      - ${yamlStr(n)}`).join("\n");
+  return [
+    "port: 7890",
+    "socks-port: 7891",
+    "allow-lan: false",
+    "mode: rule",
+    "log-level: info",
+    "",
+    "proxies:",
+    proxyEntries.length ? proxyEntries.join("\n") : "  []",
+    "",
+    "proxy-groups:",
+    '  - name: "Auto-Select"',
+    "    type: url-test",
+    '    url: "https://www.gstatic.com/generate_204"',
+    "    interval: 300",
+    "    proxies:",
+    groupMembers || "      - DIRECT",
+    '  - name: "VPN"',
+    "    type: select",
+    "    proxies:",
+    '      - "Auto-Select"',
+    groupMembers || "      - DIRECT",
+    "      - DIRECT",
+    "",
+    "rules:",
+    "  - GEOIP,LAN,DIRECT,no-resolve",
+    "  - MATCH,VPN",
+    ""
+  ].join("\n");
+}
+function buildSingboxJson(user, servers, remarkTemplate) {
+  const tags = [];
+  const outbounds = [];
+  for (const srv of servers) {
+    const vlessTag = buildServerTag(user, srv, "VLESS", remarkTemplate);
+    tags.push(vlessTag);
+    const vlessOut = {
+      type: "vless",
+      tag: vlessTag,
+      server: srv.address,
+      server_port: srv.port,
+      uuid: user.uuid,
+      tls: {
+        enabled: true,
+        server_name: srv.sni,
+        utls: {
+          enabled: true,
+          fingerprint: srv.fingerprint
+        },
+        reality: {
+          enabled: true,
+          public_key: srv.publicKey,
+          short_id: srv.shortIds[0] || ""
+        }
+      }
+    };
+    if (srv.flow && srv.networkType === "tcp") {
+      vlessOut.flow = srv.flow;
+    }
+    outbounds.push(vlessOut);
+    if (srv.vmessEnabled && (srv.vmessPort || 0) > 0) {
+      const vmessTag = buildServerTag(user, srv, "VMess", remarkTemplate);
+      const net2 = srv.vmessNetwork === "tcp" ? "tcp" : "ws";
+      tags.push(vmessTag);
+      const vmOut = {
+        type: "vmess",
+        tag: vmessTag,
+        server: srv.address,
+        server_port: srv.vmessPort,
+        uuid: user.uuid,
+        security: srv.vmessSecurity || "auto",
+        alter_id: 0
+      };
+      if (srv.vmessTls) {
+        vmOut.tls = {
+          enabled: true,
+          server_name: srv.vmessHost || srv.sni
+        };
+      }
+      if (net2 === "ws") {
+        const transport = {
+          type: "ws",
+          path: srv.vmessPath || "/vmess"
+        };
+        if (srv.vmessHost || srv.sni) {
+          transport.headers = { Host: srv.vmessHost || srv.sni };
+        }
+        vmOut.transport = transport;
+      }
+      outbounds.push(vmOut);
+    }
+    if (srv.ssEnabled && srv.ssPort > 0 && user.ssPassword) {
+      const ssTag = buildServerTag(user, srv, "SS-2022", remarkTemplate);
+      tags.push(ssTag);
+      const cipher = srv.ssCipher || "2022-blake3-aes-256-gcm";
+      outbounds.push({
+        type: "shadowsocks",
+        tag: ssTag,
+        server: srv.address,
+        server_port: srv.ssPort,
+        method: cipher,
+        password: cipher.startsWith("2022-") && srv.ssServerKey ? `${srv.ssServerKey}:${user.ssPassword}` : user.ssPassword
+      });
+    }
+    if (srv.trojanEnabled && (srv.trojanPort || 0) > 0 && user.trojanPassword) {
+      const trojanTag = buildServerTag(user, srv, "Trojan", remarkTemplate);
+      tags.push(trojanTag);
+      outbounds.push({
+        type: "trojan",
+        tag: trojanTag,
+        server: srv.address,
+        server_port: srv.trojanPort,
+        password: user.trojanPassword,
+        tls: {
+          enabled: true,
+          server_name: srv.trojanSni || srv.sni,
+          insecure: Boolean(srv.trojanAllowInsecure)
+        }
+      });
+    }
+    if (srv.hy2Enabled && srv.hy2Port > 0 && user.hy2Password) {
+      const hy2Tag = buildServerTag(user, srv, "Hy2", remarkTemplate);
+      tags.push(hy2Tag);
+      const hy2Out = {
+        type: "hysteria2",
+        tag: hy2Tag,
+        server: srv.address,
+        server_port: srv.hy2Port,
+        password: `${user.name}:${user.hy2Password}`,
+        tls: {
+          enabled: true,
+          server_name: srv.hy2Sni || srv.sni,
+          insecure: Boolean(srv.hy2Insecure)
+        }
+      };
+      if (srv.hy2ObfsPassword) {
+        hy2Out.obfs = {
+          type: "salamander",
+          password: srv.hy2ObfsPassword
+        };
+      }
+      outbounds.push(hy2Out);
+    }
+  }
+  const config = {
+    log: { level: "warn" },
+    outbounds: [
+      {
+        type: "selector",
+        tag: "proxy",
+        outbounds: tags.length > 0 ? ["auto", ...tags, "direct"] : ["direct"]
+      },
+      {
+        type: "urltest",
+        tag: "auto",
+        outbounds: tags.length > 0 ? tags : ["direct"],
+        url: "https://www.gstatic.com/generate_204",
+        interval: "5m"
+      },
+      ...outbounds,
+      { type: "direct", tag: "direct" },
+      { type: "block", tag: "block" }
+    ],
+    route: {
+      rules: [{ ip_is_private: true, outbound: "direct" }],
+      final: "proxy"
+    }
+  };
+  return JSON.stringify(config, null, 2);
+}
+
+// server/subPage.ts
+function escapeHtml(raw) {
+  return String(raw).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function renderPublicSubPage(data) {
+  const usedBytes = data.uploadBytes + data.downloadBytes;
+  const limitBytes = data.trafficLimitGb ? data.trafficLimitGb * 1024 ** 3 : 0;
+  const pct = limitBytes > 0 ? Math.min(100, Math.round(usedBytes / limitBytes * 100)) : 0;
+  const remainingBytes = Math.max(0, limitBytes - usedBytes);
+  const subUrlB64 = Buffer.from(data.subscriptionUrl, "utf8").toString("base64");
+  const v2rayUrl = `v2rayng://install-sub?url=${encodeURIComponent(data.subscriptionUrl)}&name=${encodeURIComponent(data.profileTitle)}`;
+  const clashDeep = `clash://install-config?url=${encodeURIComponent(data.clashUrl)}&name=${encodeURIComponent(data.profileTitle)}`;
+  const singboxDeep = `sing-box://import-remote-profile?url=${encodeURIComponent(data.singboxUrl)}#${encodeURIComponent(data.profileTitle)}`;
+  const shadowrocketDeep = `shadowrocket://add/sub://${subUrlB64}?remarks=${encodeURIComponent(data.profileTitle)}`;
+  const streisandDeep = `streisand://import/${data.subscriptionUrl}`;
+  const isActive = !data.onHold && data.status === "active";
+  const statusLabel = data.onHold ? `\u043E\u0436\u0438\u0434\u0430\u0435\u0442 \u0430\u043A\u0442\u0438\u0432\u0430\u0446\u0438\u0438${data.onHoldDays ? ` (${data.onHoldDays} \u0434\u043D.)` : ""}` : data.status === "active" ? "\u0430\u043A\u0442\u0438\u0432\u0435\u043D" : data.status === "over_limit" ? "\u043B\u0438\u043C\u0438\u0442 \u0438\u0441\u0447\u0435\u0440\u043F\u0430\u043D" : data.status === "expired" ? "\u0441\u0440\u043E\u043A \u0438\u0441\u0442\u0451\u043A" : "\u043E\u0442\u043A\u043B\u044E\u0447\u0451\u043D";
+  const protoLabel = (p) => p === "vless-reality" ? "VLESS Reality" : p === "vmess" ? "VMess" : p === "trojan" ? "Trojan" : p === "shadowsocks" ? "Shadowsocks 2022" : "Hysteria2";
+  const safeLinkAttr = (href) => {
+    const allowed = /^(https?:|happ:|v2rayng:|clash:|sing-box:|shadowrocket:|streisand:)/i;
+    return allowed.test(href) ? escapeHtml(href) : "#";
+  };
+  const linksHtml = data.links.map(
+    (item, idx) => `
+      <div class="item" data-proto="${escapeHtml(item.protocol)}">
+        <div class="grow">
+          <div class="link-meta">
+            <span class="name">${escapeHtml(item.country ? `${item.country} \xB7 ` : "")}${escapeHtml(item.serverName)}</span>
+            <span class="chip">${escapeHtml(protoLabel(item.protocol))}</span>
+          </div>
+          <div class="link-actions">
+            <input type="text" readonly value="${escapeHtml(item.link)}" id="lnk-${idx}" aria-label="${escapeHtml(item.serverName)}" />
+            <button type="button" class="chip on" onclick="copyEl('lnk-${idx}', this)">\u041A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C</button>
+          </div>
+        </div>
+      </div>`
+  ).join("");
+  const allLinksText = data.links.map((item) => item.link).join("\n");
+  let daysLeftLabel = "";
+  if (!data.onHold && data.expiresAt) {
+    const ms = Date.parse(`${data.expiresAt}T23:59:59Z`) - Date.now();
+    if (!Number.isNaN(ms)) {
+      const d = Math.ceil(ms / 864e5);
+      daysLeftLabel = d > 0 ? `\u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C ${d} \u0434\u043D.` : "\u0438\u0441\u0442\u0451\u043A";
+    }
+  }
+  return `<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#0C0F13" />
+  <title>${escapeHtml(data.profileTitle)} \u2014 ${escapeHtml(data.userName)}</title>
+  <style>
+    :root {
+      --accent: #5EE6C1;
+      --accent-ink: #04221A;
+      --ink: #EEF2F6;
+      --ink-2: rgba(238, 242, 246, .62);
+      --ink-3: rgba(238, 242, 246, .38);
+      --bg: #0C0F13;
+      --glass: rgba(255, 255, 255, .08);
+      --glass-strong: rgba(255, 255, 255, .14);
+      --edge: rgba(255, 255, 255, .18);
+      --edge-soft: rgba(255, 255, 255, .08);
+      --shine: rgba(255, 255, 255, .28);
+      --orb: rgba(94, 230, 193, .22);
+      --shadow: 0 20px 50px rgba(0, 0, 0, .45);
+    }
+    html[data-theme="light"] {
+      --ink: #0E1419;
+      --ink-2: rgba(14, 20, 25, .62);
+      --ink-3: rgba(14, 20, 25, .42);
+      --bg: #E7ECF1;
+      --glass: rgba(255, 255, 255, .56);
+      --glass-strong: rgba(255, 255, 255, .78);
+      --edge: rgba(255, 255, 255, .85);
+      --edge-soft: rgba(14, 20, 25, .08);
+      --shine: rgba(255, 255, 255, .95);
+      --orb: rgba(94, 230, 193, .45);
+      --shadow: 0 18px 40px rgba(40, 60, 80, .14);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      min-height: 100dvh;
+      padding: 20px 16px 48px;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+    body::before, body::after {
+      content: ""; position: fixed; width: 420px; height: 420px; border-radius: 50%;
+      filter: blur(70px); z-index: -1; pointer-events: none; background: var(--orb);
+    }
+    body::before { top: -150px; left: -120px; }
+    body::after { bottom: -170px; right: -120px; opacity: .75; }
+
+    .wrap { max-width: 640px; margin: 0 auto; display: grid; gap: 14px; }
+    .glass {
+      background: var(--glass);
+      -webkit-backdrop-filter: blur(28px) saturate(180%);
+      backdrop-filter: blur(28px) saturate(180%);
+      border: 1px solid var(--edge);
+      border-radius: 28px;
+      box-shadow: inset 0 1px 0 var(--shine), inset 0 -1px 0 rgba(255,255,255,.06), var(--shadow);
+      position: relative; overflow: hidden;
+    }
+    .glass::before {
+      content: ""; position: absolute; inset: 0 0 auto 0; height: 46%;
+      background: linear-gradient(180deg, var(--shine), transparent);
+      opacity: .14; pointer-events: none;
+    }
+    .glass > * { position: relative; z-index: 1; }
+    .card { padding: 18px; }
+    .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .head-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+    .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .logo {
+      width: 44px; height: 44px; border-radius: 15px; display: grid; place-items: center; flex: none;
+      background: var(--accent); color: var(--accent-ink); font-weight: 800; font-size: 20px;
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 20px rgba(94,230,193,.28);
+    }
+    h1 { font-size: 20px; font-weight: 700; letter-spacing: -.02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sub { font-size: 13px; color: var(--ink-2); margin-top: 2px; }
+    .status { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--ink-2); white-space: nowrap; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); flex: none; }
+    .dot.off { background: transparent; border: 1.5px solid var(--ink-3); box-shadow: none; }
+
+    .meter { height: 8px; border-radius: 99px; background: rgba(255,255,255,.12); overflow: hidden; margin-top: 12px; }
+    html[data-theme="light"] .meter { background: rgba(14,20,25,.1); }
+    .meter > i { display: block; height: 100%; border-radius: 99px; background: var(--accent); width: ${Math.max(limitBytes > 0 ? 2 : 0, pct)}%; transform-origin: left center; animation: grow .9s cubic-bezier(.2,.8,.2,1) .1s both; }
+    @keyframes grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+
+    .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .stat { padding: 14px 16px; border-radius: 20px; }
+    .stat-label { font-size: 12px; color: var(--ink-2); }
+    .stat-val { font-size: 20px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .stat-hint { font-size: 11px; color: var(--ink-2); margin-top: 2px; }
+
+    .section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    .section-title { font-size: 16px; font-weight: 650; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+    .btn-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; text-decoration: none;
+      height: 44px; padding: 0 16px; border-radius: 16px; font-weight: 600; font-size: 14px;
+      background: var(--glass-strong); color: var(--ink); border: 1px solid var(--edge);
+      box-shadow: inset 0 1px 0 var(--shine); transition: transform .15s ease;
+    }
+    .btn:active { transform: scale(.97); }
+    .btn.primary {
+      background: var(--accent); color: var(--accent-ink); border-color: transparent;
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 22px rgba(94,230,193,.28);
+    }
+    .btn.hidden { display: none; }
+
+    .qr-row { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
+    .qr-row img { width: 148px; height: 148px; border-radius: 20px; background: #fff; padding: 8px; box-shadow: 0 10px 26px rgba(0,0,0,.22); }
+    .url-box { flex: 1; min-width: 220px; display: grid; gap: 8px; }
+    .link-actions { display: flex; gap: 8px; align-items: center; }
+    input[type="text"] {
+      flex: 1; min-width: 0; height: 42px; padding: 0 14px; border-radius: 14px;
+      border: 1px solid var(--edge); background: rgba(255,255,255,.06); color: var(--ink);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+    }
+    html[data-theme="light"] input[type="text"] { background: rgba(255,255,255,.65); }
+    .chip {
+      display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--edge);
+      font-size: 12px; padding: 6px 12px; border-radius: 99px; background: var(--glass-strong);
+      color: var(--ink-2); cursor: pointer; white-space: nowrap; font-family: inherit; text-decoration: none;
+    }
+    .chip.on { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
+
+    .list { padding: 4px 0; }
+    .item { display: flex; gap: 12px; padding: 12px 0; }
+    .item.hidden { display: none; }
+    .item + .item { border-top: 1px solid var(--edge-soft); }
+    .grow { flex: 1; min-width: 0; display: grid; gap: 8px; }
+    .link-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .name { font-size: 14px; font-weight: 600; }
+
+    .toast {
+      position: fixed; top: max(14px, env(safe-area-inset-top)); left: 50%; transform: translate(-50%, -120%);
+      padding: 10px 16px; border-radius: 18px; font-size: 13px; font-weight: 600;
+      display: flex; align-items: center; gap: 8px; z-index: 50; opacity: 0;
+      transition: transform .35s cubic-bezier(.2,.9,.2,1), opacity .25s ease;
+    }
+    .toast.show { transform: translate(-50%, 0); opacity: 1; }
+    .check { width: 18px; height: 18px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; font-size: 11px; }
+    .foot { text-align: center; font-size: 12px; color: var(--ink-2); padding-top: 4px; }
+    .foot a { color: var(--accent); text-decoration: none; font-weight: 600; }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+  </style>
+</head>
+<body>
+  <div class="glass toast" id="toast"><span class="check">\u2713</span><span id="toast-text">\u0421\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u043D\u043E</span></div>
+
+  <div class="wrap">
+    <div class="glass card">
+      <div class="head">
+        <div class="brand">
+          <div class="logo">V</div>
+          <div style="min-width:0">
+            <h1>${escapeHtml(data.profileTitle)}</h1>
+            <div class="sub">${escapeHtml(data.userName)}</div>
+          </div>
+        </div>
+        <div class="head-right">
+          <span class="status"><span class="dot ${isActive ? "" : "off"}"></span>${escapeHtml(statusLabel)}</span>
+          <button type="button" class="chip" id="theme-btn" onclick="toggleTheme()" aria-label="\u0421\u043C\u0435\u043D\u0438\u0442\u044C \u0442\u0435\u043C\u0443">\u0422\u0435\u043C\u0430</button>
+        </div>
+      </div>
+      ${limitBytes > 0 ? `<div class="meter"><i></i></div><div class="sub" style="margin-top:8px;font-variant-numeric:tabular-nums">\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D\u043E ${escapeHtml(formatBytes(usedBytes))} \u0438\u0437 ${escapeHtml(String(data.trafficLimitGb))} \u0413\u0411 \xB7 \u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C ${escapeHtml(formatBytes(remainingBytes))}</div>` : ""}
+    </div>
+
+    ${data.announceText ? `<div class="glass card" style="font-size:13px;line-height:1.5">${escapeHtml(data.announceText)}</div>` : ""}
+
+    <div class="stats">
+      <div class="glass stat">
+        <div class="stat-label">\u0422\u0440\u0430\u0444\u0438\u043A</div>
+        <div class="stat-val">${escapeHtml(formatBytes(usedBytes))}</div>
+      </div>
+      <div class="glass stat">
+        <div class="stat-label">\u041B\u0438\u043C\u0438\u0442</div>
+        <div class="stat-val">${data.trafficLimitGb ? `${escapeHtml(String(data.trafficLimitGb))} \u0413\u0411` : "\u221E"}</div>
+      </div>
+      <div class="glass stat">
+        <div class="stat-label">\u0414\u0435\u0439\u0441\u0442\u0432\u0443\u0435\u0442 \u0434\u043E</div>
+        <div class="stat-val" style="font-size:17px">${escapeHtml(data.expiresAt || "\u0431\u0435\u0441\u0441\u0440\u043E\u0447\u043D\u043E")}</div>
+        ${daysLeftLabel ? `<div class="stat-hint">${escapeHtml(daysLeftLabel)}</div>` : ""}
+      </div>
+      <div class="glass stat">
+        <div class="stat-label">\u0423\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430</div>
+        <div class="stat-val">${data.maxDevices ? `${escapeHtml(String(data.deviceCount ?? 0))} / ${escapeHtml(String(data.maxDevices))}` : `${escapeHtml(String(data.deviceCount ?? 0))} / \u221E`}</div>
+        ${data.maxDevices ? `<div class="stat-hint">${(data.deviceCount ?? 0) >= data.maxDevices ? "\u043B\u0438\u043C\u0438\u0442 \u0437\u0430\u043F\u043E\u043B\u043D\u0435\u043D" : `\u0441\u0432\u043E\u0431\u043E\u0434\u043D\u043E ${data.maxDevices - (data.deviceCount ?? 0)}`}</div>` : ""}
+      </div>
+    </div>
+
+    <div class="glass card">
+      <div class="section-head" style="margin-bottom:8px">
+        <div class="section-title">\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u0432 \u043E\u0434\u0438\u043D \u0442\u0430\u043F</div>
+        <span class="sub" id="os-detected"></span>
+      </div>
+      <div class="chips" id="os-tabs">
+        <button type="button" class="chip on" data-os="all" onclick="filterOs('all')">\u0412\u0441\u0435</button>
+        <button type="button" class="chip" data-os="ios" onclick="filterOs('ios')">iOS</button>
+        <button type="button" class="chip" data-os="android" onclick="filterOs('android')">Android</button>
+        <button type="button" class="chip" data-os="desktop" onclick="filterOs('desktop')">\u041F\u041A</button>
+      </div>
+      <div class="btn-grid" id="client-grid">
+        <a class="btn primary" data-os="ios android desktop" href="${safeLinkAttr(data.happDeepLink)}">\u041E\u0442\u043A\u0440\u044B\u0442\u044C \u0432 Happ</a>
+        <a class="btn" data-os="ios android desktop" href="${safeLinkAttr(data.happRoutingDeepLink)}">\u0420\u043E\u0443\u0442\u0438\u043D\u0433 Happ</a>
+        <a class="btn" data-os="android desktop" href="${safeLinkAttr(v2rayUrl)}">v2rayNG / v2rayN</a>
+        <a class="btn" data-os="desktop android" href="${safeLinkAttr(clashDeep)}">Clash / Mihomo</a>
+        <a class="btn" data-os="ios android desktop" href="${safeLinkAttr(singboxDeep)}">sing-box</a>
+        <a class="btn" data-os="ios" href="${safeLinkAttr(shadowrocketDeep)}">Shadowrocket</a>
+        <a class="btn" data-os="ios" href="${safeLinkAttr(streisandDeep)}">Streisand</a>
+      </div>
+    </div>
+
+    <div class="glass card">
+      <div class="section-head">
+        <div class="section-title">QR-\u043A\u043E\u0434 \u0438 \u0441\u0441\u044B\u043B\u043A\u0430 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <a class="chip" href="${safeLinkAttr(data.clashUrl)}" target="_blank" rel="noopener noreferrer">Clash YAML</a>
+          <a class="chip" href="${safeLinkAttr(data.singboxUrl)}" target="_blank" rel="noopener noreferrer">sing-box JSON</a>
+        </div>
+      </div>
+      <div class="qr-row">
+        <img src="${escapeHtml(data.qrDataUrl)}" alt="QR \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438" />
+        <div class="url-box">
+          <div class="link-actions">
+            <input type="text" readonly value="${escapeHtml(data.subscriptionUrl)}" id="sub-url" />
+            <button type="button" class="chip on" onclick="copyEl('sub-url', this)">\u041A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C</button>
+          </div>
+          <div class="sub" style="line-height:1.5">
+            \u041F\u043E\u0434\u043F\u0438\u0441\u043A\u0430 \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438 \u043E\u0431\u043D\u043E\u0432\u043B\u044F\u0435\u0442 \u0441\u0435\u0440\u0432\u0435\u0440\u044B \u0438 \u043A\u043B\u044E\u0447\u0438. \u0414\u043E\u0441\u0442\u0443\u043F\u043D\u044B \u0444\u043E\u0440\u043C\u0430\u0442\u044B: Happ, VLESS, SS-2022, Hysteria2, Clash \u0438 sing-box.
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="glass card">
+      <div class="section-head">
+        <div class="section-title">\u041F\u0440\u044F\u043C\u044B\u0435 \u0441\u0441\u044B\u043B\u043A\u0438 (${data.links.length})</div>
+        ${data.links.length > 0 ? `<button type="button" class="chip on" onclick="copyAllLinks(this)">\u041A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0432\u0441\u0435</button>` : ""}
+      </div>
+      ${data.links.length > 0 ? `
+      <div class="chips" id="proto-tabs">
+        <button type="button" class="chip on" data-proto="all" onclick="filterProto('all')">\u0412\u0441\u0435</button>
+        <button type="button" class="chip" data-proto="vless-reality" onclick="filterProto('vless-reality')">VLESS</button>
+        <button type="button" class="chip" data-proto="vmess" onclick="filterProto('vmess')">VMess</button>
+        <button type="button" class="chip" data-proto="trojan" onclick="filterProto('trojan')">Trojan</button>
+        <button type="button" class="chip" data-proto="shadowsocks" onclick="filterProto('shadowsocks')">SS-2022</button>
+        <button type="button" class="chip" data-proto="hysteria2" onclick="filterProto('hysteria2')">Hysteria2</button>
+      </div>` : ""}
+      <div class="list" id="links-list">
+        ${linksHtml || '<div class="sub">\u0410\u043A\u0442\u0438\u0432\u043D\u044B\u0435 \u0441\u0435\u0440\u0432\u0435\u0440\u044B \u043F\u043E\u043A\u0430 \u043D\u0435 \u043D\u0430\u0437\u043D\u0430\u0447\u0435\u043D\u044B.</div>'}
+      </div>
+      <textarea id="all-links-buf" style="position:fixed;left:-9999px;top:-9999px" readonly aria-hidden="true">${escapeHtml(allLinksText)}</textarea>
+    </div>
+
+    <div class="foot">
+      ${data.supportUrl ? `\u041D\u0443\u0436\u043D\u0430 \u043F\u043E\u043C\u043E\u0449\u044C? <a href="${safeLinkAttr(data.supportUrl)}" target="_blank" rel="noopener noreferrer">\u041F\u043E\u0434\u0434\u0435\u0440\u0436\u043A\u0430</a>` : "\u041D\u0438\u043A\u043E\u043C\u0443 \u043D\u0435 \u043F\u0435\u0440\u0435\u0434\u0430\u0432\u0430\u0439\u0442\u0435 \u044D\u0442\u0443 \u0441\u0441\u044B\u043B\u043A\u0443 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438."}
+    </div>
+  </div>
+
+  <script>
+    var timer;
+    function applyTheme(t) {
+      document.documentElement.setAttribute('data-theme', t);
+      var btn = document.getElementById('theme-btn');
+      if (btn) btn.textContent = t === 'light' ? '\u0422\u0451\u043C\u043D\u0430\u044F' : '\u0421\u0432\u0435\u0442\u043B\u0430\u044F';
+    }
+    (function initTheme() {
+      var saved = null;
+      try { saved = localStorage.getItem('sub-theme'); } catch (e) {}
+      if (!saved) {
+        saved = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+      }
+      applyTheme(saved);
+    })();
+    function toggleTheme() {
+      var cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+      applyTheme(cur);
+      try { localStorage.setItem('sub-theme', cur); } catch (e) {}
+    }
+    function showToast(msg) {
+      var el = document.getElementById('toast');
+      var txt = document.getElementById('toast-text');
+      if (!el || !txt) return;
+      txt.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(timer);
+      timer = setTimeout(function() { el.classList.remove('show'); }, 1800);
+    }
+    function copyRaw(text, btn) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(function() {});
+      } else {
+        var ta = document.getElementById('all-links-buf');
+        if (ta) { ta.value = text; ta.select(); document.execCommand('copy'); }
+      }
+      if (btn) {
+        var old = btn.textContent;
+        btn.textContent = '\u0413\u043E\u0442\u043E\u0432\u043E';
+        setTimeout(function() { btn.textContent = old; }, 1400);
+      }
+      showToast('\u0421\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u043D\u043E \u0432 \u0431\u0443\u0444\u0435\u0440');
+    }
+    function copyEl(id, btn) {
+      var el = document.getElementById(id);
+      if (!el) return;
+      el.select();
+      copyRaw(el.value, btn);
+    }
+    function copyAllLinks(btn) {
+      var ta = document.getElementById('all-links-buf');
+      if (!ta || !ta.value) return;
+      copyRaw(ta.value, btn);
+    }
+    function filterOs(os) {
+      var tabs = document.querySelectorAll('#os-tabs .chip');
+      for (var i = 0; i < tabs.length; i++) {
+        tabs[i].classList.toggle('on', tabs[i].getAttribute('data-os') === os);
+      }
+      var btns = document.querySelectorAll('#client-grid .btn');
+      for (var j = 0; j < btns.length; j++) {
+        var tags = btns[j].getAttribute('data-os') || '';
+        btns[j].classList.toggle('hidden', os !== 'all' && tags.indexOf(os) === -1);
+      }
+    }
+    function filterProto(proto) {
+      var tabs = document.querySelectorAll('#proto-tabs .chip');
+      for (var i = 0; i < tabs.length; i++) {
+        tabs[i].classList.toggle('on', tabs[i].getAttribute('data-proto') === proto);
+      }
+      var items = document.querySelectorAll('#links-list .item');
+      for (var j = 0; j < items.length; j++) {
+        var p = items[j].getAttribute('data-proto') || '';
+        items[j].classList.toggle('hidden', proto !== 'all' && p !== proto);
+      }
+    }
+    (function detectOs() {
+      var ua = (navigator.userAgent || '').toLowerCase();
+      var label = '';
+      var os = 'all';
+      if (/iphone|ipad|ipod/.test(ua)) { os = 'ios'; label = 'iOS'; }
+      else if (/android/.test(ua)) { os = 'android'; label = 'Android'; }
+      else if (/macintosh|windows|linux/.test(ua)) { os = 'desktop'; label = '\u041F\u041A'; }
+      var badge = document.getElementById('os-detected');
+      if (badge && label) badge.textContent = '\u0423\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E: ' + label;
+      if (os !== 'all') filterOs(os);
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+// server/vpsBundle.ts
+import fs5 from "node:fs";
+import path4 from "node:path";
+import JSZip from "jszip";
+var VPS_DIR = path4.resolve(process.cwd(), "vps-deploy");
+function collectFiles(rootDir, currentDir, out) {
+  const entries = fs5.readdirSync(currentDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name === "__pycache__" || entry.name === ".pytest_cache" || entry.name.endsWith(".pyc")) {
+      continue;
+    }
+    const fullPath = path4.join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      collectFiles(rootDir, fullPath, out);
+    } else if (entry.isFile()) {
+      out.push(fullPath);
+    }
+  }
+}
+async function buildVpsBundleZip() {
+  const zip = new JSZip();
+  if (!fs5.existsSync(VPS_DIR)) {
+    throw new Error("vps-deploy directory not found");
+  }
+  const files = [];
+  collectFiles(VPS_DIR, VPS_DIR, files);
+  for (const absPath of files) {
+    const resolved = path4.resolve(absPath);
+    if (!resolved.startsWith(VPS_DIR + path4.sep)) {
+      continue;
+    }
+    const relPath = path4.relative(VPS_DIR, resolved).split(path4.sep).join("/");
+    const content = fs5.readFileSync(resolved);
+    zip.file(`xray-reality-panel/${relPath}`, content);
+  }
+  return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE", compressionOptions: { level: 6 } });
+}
+function listVpsBundleFiles() {
+  if (!fs5.existsSync(VPS_DIR)) return [];
+  const files = [];
+  collectFiles(VPS_DIR, VPS_DIR, files);
+  return files.map((absPath) => path4.relative(VPS_DIR, absPath).split(path4.sep).join("/")).sort((a, b) => a.localeCompare(b));
+}
+
+// server.ts
+var PORT = Number(process.env.PORT || 3e3);
+var SESSION_COOKIE_NAME = "xray_panel_session";
+var app = express();
+app.set("trust proxy", 1);
+app.set("etag", false);
+app.use(express.json({ limit: "1mb" }));
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  next();
+});
+app.use("/api", (_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+  next();
+});
+function parseCookies(cookieHeader) {
+  const result = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+function getClientIp(req) {
+  const fwd = req.headers["x-forwarded-for"];
+  if (typeof fwd === "string" && fwd.trim()) {
+    return fwd.split(",")[0].trim();
+  }
+  return req.ip || req.socket.remoteAddress || "unknown";
+}
+function getSessionTokenFromRequest(req) {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === "string" && authHeader.toLowerCase().startsWith("bearer ")) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  return cookies[SESSION_COOKIE_NAME] || null;
+}
+function isHttpsRequest(req) {
+  const xfProto = req.headers["x-forwarded-proto"];
+  if (typeof xfProto === "string" && xfProto.trim()) {
+    return xfProto.split(",")[0].trim().toLowerCase() === "https";
+  }
+  return req.secure || req.protocol === "https";
+}
+function setSessionCookie(req, res, token, maxAgeSeconds) {
+  const https = isHttpsRequest(req);
+  const cookie = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    "Path=/",
+    "HttpOnly",
+    ...https ? ["Secure", "SameSite=None", "Partitioned"] : ["SameSite=Lax"],
+    `Max-Age=${maxAgeSeconds}`
+  ].join("; ");
+  res.setHeader("Set-Cookie", cookie);
+}
+function clearSessionCookie(req, res) {
+  const https = isHttpsRequest(req);
+  const cookie = [
+    `${SESSION_COOKIE_NAME}=`,
+    "Path=/",
+    "HttpOnly",
+    ...https ? ["Secure", "SameSite=None", "Partitioned"] : ["SameSite=Lax"],
+    "Max-Age=0"
+  ].join("; ");
+  res.setHeader("Set-Cookie", cookie);
+}
+function verifyCsrfProtection(req, res, next) {
+  const method = req.method.toUpperCase();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+    next();
+    return;
+  }
+  if (req.headers["x-requested-with"] === "XrayPanel") {
+    next();
+    return;
+  }
+  const origin = req.headers.origin;
+  const host = req.headers["x-forwarded-host"] || req.headers.host;
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost === host.split(",")[0].trim()) {
+        next();
+        return;
+      }
+    } catch {
+    }
+  }
+  res.status(403).json({ error: "Cross-site request blocked. Missing required request header." });
+}
+function requireAuth(req, res, next) {
+  const token = getSessionTokenFromRequest(req);
+  const session = verifySession(token);
+  if (!session) {
+    res.status(401).json({ error: "\u0422\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u0432\u0445\u043E\u0434 \u0432 \u043F\u0430\u043D\u0435\u043B\u044C." });
+    return;
+  }
+  const admin = getAdminById(session.adminId);
+  if (!admin || !admin.enabled) {
+    res.status(401).json({ error: "\u0421\u0435\u0441\u0441\u0438\u044F \u0438\u0441\u0442\u0435\u043A\u043B\u0430 \u0438\u043B\u0438 \u0430\u043A\u043A\u0430\u0443\u043D\u0442 \u043E\u0442\u043A\u043B\u044E\u0447\u0451\u043D." });
+    return;
+  }
+  req.adminRecord = admin;
+  req.adminAccount = toSafeAdmin(admin);
+  req.adminUser = admin.username;
+  const effectiveMustChange = admin.mustChangePassword && !(admin.role === "owner" && isEnvPasswordConfigured());
+  if (effectiveMustChange && req.path !== "/auth/change-password" && req.path !== "/auth/status" && req.path !== "/auth/logout") {
+    res.status(403).json({
+      error: "\u041D\u0435\u043E\u0431\u0445\u043E\u0434\u0438\u043C\u043E \u0441\u043C\u0435\u043D\u0438\u0442\u044C \u0432\u0440\u0435\u043C\u0435\u043D\u043D\u044B\u0439 \u043F\u0430\u0440\u043E\u043B\u044C \u043F\u0435\u0440\u0435\u0434 \u0440\u0430\u0431\u043E\u0442\u043E\u0439 \u0441 \u043F\u0430\u043D\u0435\u043B\u044C\u044E.",
+      code: "MUST_CHANGE_PASSWORD"
+    });
+    return;
+  }
+  next();
+}
+function requireOwner(req, res, next) {
+  if (req.adminRecord?.role !== "owner") {
+    res.status(403).json({ error: "Owner permission required for this action." });
+    return;
+  }
+  next();
+}
+function resolvePublicBaseUrl(req) {
+  const db = loadDb();
+  if (db.settings.panelPublicUrl && db.settings.panelPublicUrl.trim()) {
+    return db.settings.panelPublicUrl.trim().replace(/\/+$/, "");
+  }
+  if (process.env.APP_URL && process.env.APP_URL.startsWith("http")) {
+    return process.env.APP_URL.replace(/\/+$/, "");
+  }
+  const proto = (req.headers["x-forwarded-proto"] || req.protocol || "https").split(",")[0].trim();
+  const host = (req.headers["x-forwarded-host"] || req.headers.host || `localhost:${PORT}`).split(",")[0].trim();
+  return `${proto}://${host}`;
+}
+function toSafeSettings() {
+  const db = loadDb();
+  const s = db.settings;
+  const paths = getPaths();
+  const { privateKey, warp, ...rest } = s;
+  const safeWarp = {
+    ...defaultWarpSettings(),
+    ...warp || {},
+    privateKey: ""
+  };
+  return {
+    ...rest,
+    routing: {
+      ...defaultRoutingSettings(),
+      ...s.routing || {},
+      customRules: Array.isArray(s.routing?.customRules) ? s.routing.customRules : []
+    },
+    warp: safeWarp,
+    hasWarpPrivateKey: Boolean(warp?.privateKey?.trim()),
+    hasPrivateKey: Boolean(privateKey),
+    privateKeyPreview: maskSecret(privateKey),
+    xrayBinaryAvailable: detectXrayBinary().available,
+    configPath: paths.configPath,
+    backupDir: paths.backupDir,
+    encryptionEnvConfigured: isEncryptionEnvConfigured()
+  };
+}
+function serializeUserWithStatus(u, baseUrl) {
+  const db = loadDb();
+  const owner = db.admins.find((a) => a.id === u.ownerAdminId);
+  const sub = getOrCreateSubscription(u);
+  return {
+    ...u,
+    ownerUsername: owner?.username || "admin",
+    status: getUserStatus(u),
+    usedBytes: u.uploadBytes + u.downloadBytes,
+    subscription: toSubscriptionInfo(sub, u, baseUrl)
+  };
+}
+function getActiveCountByServer(excludeUserId) {
+  const db = loadDb();
+  const now = /* @__PURE__ */ new Date();
+  const counts = /* @__PURE__ */ new Map();
+  for (const srv of db.servers) counts.set(srv.id, 0);
+  for (const u of db.users) {
+    if (excludeUserId && u.id === excludeUserId) continue;
+    if (!isUserEligibleForConfig(u, now)) continue;
+    for (const sid of u.allowedServerIds) {
+      counts.set(sid, (counts.get(sid) || 0) + 1);
+    }
+  }
+  return counts;
+}
+function getServerMap() {
+  const db = loadDb();
+  return new Map(db.servers.map((s) => [s.id, s]));
+}
+function getPrimaryServer() {
+  const db = loadDb();
+  return db.servers.find((s) => s.isPrimary) || db.servers[0];
+}
+function auditActor(req) {
+  return {
+    actor: req.adminUser || "admin",
+    actorAdminId: req.adminRecord?.id || null,
+    actorRole: req.adminRecord?.role || "admin",
+    ip: getClientIp(req)
+  };
+}
+function syncAffectedServers(serverIds, req) {
+  const db = loadDb();
+  const actor = auditActor(req);
+  const uniqueIds = Array.from(new Set(serverIds));
+  for (const sid of uniqueIds) {
+    const srv = db.servers.find((s) => s.id === sid);
+    if (srv && srv.enabled) {
+      syncConfigForServer(srv, actor.actor, actor.actorAdminId, actor.actorRole, actor.ip);
+    }
+  }
+}
+var setupPasswordSchema = z.object({
+  username: z.string().trim().min(2).max(32).regex(/^[a-zA-Z0-9._-]+$/).optional(),
+  password: z.string().min(8, "Password must be at least 8 characters").max(128)
+});
+var loginSchema = z.object({
+  username: z.string().trim().max(64).optional(),
+  password: z.string().min(1, "Password is required").max(128)
+});
+var changePasswordSchema = z.object({
+  currentPassword: z.string().min(1).max(128).optional(),
+  newPassword: z.string().min(8, "New password must be at least 8 characters").max(128)
+});
+var protocolEnum = z.enum(["vless-reality", "vmess", "trojan", "shadowsocks", "hysteria2"]);
+var resetStrategyEnum = z.enum(["no_reset", "day", "week", "month"]);
+var createAdminSchema = z.object({
+  username: z.string().trim().min(2).max(32).regex(/^[a-zA-Z0-9._-]+$/),
+  role: z.enum(["owner", "admin"]).optional(),
+  password: z.string().min(8).max(128).optional(),
+  generatePassword: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+  mustChangePassword: z.boolean().optional(),
+  canManageAllUsers: z.boolean().optional(),
+  maxUsers: z.union([z.number().int().min(0).max(1e5), z.null()]).optional(),
+  maxTotalTrafficGb: z.union([z.number().positive().max(1e6), z.null()]).optional(),
+  allowedServerIds: z.array(z.string().min(1)).optional(),
+  allowedProtocols: z.array(protocolEnum).min(1).optional()
+});
+var updateAdminSchema = z.object({
+  enabled: z.boolean().optional(),
+  mustChangePassword: z.boolean().optional(),
+  canManageAllUsers: z.boolean().optional(),
+  password: z.string().min(8).max(128).optional(),
+  generatePassword: z.boolean().optional(),
+  maxUsers: z.union([z.number().int().min(0).max(1e5), z.null()]).optional(),
+  maxTotalTrafficGb: z.union([z.number().positive().max(1e6), z.null()]).optional(),
+  allowedServerIds: z.array(z.string().min(1)).optional(),
+  allowedProtocols: z.array(protocolEnum).min(1).optional()
+});
+var createServerSchema = z.object({
+  name: z.string().trim().min(2).max(64),
+  address: z.string().trim().min(1).max(255),
+  country: z.string().trim().min(2).max(8),
+  port: z.number().int().min(1).max(65535),
+  endpointUrl: z.string().trim().max(255).optional(),
+  credentials: z.string().max(1024).optional(),
+  sni: z.string().trim().min(1).max(255),
+  serverNames: z.array(z.string().trim().min(1).max(255)).optional(),
+  dest: z.string().trim().max(260).optional(),
+  fingerprint: z.enum(["chrome", "firefox", "safari", "ios", "android", "edge", "random"]).optional(),
+  flow: z.enum(["xtls-rprx-vision", ""]).optional(),
+  networkType: z.enum(["tcp", "grpc", "ws"]).optional(),
+  shortIds: z.array(z.string().trim().regex(/^[0-9a-f]{0,16}$/i)).min(1).max(8).optional(),
+  maxUsers: z.union([z.number().int().min(1).max(1e5), z.null()]).optional(),
+  maxMonthlyTrafficGb: z.union([z.number().positive().max(1e7), z.null()]).optional(),
+  enabled: z.boolean().optional(),
+  ssEnabled: z.boolean().optional(),
+  ssPort: z.number().int().min(1).max(65535).optional(),
+  ssCipher: z.enum(["2022-blake3-aes-256-gcm", "2022-blake3-aes-128-gcm", "2022-blake3-chacha20-poly1305"]).optional(),
+  hy2Enabled: z.boolean().optional(),
+  hy2Port: z.number().int().min(1).max(65535).optional(),
+  hy2Sni: z.string().trim().min(1).max(255).optional(),
+  hy2Insecure: z.boolean().optional(),
+  hy2ObfsPassword: z.string().max(128).optional(),
+  vmessEnabled: z.boolean().optional(),
+  vmessPort: z.number().int().min(1).max(65535).optional(),
+  vmessNetwork: z.enum(["ws", "tcp"]).optional(),
+  vmessSecurity: z.enum(["auto", "aes-128-gcm", "chacha20-poly1305", "none"]).optional(),
+  vmessPath: z.string().trim().min(1).max(128).optional(),
+  vmessHost: z.string().trim().max(255).optional(),
+  vmessTls: z.boolean().optional(),
+  trojanEnabled: z.boolean().optional(),
+  trojanPort: z.number().int().min(1).max(65535).optional(),
+  trojanSni: z.string().trim().max(255).optional(),
+  trojanAllowInsecure: z.boolean().optional(),
+  diskPercent: z.number().min(0).max(100).optional(),
+  tlsCertExpiresAt: z.union([z.string().min(4).max(64), z.null()]).optional(),
+  realityKeyExpiresAt: z.union([z.string().min(4).max(64), z.null()]).optional()
+});
+var updateServerSchema = createServerSchema.partial();
+var createUserSchema = z.object({
+  name: z.string().trim().min(2, "Name must be at least 2 characters").max(48, "Name must be 48 characters or fewer").regex(/^[a-zA-Z0-9._-]+$/, "Use letters, numbers, dots, underscores, or hyphens"),
+  trafficLimitGb: z.union([z.number().positive().max(1e5), z.null()]).optional(),
+  expiresAt: z.union([z.string().regex(/^\d{4}-\d{2}-\d{2}$/), z.literal(""), z.null()]).optional(),
+  notes: z.string().max(400).optional(),
+  enabled: z.boolean().optional(),
+  allowedServerIds: z.array(z.string().min(1)).optional(),
+  protocol: protocolEnum.optional(),
+  maxDevices: z.union([z.number().int().min(1).max(100), z.null()]).optional(),
+  onHold: z.boolean().optional(),
+  onHoldDays: z.union([z.number().int().min(1).max(3650), z.null()]).optional(),
+  trafficResetStrategy: resetStrategyEnum.optional(),
+  squadIds: z.array(z.string().min(1)).max(20).optional()
+});
+var updateUserSchema = z.object({
+  name: z.string().trim().min(2).max(48).regex(/^[a-zA-Z0-9._-]+$/).optional(),
+  trafficLimitGb: z.union([z.number().positive().max(1e5), z.null()]).optional(),
+  expiresAt: z.union([z.string().regex(/^\d{4}-\d{2}-\d{2}$/), z.literal(""), z.null()]).optional(),
+  notes: z.string().max(400).optional(),
+  enabled: z.boolean().optional(),
+  resetTraffic: z.boolean().optional(),
+  regenerateUuid: z.boolean().optional(),
+  allowedServerIds: z.array(z.string().min(1)).optional(),
+  protocol: protocolEnum.optional(),
+  maxDevices: z.union([z.number().int().min(1).max(100), z.null()]).optional(),
+  onHold: z.boolean().optional(),
+  onHoldDays: z.union([z.number().int().min(1).max(3650), z.null()]).optional(),
+  trafficResetStrategy: resetStrategyEnum.optional(),
+  squadIds: z.array(z.string().min(1)).max(20).optional()
+});
+var bulkUserSchema = z.object({
+  userIds: z.array(z.string().min(1)).min(1).max(200),
+  action: z.enum(["disable", "enable", "extend_expiry", "reset_traffic"]),
+  days: z.number().int().min(1).max(3650).optional()
+});
+var updateSettingsSchema = z.object({
+  serverAddress: z.string().trim().min(1).max(255).optional(),
+  port: z.number().int().min(1).max(65535).optional(),
+  sni: z.string().trim().min(1).max(255).optional(),
+  serverNames: z.array(z.string().trim().min(1).max(255)).min(1).max(16).optional(),
+  dest: z.string().trim().min(3).max(260).optional(),
+  fingerprint: z.enum(["chrome", "firefox", "safari", "ios", "android", "edge", "random"]).optional(),
+  flow: z.enum(["xtls-rprx-vision", ""]).optional(),
+  networkType: z.enum(["tcp", "grpc", "ws"]).optional(),
+  shortIds: z.array(z.string().trim().regex(/^[0-9a-f]{0,16}$/i)).min(1).max(8).optional(),
+  statsApiPort: z.number().int().min(1024).max(65535).optional(),
+  statsIntervalSeconds: z.number().int().min(30).max(3600).optional(),
+  panelPublicUrl: z.string().trim().max(255).refine((v) => v === "" || /^https?:\/\/.+/i.test(v), "Public URL must start with http:// or https://").optional(),
+  xrayLogLevel: z.enum(["debug", "info", "warning", "error", "none"]).optional(),
+  subProfileTitle: z.string().trim().min(1).max(25).optional(),
+  subUpdateIntervalHours: z.number().int().min(1).max(168).optional(),
+  subSupportUrl: z.string().trim().max(255).refine((v) => v === "" || /^https?:\/\/.+/i.test(v), "Support URL must start with http:// or https://").optional(),
+  subWebPageUrl: z.string().trim().max(255).refine((v) => v === "" || /^https?:\/\/.+/i.test(v), "Web page URL must start with http:// or https://").optional(),
+  subAnnounceText: z.string().max(240).optional(),
+  happRoutingPreset: z.enum(["balanced-ru", "global-proxy", "privacy-strict"]).optional(),
+  happEnableFragment: z.boolean().optional(),
+  subRemarkTemplate: z.string().max(120).optional(),
+  routing: z.object({
+    blockBitTorrent: z.boolean(),
+    blockPrivateIp: z.boolean(),
+    blockAds: z.boolean(),
+    blockQuic: z.boolean(),
+    directRu: z.boolean(),
+    customRules: z.array(
+      z.object({
+        id: z.string().min(1).max(64),
+        enabled: z.boolean(),
+        name: z.string().trim().min(1).max(64),
+        matchType: z.enum(["domain", "ip", "protocol"]),
+        values: z.array(z.string().trim().min(1).max(128)).max(50),
+        outboundTag: z.enum(["direct", "block", "warp"])
+      })
+    ).max(50)
+  }).optional(),
+  warp: z.object({
+    enabled: z.boolean(),
+    endpoint: z.string().trim().max(128),
+    privateKey: z.string().trim().max(128).optional(),
+    publicKey: z.string().trim().max(128),
+    addresses: z.array(z.string().trim().min(1).max(64)).max(6),
+    mtu: z.number().int().min(1e3).max(1500)
+  }).optional()
+});
+var squadSchema = z.object({
+  name: z.string().trim().min(2).max(64),
+  description: z.string().trim().max(240).optional(),
+  serverIds: z.array(z.string().min(1)).max(100),
+  protocols: z.array(protocolEnum).min(1).max(5),
+  defaultTrafficLimitGb: z.union([z.number().positive().max(1e5), z.null()]).optional(),
+  defaultMaxDevices: z.union([z.number().int().min(1).max(100), z.null()]).optional(),
+  defaultResetStrategy: resetStrategyEnum.optional(),
+  defaultOnHoldDays: z.union([z.number().int().min(1).max(3650), z.null()]).optional()
+});
+loadDb();
+function buildServerConfigsSnapshot(now = /* @__PURE__ */ new Date()) {
+  const db = loadDb();
+  const configs = {};
+  for (const srv of db.servers) {
+    const existing = db.appliedConfigByServer[srv.id] || (srv.isPrimary ? db.appliedConfigJson : null);
+    if (existing) {
+      configs[srv.id] = existing;
+      continue;
+    }
+    const eligibleUsers = db.users.filter(
+      (u) => u.allowedServerIds.includes(srv.id) && isUserEligibleForConfig(u, now)
+    );
+    const cfgUsers = srv.shareEnabled ? [...eligibleUsers, getServerShareClient(srv)] : eligibleUsers;
+    configs[srv.id] = JSON.stringify(
+      buildXrayConfig(
+        cfgUsers,
+        serverToPanelSettings(srv, db.settings),
+        now,
+        serverToSsOptions(srv),
+        serverToVmessOptions(srv),
+        serverToTrojanOptions(srv)
+      ),
+      null,
+      2
+    );
+  }
+  return configs;
+}
+async function performFullEncryptedBackup(trigger, actor) {
+  const db = loadDb();
+  const cfg = getBackupConfig();
+  const now = /* @__PURE__ */ new Date();
+  const serverConfigs = buildServerConfigsSnapshot(now);
+  const { fullBackups: _omitFullBackups, ...dbSnapshot } = db;
+  try {
+    const { record, filePath } = createEncryptedBackupArchive({
+      trigger,
+      dbSnapshot,
+      serverConfigs
+    });
+    const uploadRes = await uploadBackupToRemoteTarget(filePath, record.fileName);
+    record.remoteTarget = uploadRes.target;
+    record.remoteStatus = uploadRes.status;
+    record.remoteError = uploadRes.error;
+    const { kept, deleted } = rotateBackups([record, ...db.fullBackups], cfg.retentionCount, cfg.dir);
+    db.fullBackups = kept;
+    saveDb();
+    appendLog(
+      uploadRes.status === "failed" ? "warning" : "info",
+      "backup",
+      `Created encrypted ${trigger} backup ${record.fileName} (${record.serverConfigCount} server config(s), remote: ${record.remoteStatus}${deleted.length > 0 ? `, rotated ${deleted.length}` : ""})`
+    );
+    addAudit({
+      ...actor,
+      action: trigger === "pre_restore" ? "backup.pre_restore_created" : "backup.created",
+      target: record.fileName,
+      objectType: "backup_archive",
+      objectId: record.id,
+      detail: `Encrypted (${cfg.encryptionSource}) \xB7 ${record.serverConfigCount} config(s) \xB7 remote=${record.remoteStatus} \xB7 rotated=${deleted.length}`,
+      outcome: uploadRes.status === "failed" ? "warning" : "success"
+    });
+    return { ok: true, record, rotatedCount: deleted.length };
+  } catch (err) {
+    const safeMsg = redactSecrets(err instanceof Error ? err.message : "Backup creation failed");
+    appendLog("error", "backup", `Backup failed (${trigger}): ${safeMsg}`);
+    addAudit({
+      ...actor,
+      action: "backup.failed",
+      target: trigger,
+      objectType: "backup_archive",
+      objectId: trigger,
+      detail: safeMsg,
+      outcome: "failure"
+    });
+    return { ok: false, error: safeMsg };
+  }
+}
+var schedulerTimer = null;
+function startBackgroundScheduler() {
+  if (schedulerTimer) clearInterval(schedulerTimer);
+  const db = loadDb();
+  const intervalMs = Math.max(30, db.settings.statsIntervalSeconds || 180) * 1e3;
+  schedulerTimer = setInterval(() => {
+    try {
+      runTrafficSyncAndEnforcement("scheduler", "127.0.0.1");
+    } catch (err) {
+      console.error("Background stats/expiry task failed:", redactSecrets(String(err)));
+    }
+  }, intervalMs);
+}
+startBackgroundScheduler();
+var backupTimer = null;
+function startBackupScheduler() {
+  if (backupTimer) clearInterval(backupTimer);
+  const cfg = getBackupConfig();
+  const intervalMs = cfg.scheduleHours * 3600 * 1e3;
+  backupTimer = setInterval(() => {
+    const db = loadDb();
+    const latest = db.fullBackups.find((b) => b.status === "ok");
+    const ageMs = latest ? Date.now() - Date.parse(latest.createdAt) : Number.POSITIVE_INFINITY;
+    if (ageMs >= intervalMs * 0.9) {
+      void performFullEncryptedBackup("scheduled", {
+        actor: "scheduler",
+        actorAdminId: null,
+        actorRole: "system",
+        ip: "127.0.0.1"
+      });
+    }
+  }, Math.min(intervalMs, 3600 * 1e3));
+}
+startBackupScheduler();
+app.get("/api/auth/status", (req, res) => {
+  const token = getSessionTokenFromRequest(req);
+  const session = verifySession(token);
+  const admin = session ? getAdminById(session.adminId) : void 0;
+  const safe = admin ? toSafeAdmin(admin) : void 0;
+  const envManaged = isEnvPasswordConfigured();
+  const mustChangePassword = Boolean(
+    safe?.mustChangePassword && !(safe.role === "owner" && envManaged)
+  );
+  res.json({
+    needsSetup: needsAdminSetup(),
+    authenticated: Boolean(admin && admin.enabled),
+    envManaged,
+    adminId: safe?.id,
+    adminUsername: safe?.username || getAdminUsername(),
+    role: safe?.role,
+    mustChangePassword,
+    canManageAllUsers: safe?.canManageAllUsers || false,
+    limits: safe?.limits,
+    encryptionEnvConfigured: isEncryptionEnvConfigured()
+  });
+});
+app.post("/api/auth/setup", verifyCsrfProtection, (req, res) => {
+  const ip = getClientIp(req);
+  if (!needsAdminSetup()) {
+    res.status(409).json({ error: "\u0410\u043A\u043A\u0430\u0443\u043D\u0442 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u0443\u0436\u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D." });
+    return;
+  }
+  const parsed = setupPasswordSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043B\u043E\u0433\u0438\u043D (\u043B\u0430\u0442\u0438\u043D\u0438\u0446\u0430/\u0446\u0438\u0444\u0440\u044B, 2\u201332 \u0441\u0438\u043C\u0432\u043E\u043B\u0430) \u0438 \u043F\u0430\u0440\u043E\u043B\u044C (\u043C\u0438\u043D\u0438\u043C\u0443\u043C 8 \u0441\u0438\u043C\u0432\u043E\u043B\u043E\u0432)." });
+    return;
+  }
+  const db = loadDb();
+  const owner = getOwnerAdmin();
+  const { hash, salt } = hashPassword(parsed.data.password);
+  const username = parsed.data.username || owner.username || "admin";
+  owner.username = username;
+  owner.passwordHash = hash;
+  owner.passwordSalt = salt;
+  owner.mustChangePassword = false;
+  owner.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  db.admin = { username, passwordHash: hash, passwordSalt: salt, updatedAt: owner.updatedAt };
+  saveDb();
+  const { token, maxAgeSeconds } = createSession(owner, ip);
+  setSessionCookie(req, res, token, maxAgeSeconds);
+  addAudit({
+    actor: username,
+    actorAdminId: owner.id,
+    actorRole: "owner",
+    action: "auth.setup",
+    target: username,
+    objectType: "admin",
+    objectId: owner.id,
+    detail: "Initial owner password claimed and stored with scrypt hash",
+    ip,
+    outcome: "success"
+  });
+  res.status(201).json({
+    authenticated: true,
+    needsSetup: false,
+    adminUsername: username,
+    role: "owner",
+    token
+  });
+});
+app.post("/api/auth/login", verifyCsrfProtection, (req, res) => {
+  const ip = getClientIp(req);
+  const rate = checkLoginRateLimit(ip);
+  if (!rate.allowed) {
+    res.setHeader("Retry-After", String(rate.retryAfterSeconds));
+    addAudit({
+      actor: "anonymous",
+      actorAdminId: null,
+      actorRole: "anonymous",
+      action: "auth.rate_limited",
+      target: String(req.body?.username || "admin"),
+      objectType: "auth",
+      objectId: ip,
+      detail: `Blocked login attempt after repeated failures (retry in ${rate.retryAfterSeconds}s)`,
+      ip,
+      outcome: "warning"
+    });
+    res.status(429).json({
+      error: `\u0421\u043B\u0438\u0448\u043A\u043E\u043C \u043C\u043D\u043E\u0433\u043E \u043D\u0435\u0443\u0434\u0430\u0447\u043D\u044B\u0445 \u043F\u043E\u043F\u044B\u0442\u043E\u043A. \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 \u0447\u0435\u0440\u0435\u0437 ${rate.retryAfterSeconds} \u0441\u0435\u043A.`,
+      retryAfterSeconds: rate.retryAfterSeconds
+    });
+    return;
+  }
+  if (needsAdminSetup()) {
+    res.status(409).json({ error: "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0441\u043E\u0437\u0434\u0430\u0439\u0442\u0435 \u0430\u043A\u043A\u0430\u0443\u043D\u0442 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430." });
+    return;
+  }
+  const parsed = loginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u043F\u0430\u0440\u043E\u043B\u044C." });
+    return;
+  }
+  const matchedAdmin = authenticateAdmin(parsed.data.username, parsed.data.password);
+  if (!matchedAdmin) {
+    recordFailedLogin(ip);
+    addAudit({
+      actor: parsed.data.username || "anonymous",
+      actorAdminId: null,
+      actorRole: "anonymous",
+      action: "auth.login_failed",
+      target: parsed.data.username || "admin",
+      objectType: "auth",
+      objectId: ip,
+      detail: "Invalid credentials or disabled admin account",
+      ip,
+      outcome: "failure"
+    });
+    res.status(401).json({ error: "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u043B\u043E\u0433\u0438\u043D \u0438\u043B\u0438 \u043F\u0430\u0440\u043E\u043B\u044C (\u043B\u0438\u0431\u043E \u0430\u043A\u043A\u0430\u0443\u043D\u0442 \u043E\u0442\u043A\u043B\u044E\u0447\u0451\u043D)." });
+    return;
+  }
+  clearFailedLogins(ip);
+  const { token, maxAgeSeconds } = createSession(matchedAdmin, ip);
+  setSessionCookie(req, res, token, maxAgeSeconds);
+  const safe = toSafeAdmin(matchedAdmin);
+  const envManaged = isEnvPasswordConfigured();
+  const mustChangePassword = Boolean(
+    safe.mustChangePassword && !(safe.role === "owner" && envManaged)
+  );
+  addAudit({
+    actor: matchedAdmin.username,
+    actorAdminId: matchedAdmin.id,
+    actorRole: matchedAdmin.role,
+    action: "auth.login",
+    target: matchedAdmin.username,
+    objectType: "admin",
+    objectId: matchedAdmin.id,
+    detail: mustChangePassword ? "Login succeeded (password change required)" : "Admin session created",
+    ip,
+    outcome: "success"
+  });
+  res.json({
+    authenticated: true,
+    adminId: safe.id,
+    adminUsername: safe.username,
+    role: safe.role,
+    mustChangePassword,
+    canManageAllUsers: safe.canManageAllUsers,
+    limits: safe.limits,
+    token
+  });
+});
+app.post("/api/auth/logout", verifyCsrfProtection, (req, res) => {
+  const token = getSessionTokenFromRequest(req);
+  const session = verifySession(token);
+  const ip = getClientIp(req);
+  revokeSession(token);
+  clearSessionCookie(req, res);
+  if (session) {
+    addAudit({
+      actor: session.username,
+      actorAdminId: session.adminId,
+      actorRole: session.role,
+      action: "auth.logout",
+      target: session.username,
+      objectType: "admin",
+      objectId: session.adminId,
+      detail: "Admin session revoked",
+      ip,
+      outcome: "success"
+    });
+  }
+  res.json({ ok: true });
+});
+function buildHappMetaForUser(user, baseUrl) {
+  const db = loadDb();
+  const s = db.settings;
+  const limitBytes = user.trafficLimitGb ? Math.round(user.trafficLimitGb * 1024 ** 3) : 0;
+  const expireEpoch = user.expiresAt ? Math.floor(Date.parse(`${user.expiresAt}T23:59:59Z`) / 1e3) : 0;
+  return {
+    profileTitle: s.subProfileTitle || "Xray Reality VPN",
+    updateIntervalHours: s.subUpdateIntervalHours || 6,
+    supportUrl: s.subSupportUrl || "",
+    webPageUrl: s.subWebPageUrl || `${baseUrl}/sub/${user.subToken}`,
+    announceText: s.subAnnounceText || "",
+    routingPreset: s.happRoutingPreset || "balanced-ru",
+    enableFragment: s.happEnableFragment !== false,
+    uploadBytes: user.uploadBytes,
+    downloadBytes: user.downloadBytes,
+    totalBytes: limitBytes,
+    expireEpoch,
+    remarkTemplate: s.subRemarkTemplate || ""
+  };
+}
+function findUserBySubToken(token) {
+  if (!token || token.length < 16) return void 0;
+  const db = loadDb();
+  return db.users.find((u) => {
+    const a = Buffer.from(u.subToken);
+    const b = Buffer.from(token);
+    return a.length === b.length && crypto6.timingSafeEqual(a, b);
+  });
+}
+function findServerByShareToken(token) {
+  if (!token || token.length < 16) return void 0;
+  const db = loadDb();
+  return db.servers.find((s) => {
+    if (!s.shareToken) return false;
+    const a = Buffer.from(s.shareToken);
+    const b = Buffer.from(token);
+    return a.length === b.length && crypto6.timingSafeEqual(a, b);
+  });
+}
+function buildHappMetaForServer(srv, baseUrl) {
+  const db = loadDb();
+  const s = db.settings;
+  const titleBase = `${srv.country} \xB7 ${srv.name}`.slice(0, 25);
+  return {
+    profileTitle: titleBase || s.subProfileTitle || "Xray Reality VPN",
+    updateIntervalHours: s.subUpdateIntervalHours || 6,
+    supportUrl: s.subSupportUrl || "",
+    webPageUrl: s.subWebPageUrl || `${baseUrl}/sub/server/${srv.shareToken}`,
+    announceText: s.subAnnounceText || "",
+    routingPreset: s.happRoutingPreset || "balanced-ru",
+    enableFragment: s.happEnableFragment !== false,
+    uploadBytes: 0,
+    downloadBytes: 0,
+    totalBytes: 0,
+    expireEpoch: 0,
+    remarkTemplate: s.subRemarkTemplate || ""
+  };
+}
+async function buildServerSharePayload(srv, baseUrl) {
+  const target = serverToSubTarget(srv);
+  const shareClient = getServerShareClient(srv);
+  const cleanBase = baseUrl.replace(/\/+$/, "");
+  const subscriptionUrl = `${cleanBase}/api/sub/server/${srv.shareToken}`;
+  const subPageUrl = `${cleanBase}/sub/server/${srv.shareToken}`;
+  const happMeta = buildHappMetaForServer(srv, cleanBase);
+  const tpl = happMeta.remarkTemplate;
+  const vlessLinks = buildUserVlessLinks(shareClient, [target], tpl);
+  const vmessLinks = buildUserVmessLinks(shareClient, [target], tpl);
+  const trojanLinks = buildUserTrojanLinks(shareClient, [target], tpl);
+  const ssLinks = buildUserShadowsocksLinks(shareClient, [target], tpl);
+  const hy2Links = buildUserHysteria2Links(shareClient, [target], tpl);
+  const allLinks = buildAllProtocolLinks(shareClient, [target], tpl);
+  const primaryLink = vlessLinks[0]?.link || vmessLinks[0]?.link || trojanLinks[0]?.link || ssLinks[0]?.link || hy2Links[0]?.link || subscriptionUrl;
+  const [qrDataUrl, nodeQrDataUrl] = await Promise.all([
+    QRCode.toDataURL(subscriptionUrl, {
+      width: 280,
+      margin: 2,
+      color: { dark: "#0f172a", light: "#f8fafc" },
+      errorCorrectionLevel: "M"
+    }),
+    QRCode.toDataURL(primaryLink, {
+      width: 280,
+      margin: 2,
+      color: { dark: "#0f172a", light: "#f8fafc" },
+      errorCorrectionLevel: "M"
+    })
+  ]);
+  return {
+    serverId: srv.id,
+    serverName: srv.name,
+    country: srv.country,
+    address: srv.address,
+    port: srv.port,
+    shareEnabled: srv.shareEnabled !== false,
+    shareTokenPreview: `${srv.shareToken.slice(0, 6)}\u2022\u2022\u2022\u2022${srv.shareToken.slice(-4)}`,
+    subscriptionUrl,
+    subPageUrl,
+    happDeepLink: buildHappAddDeepLink(`${subscriptionUrl}?format=happ`),
+    happRoutingDeepLink: buildHappRoutingDeepLink(happMeta.routingPreset),
+    happSubscriptionText: buildHappSubscriptionBody(shareClient, [target], happMeta),
+    vlessLink: vlessLinks[0]?.link || "",
+    vmessLink: vmessLinks[0]?.link || null,
+    trojanLink: trojanLinks[0]?.link || null,
+    ssLink: ssLinks[0]?.link || null,
+    hy2Link: hy2Links[0]?.link || null,
+    allLinks,
+    clashYaml: buildClashYaml(shareClient, [target], tpl),
+    singboxJson: buildSingboxJson(shareClient, [target], tpl),
+    qrDataUrl,
+    nodeQrDataUrl
+  };
+}
+app.get("/sub/server/:token", async (req, res) => {
+  const srv = findServerByShareToken(req.params.token);
+  if (!srv) {
+    res.status(404).type("text/plain").send("Server subscription not found");
+    return;
+  }
+  if (!srv.enabled || srv.shareEnabled === false) {
+    res.status(403).type("text/plain").send("Server subscription disabled");
+    return;
+  }
+  const baseUrl = resolvePublicBaseUrl(req);
+  const share = await buildServerSharePayload(srv, baseUrl);
+  const happMeta = buildHappMetaForServer(srv, baseUrl);
+  const html = renderPublicSubPage({
+    profileTitle: happMeta.profileTitle,
+    userName: `${srv.address}:${srv.port}`,
+    status: "active",
+    onHold: false,
+    onHoldDays: null,
+    maxDevices: null,
+    deviceCount: 0,
+    uploadBytes: 0,
+    downloadBytes: 0,
+    trafficLimitGb: null,
+    expiresAt: null,
+    announceText: happMeta.announceText,
+    supportUrl: happMeta.supportUrl,
+    subscriptionUrl: share.subscriptionUrl,
+    happDeepLink: share.happDeepLink,
+    happRoutingDeepLink: share.happRoutingDeepLink,
+    clashUrl: `${share.subscriptionUrl}?format=clash`,
+    singboxUrl: `${share.subscriptionUrl}?format=singbox`,
+    qrDataUrl: share.qrDataUrl,
+    links: share.allLinks
+  });
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.send(html);
+});
+app.get("/api/sub/server/:token", (req, res) => {
+  const srv = findServerByShareToken(req.params.token);
+  if (!srv) {
+    res.status(404).type("text/plain").send("Server subscription not found");
+    return;
+  }
+  if (!srv.enabled || srv.shareEnabled === false) {
+    res.status(403).type("text/plain").send("Server subscription disabled");
+    return;
+  }
+  const target = serverToSubTarget(srv);
+  const shareClient = getServerShareClient(srv);
+  const baseUrl = resolvePublicBaseUrl(req);
+  const happMeta = buildHappMetaForServer(srv, baseUrl);
+  const headers = buildHappHeaders(happMeta);
+  for (const [k, v] of Object.entries(headers)) {
+    res.setHeader(k, v);
+  }
+  const ua = (typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "").toLowerCase();
+  const rawFmt = typeof req.query.format === "string" ? req.query.format.toLowerCase() : "";
+  const fmt = rawFmt || (ua.includes("happ") ? "happ" : "all");
+  const tpl = happMeta.remarkTemplate;
+  if (fmt === "clash" || fmt === "yaml" || fmt === "mihomo") {
+    res.setHeader("Content-Type", "text/yaml; charset=utf-8");
+    res.send(buildClashYaml(shareClient, [target], tpl));
+    return;
+  }
+  if (fmt === "singbox" || fmt === "sing-box" || fmt === "json") {
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.send(buildSingboxJson(shareClient, [target], tpl));
+    return;
+  }
+  if (fmt === "happ") {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(buildHappSubscriptionBody(shareClient, [target], happMeta));
+    return;
+  }
+  if (fmt === "vmess") {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(buildLinesBase64(buildUserVmessLinks(shareClient, [target], tpl).map((x) => x.link)));
+    return;
+  }
+  if (fmt === "trojan") {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(buildLinesBase64(buildUserTrojanLinks(shareClient, [target], tpl).map((x) => x.link)));
+    return;
+  }
+  if (fmt === "ss" || fmt === "shadowsocks") {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(buildLinesBase64(buildUserShadowsocksLinks(shareClient, [target], tpl).map((x) => x.link)));
+    return;
+  }
+  if (fmt === "hysteria2" || fmt === "hy2" || fmt === "hysteria") {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(buildLinesBase64(buildUserHysteria2Links(shareClient, [target], tpl).map((x) => x.link)));
+    return;
+  }
+  if (fmt === "vless") {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(buildLinesBase64(buildUserVlessLinks(shareClient, [target], tpl).map((x) => x.link)));
+    return;
+  }
+  res.setHeader("Content-Type", "text/plain; charset=utf-8");
+  res.send(buildLinesBase64(buildAllProtocolLinks(shareClient, [target], tpl).map((x) => x.link)));
+});
+app.get("/sub/:token", async (req, res) => {
+  const user = findUserBySubToken(req.params.token);
+  if (!user) {
+    res.status(404).type("text/plain").send("Subscription not found");
+    return;
+  }
+  const sub = getOrCreateSubscription(user);
+  if (sub.revoked) {
+    res.status(403).type("text/plain").send("Subscription revoked");
+    return;
+  }
+  const db = loadDb();
+  const allowedServers = db.servers.filter((s) => s.enabled && user.allowedServerIds.includes(s.id)).map(serverToSubTarget);
+  const baseUrl = resolvePublicBaseUrl(req);
+  const subscriptionUrl = `${baseUrl}/api/sub/${user.subToken}`;
+  const happMeta = buildHappMetaForUser(user, baseUrl);
+  const qrDataUrl = await QRCode.toDataURL(subscriptionUrl, {
+    width: 240,
+    margin: 2,
+    color: { dark: "#0f172a", light: "#f8fafc" },
+    errorCorrectionLevel: "M"
+  });
+  const html = renderPublicSubPage({
+    profileTitle: happMeta.profileTitle,
+    userName: user.name,
+    status: getUserStatus(user),
+    onHold: Boolean(user.onHold),
+    onHoldDays: user.onHoldDays ?? null,
+    maxDevices: user.maxDevices ?? null,
+    deviceCount: Array.isArray(sub.devices) ? sub.devices.length : 0,
+    uploadBytes: user.uploadBytes,
+    downloadBytes: user.downloadBytes,
+    trafficLimitGb: user.trafficLimitGb,
+    expiresAt: user.expiresAt,
+    announceText: happMeta.announceText,
+    supportUrl: happMeta.supportUrl,
+    subscriptionUrl,
+    happDeepLink: buildHappAddDeepLink(`${subscriptionUrl}?format=happ`),
+    happRoutingDeepLink: buildHappRoutingDeepLink(happMeta.routingPreset),
+    clashUrl: `${subscriptionUrl}?format=clash`,
+    singboxUrl: `${subscriptionUrl}?format=singbox`,
+    qrDataUrl,
+    links: isUserEligibleForConfig(user) ? buildAllProtocolLinks(user, allowedServers) : []
+  });
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.send(html);
+});
+app.get("/api/sub/:token", (req, res) => {
+  const user = findUserBySubToken(req.params.token);
+  if (!user) {
+    res.status(404).type("text/plain").send("Subscription not found");
+    return;
+  }
+  const sub = getOrCreateSubscription(user);
+  if (sub.revoked) {
+    res.status(403).type("text/plain").send("Subscription revoked");
+    return;
+  }
+  if (!isUserEligibleForConfig(user)) {
+    res.status(403).type("text/plain").send("Subscription inactive, expired, or over traffic limit");
+    return;
+  }
+  const db = loadDb();
+  const allowedServers = db.servers.filter((s) => s.enabled && user.allowedServerIds.includes(s.id)).map(serverToSubTarget);
+  if (allowedServers.length === 0) {
+    res.status(404).type("text/plain").send("No active servers assigned to this subscription");
+    return;
+  }
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  if (!Array.isArray(sub.devices)) sub.devices = [];
+  const identity = resolveDeviceIdentity({
+    hwidHeader: typeof req.headers["x-hwid"] === "string" ? req.headers["x-hwid"] : null,
+    deviceIdHeader: typeof req.headers["x-device-id"] === "string" ? req.headers["x-device-id"] : null,
+    queryDeviceId: typeof req.query.hwid === "string" ? req.query.hwid : typeof req.query.device === "string" ? req.query.device : null,
+    deviceOsHeader: typeof req.headers["x-device-os"] === "string" ? req.headers["x-device-os"] : null,
+    deviceModelHeader: typeof req.headers["x-device-model"] === "string" ? req.headers["x-device-model"] : null,
+    userAgent: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : null,
+    ip: getClientIp(req)
+  });
+  const devCheck = registerSubscriptionDevice(sub.devices, identity, user.maxDevices ?? null, nowIso);
+  if (!devCheck.allowed) {
+    addAudit({
+      actor: user.name,
+      actorAdminId: null,
+      actorRole: "anonymous",
+      action: "subscription.device_limit_hit",
+      target: user.name,
+      objectType: "subscription",
+      objectId: sub.id,
+      detail: `Blocked new device (${identity.label}) \u2014 limit ${devCheck.currentCount}/${devCheck.maxDevices}`,
+      ip: getClientIp(req),
+      outcome: "warning"
+    });
+    res.setHeader("X-Device-Limit", `${devCheck.currentCount}/${devCheck.maxDevices}`);
+    res.status(403).type("text/plain; charset=utf-8").send(
+      `\u041F\u0440\u0435\u0432\u044B\u0448\u0435\u043D \u043B\u0438\u043C\u0438\u0442 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432 (${devCheck.currentCount} / ${devCheck.maxDevices}). \u041E\u0442\u0432\u044F\u0436\u0438\u0442\u0435 \u0441\u0442\u0430\u0440\u043E\u0435 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E \u0432 \u043F\u0430\u043D\u0435\u043B\u0438 \u0438\u043B\u0438 \u043E\u0431\u0440\u0430\u0442\u0438\u0442\u0435\u0441\u044C \u0432 \u043F\u043E\u0434\u0434\u0435\u0440\u0436\u043A\u0443.`
+    );
+    return;
+  }
+  if (user.onHold && user.onHoldDays && user.onHoldDays > 0) {
+    user.onHold = false;
+    user.expiresAt = new Date(Date.now() + user.onHoldDays * 86400 * 1e3).toISOString().slice(0, 10);
+    user.updatedAt = nowIso;
+  }
+  sub.lastFetchedAt = nowIso;
+  sub.lastUserAgent = identity.userAgent;
+  sub.fetchCount = (sub.fetchCount || 0) + 1;
+  saveDb();
+  if (user.maxDevices !== null && user.maxDevices > 0) {
+    res.setHeader("X-Device-Limit", `${devCheck.currentCount}/${user.maxDevices}`);
+  }
+  const baseUrl = resolvePublicBaseUrl(req);
+  const happMeta = buildHappMetaForUser(user, baseUrl);
+  const headers = buildHappHeaders(happMeta);
+  for (const [k, v] of Object.entries(headers)) {
+    res.setHeader(k, v);
+  }
+  const ua = (sub.lastUserAgent || "").toLowerCase();
+  const rawFmt = typeof req.query.format === "string" ? req.query.format.toLowerCase() : "";
+  const fmt = rawFmt || (ua.includes("happ") ? "happ" : "all");
+  const tpl = happMeta.remarkTemplate;
+  if (fmt === "clash" || fmt === "yaml" || fmt === "mihomo") {
+    res.setHeader("Content-Type", "text/yaml; charset=utf-8");
+    res.send(buildClashYaml(user, allowedServers, tpl));
+    return;
+  }
+  if (fmt === "singbox" || fmt === "sing-box" || fmt === "json") {
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.send(buildSingboxJson(user, allowedServers, tpl));
+    return;
+  }
+  if (fmt === "happ") {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(buildHappSubscriptionBody(user, allowedServers, happMeta));
+    return;
+  }
+  if (fmt === "vmess") {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(buildLinesBase64(buildUserVmessLinks(user, allowedServers, tpl).map((x) => x.link)));
+    return;
+  }
+  if (fmt === "trojan") {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(buildLinesBase64(buildUserTrojanLinks(user, allowedServers, tpl).map((x) => x.link)));
+    return;
+  }
+  if (fmt === "ss" || fmt === "shadowsocks") {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(buildLinesBase64(buildUserShadowsocksLinks(user, allowedServers, tpl).map((x) => x.link)));
+    return;
+  }
+  if (fmt === "hysteria2" || fmt === "hy2" || fmt === "hysteria") {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(buildLinesBase64(buildUserHysteria2Links(user, allowedServers, tpl).map((x) => x.link)));
+    return;
+  }
+  if (fmt === "vless") {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(buildLinesBase64(buildUserVlessLinks(user, allowedServers, tpl).map((x) => x.link)));
+    return;
+  }
+  res.setHeader("Content-Type", "text/plain; charset=utf-8");
+  res.send(buildLinesBase64(buildAllProtocolLinks(user, allowedServers, tpl).map((x) => x.link)));
+});
+app.use("/api", (req, res, next) => {
+  if (req.path === "/auth/status" || req.path === "/auth/setup" || req.path === "/auth/login" || req.path === "/auth/logout" || req.path.startsWith("/sub/")) {
+    next();
+    return;
+  }
+  requireAuth(req, res, next);
+});
+app.use("/api", verifyCsrfProtection);
+app.post("/api/auth/change-password", (req, res) => {
+  const parsed = changePasswordSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u041D\u043E\u0432\u044B\u0439 \u043F\u0430\u0440\u043E\u043B\u044C \u0434\u043E\u043B\u0436\u0435\u043D \u0441\u043E\u0434\u0435\u0440\u0436\u0430\u0442\u044C \u043C\u0438\u043D\u0438\u043C\u0443\u043C 8 \u0441\u0438\u043C\u0432\u043E\u043B\u043E\u0432." });
+    return;
+  }
+  const db = loadDb();
+  const admin = req.adminRecord;
+  if (admin.role === "owner" && isEnvPasswordConfigured()) {
+    res.status(400).json({
+      error: "\u041F\u0430\u0440\u043E\u043B\u044C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u0437\u0430\u0434\u0430\u043D \u0447\u0435\u0440\u0435\u0437 \u043F\u0435\u0440\u0435\u043C\u0435\u043D\u043D\u0443\u044E \u043E\u043A\u0440\u0443\u0436\u0435\u043D\u0438\u044F ADMIN_PASSWORD \u2014 \u0438\u0437\u043C\u0435\u043D\u0438\u0442\u0435 \u0435\u0433\u043E \u0432 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430\u0445 \u0441\u0435\u0440\u0432\u0435\u0440\u0430."
+    });
+    return;
+  }
+  if (!admin.mustChangePassword) {
+    if (!parsed.data.currentPassword || !admin.passwordHash || !admin.passwordSalt) {
+      res.status(400).json({ error: "\u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u0442\u0435\u043A\u0443\u0449\u0438\u0439 \u043F\u0430\u0440\u043E\u043B\u044C." });
+      return;
+    }
+    if (!verifyPassword(parsed.data.currentPassword, admin.passwordHash, admin.passwordSalt)) {
+      res.status(401).json({ error: "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u0442\u0435\u043A\u0443\u0449\u0438\u0439 \u043F\u0430\u0440\u043E\u043B\u044C." });
+      return;
+    }
+  }
+  const { hash, salt } = hashPassword(parsed.data.newPassword);
+  admin.passwordHash = hash;
+  admin.passwordSalt = salt;
+  admin.mustChangePassword = false;
+  admin.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  if (admin.role === "owner") {
+    db.admin = { username: admin.username, passwordHash: hash, passwordSalt: salt, updatedAt: admin.updatedAt };
+  }
+  saveDb();
+  revokeAllSessionsForAdmin(admin.id, getSessionTokenFromRequest(req));
+  const actor = auditActor(req);
+  addAudit({
+    ...actor,
+    action: "auth.password_changed",
+    target: admin.username,
+    objectType: "admin",
+    objectId: admin.id,
+    detail: "Administrator updated password and cleared forced-change flag",
+    outcome: "success"
+  });
+  res.json({ ok: true, mustChangePassword: false });
+});
+app.get("/api/dashboard", (req, res) => {
+  const db = loadDb();
+  const actor = req.adminAccount;
+  const now = /* @__PURE__ */ new Date();
+  const xrayInfo = detectXrayBinary();
+  const primarySrv = getPrimaryServer();
+  const generatedConfig = primarySrv ? JSON.stringify(
+    buildXrayConfig(
+      db.users.filter((u) => u.allowedServerIds.includes(primarySrv.id)),
+      serverToPanelSettings(primarySrv, db.settings),
+      now,
+      serverToSsOptions(primarySrv),
+      serverToVmessOptions(primarySrv),
+      serverToTrojanOptions(primarySrv)
+    ),
+    null,
+    2
+  ) : "";
+  const visibleUsers = db.users.filter((u) => canAdminAccessUser(actor, u));
+  const visibleServers = db.servers.filter((s) => canAdminAccessServer(actor, s.id));
+  const activeCounts = getActiveCountByServer();
+  const statuses = visibleUsers.map((u) => getUserStatus(u, now));
+  const totalUpload = visibleUsers.reduce((acc, u) => acc + u.uploadBytes, 0);
+  const totalDownload = visibleUsers.reduce((acc, u) => acc + u.downloadBytes, 0);
+  const hostMetrics = getLocalHostMetrics(getPaths().dataDir);
+  const recentActiveThreshold = now.getTime() - 20 * 60 * 1e3;
+  const onlineNow = visibleUsers.filter(
+    (u) => isUserEligibleForConfig(u, now) && u.lastSeenAt && Date.parse(u.lastSeenAt) >= recentActiveThreshold
+  ).length;
+  const recentUsers = [...visibleUsers].sort((a, b) => (b.lastSeenAt || "").localeCompare(a.lastSeenAt || "")).slice(0, 6).map((u) => ({
+    id: u.id,
+    name: u.name,
+    status: getUserStatus(u, now),
+    uploadBytes: u.uploadBytes,
+    downloadBytes: u.downloadBytes,
+    trafficLimitGb: u.trafficLimitGb,
+    lastSeenAt: u.lastSeenAt,
+    expiresAt: u.expiresAt
+  }));
+  res.json({
+    system: {
+      cpuPercent: hostMetrics.cpuPercent,
+      loadAvg1m: hostMetrics.loadAvg1m,
+      loadAvg5m: hostMetrics.loadAvg5m,
+      ramUsedBytes: hostMetrics.ramUsedBytes,
+      ramTotalBytes: hostMetrics.ramTotalBytes,
+      ramPercent: hostMetrics.ramPercent,
+      diskPercent: hostMetrics.diskPercent,
+      uptimeSeconds: hostMetrics.uptimeSeconds,
+      hostname: os4.hostname(),
+      platform: `${os4.type()} ${os4.release()}`,
+      networkRxBytesPerSec: 0,
+      networkTxBytesPerSec: 0,
+      metricsSource: "local_host"
+    },
+    users: {
+      total: visibleUsers.length,
+      active: statuses.filter((s) => s === "active").length,
+      disabled: statuses.filter((s) => s === "disabled").length,
+      expired: statuses.filter((s) => s === "expired").length,
+      overLimit: statuses.filter((s) => s === "over_limit").length,
+      onlineNow
+    },
+    traffic: {
+      totalUploadBytes: totalUpload,
+      totalDownloadBytes: totalDownload,
+      totalBytes: totalUpload + totalDownload,
+      series: db.trafficSeries
+    },
+    servers: {
+      total: visibleServers.length,
+      healthy: visibleServers.filter((s) => s.healthStatus === "healthy").length,
+      degraded: visibleServers.filter((s) => s.healthStatus === "degraded").length,
+      unreachable: visibleServers.filter((s) => s.healthStatus === "unreachable").length,
+      list: visibleServers.map((s) => ({
+        id: s.id,
+        name: s.name,
+        country: s.country,
+        address: s.address,
+        port: s.port,
+        healthStatus: s.healthStatus,
+        xrayRunning: s.xrayRunning,
+        configValid: s.configValid,
+        cpuPercent: typeof s.cpuPercent === "number" ? s.cpuPercent : null,
+        ramPercent: typeof s.ramPercent === "number" ? s.ramPercent : null,
+        diskPercent: typeof s.diskPercent === "number" ? s.diskPercent : null,
+        metricsSource: s.metricsSource || (s.isPrimary ? "local_host" : "unavailable"),
+        latencyMs: typeof s.latencyMs === "number" ? s.latencyMs : null,
+        lastProbeError: s.lastProbeError ?? null,
+        activeUserCount: activeCounts.get(s.id) || 0,
+        maxUsers: s.maxUsers,
+        monthlyUsedBytes: s.monthlyUsedBytes,
+        maxMonthlyTrafficGb: s.maxMonthlyTrafficGb,
+        tlsCertExpiresAt: s.tlsCertExpiresAt,
+        realityKeyExpiresAt: s.realityKeyExpiresAt,
+        lastCheckedAt: s.lastCheckedAt
+      }))
+    },
+    backups: (() => {
+      const bkCfg = getBackupConfig();
+      return {
+        count: db.fullBackups.length,
+        retention: bkCfg.retentionCount,
+        lastBackupAt: db.fullBackups[0]?.createdAt || null,
+        encryptionConfigured: bkCfg.encryptionConfigured
+      };
+    })(),
+    protocols: {
+      vlessReality: visibleUsers.filter((u) => u.protocol === "vless-reality").length,
+      vmess: visibleUsers.filter((u) => u.protocol === "vmess").length,
+      trojan: visibleUsers.filter((u) => u.protocol === "trojan").length,
+      shadowsocks: visibleUsers.filter((u) => u.protocol === "shadowsocks").length,
+      hysteria2: visibleUsers.filter((u) => u.protocol === "hysteria2").length
+    },
+    xray: {
+      binaryAvailable: xrayInfo.available,
+      mode: xrayInfo.available ? "live" : "preview",
+      version: xrayInfo.version,
+      lastAppliedAt: primarySrv ? db.lastAppliedByServer[primarySrv.id] || db.lastAppliedAt : null,
+      pendingChanges: primarySrv ? (db.appliedConfigByServer[primarySrv.id] || db.appliedConfigJson) !== generatedConfig : false,
+      statsLastSyncedAt: db.statsLastSyncedAt,
+      backupCount: db.backups.length,
+      includedInConfig: primarySrv ? db.users.filter(
+        (u) => u.allowedServerIds.includes(primarySrv.id) && isUserEligibleForConfig(u, now)
+      ).length : 0
+    },
+    recentUsers,
+    recentAudits: db.audits.filter((a) => actor.role === "owner" || a.actorAdminId === actor.id).slice(0, 6)
+  });
+});
+app.get("/api/admins", requireOwner, (_req, res) => {
+  const db = loadDb();
+  res.json({ admins: db.admins.map(toSafeAdmin) });
+});
+app.post("/api/admins", requireOwner, (req, res) => {
+  const parsed = createAdminSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: "\u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043B\u043E\u0433\u0438\u043D (\u043B\u0430\u0442\u0438\u043D\u0438\u0446\u0430, \u0446\u0438\u0444\u0440\u044B, . _ -, \u043E\u0442 2 \u0434\u043E 32 \u0441\u0438\u043C\u0432\u043E\u043B\u043E\u0432) \u0438 \u043F\u0430\u0440\u043E\u043B\u044C (\u043C\u0438\u043D\u0438\u043C\u0443\u043C 8 \u0441\u0438\u043C\u0432\u043E\u043B\u043E\u0432)."
+    });
+    return;
+  }
+  const db = loadDb();
+  if (getAdminByUsername(parsed.data.username)) {
+    res.status(409).json({ error: `\u0410\u0434\u043C\u0438\u043D \xAB${parsed.data.username}\xBB \u0443\u0436\u0435 \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u0435\u0442.` });
+    return;
+  }
+  let oneTimePassword = null;
+  let plainPassword = parsed.data.password;
+  if (!plainPassword || parsed.data.generatePassword) {
+    plainPassword = generateStrongPassword(18);
+    oneTimePassword = plainPassword;
+  }
+  const { hash, salt } = hashPassword(plainPassword);
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const allowedServerIds = parsed.data.allowedServerIds === void 0 ? db.servers.map((s) => s.id) : Array.from(new Set(parsed.data.allowedServerIds.filter((id) => db.servers.some((s) => s.id === id))));
+  const newAdmin = {
+    id: `adm-${crypto6.randomUUID().slice(0, 8)}`,
+    username: parsed.data.username,
+    passwordHash: hash,
+    passwordSalt: salt,
+    role: parsed.data.role || "admin",
+    enabled: parsed.data.enabled ?? true,
+    mustChangePassword: parsed.data.mustChangePassword ?? Boolean(oneTimePassword),
+    canManageAllUsers: parsed.data.canManageAllUsers ?? false,
+    maxUsers: parsed.data.maxUsers ?? null,
+    maxTotalTrafficGb: parsed.data.maxTotalTrafficGb ?? null,
+    allowedServerIds,
+    allowedProtocols: parsed.data.allowedProtocols || ["vless-reality"],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    lastLoginAt: null
+  };
+  db.admins.push(newAdmin);
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "admin.created",
+    target: newAdmin.username,
+    objectType: "admin",
+    objectId: newAdmin.id,
+    detail: `Role: ${newAdmin.role} \xB7 maxUsers: ${newAdmin.maxUsers ?? "unlimited"} \xB7 maxTrafficGB: ${newAdmin.maxTotalTrafficGb ?? "unlimited"} \xB7 protocols: ${newAdmin.allowedProtocols.join(",")}`,
+    outcome: "success"
+  });
+  res.status(201).json({
+    admin: toSafeAdmin(newAdmin),
+    oneTimePassword
+  });
+});
+app.patch("/api/admins/:id", requireOwner, (req, res) => {
+  const parsed = updateAdminSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid admin update" });
+    return;
+  }
+  const db = loadDb();
+  const target = db.admins.find((a) => a.id === req.params.id);
+  if (!target) {
+    res.status(404).json({ error: "Admin not found" });
+    return;
+  }
+  let oneTimePassword = null;
+  const changes = [];
+  if (parsed.data.enabled !== void 0) {
+    if (target.role === "owner" && !parsed.data.enabled) {
+      res.status(400).json({ error: "Cannot disable the owner account." });
+      return;
+    }
+    target.enabled = parsed.data.enabled;
+    if (!target.enabled) revokeAllSessionsForAdmin(target.id);
+    changes.push(target.enabled ? "enabled" : "disabled");
+  }
+  if (parsed.data.mustChangePassword !== void 0) {
+    target.mustChangePassword = parsed.data.mustChangePassword;
+    changes.push(`mustChangePassword=${target.mustChangePassword}`);
+  }
+  if (parsed.data.canManageAllUsers !== void 0) {
+    target.canManageAllUsers = parsed.data.canManageAllUsers;
+    changes.push(`canManageAll=${target.canManageAllUsers}`);
+  }
+  if (parsed.data.maxUsers !== void 0) {
+    target.maxUsers = parsed.data.maxUsers;
+    changes.push(`maxUsers=${target.maxUsers ?? "unlimited"}`);
+  }
+  if (parsed.data.maxTotalTrafficGb !== void 0) {
+    target.maxTotalTrafficGb = parsed.data.maxTotalTrafficGb;
+    changes.push(`maxTrafficGB=${target.maxTotalTrafficGb ?? "unlimited"}`);
+  }
+  if (parsed.data.allowedServerIds !== void 0) {
+    target.allowedServerIds = parsed.data.allowedServerIds.filter(
+      (id) => db.servers.some((s) => s.id === id)
+    );
+    changes.push(`servers=${target.allowedServerIds.length}`);
+  }
+  if (parsed.data.allowedProtocols !== void 0) {
+    target.allowedProtocols = parsed.data.allowedProtocols;
+    changes.push(`protocols=${target.allowedProtocols.join(",")}`);
+  }
+  if (parsed.data.generatePassword || parsed.data.password) {
+    if (target.role === "owner" && isEnvPasswordConfigured()) {
+      res.status(400).json({
+        error: "\u041F\u0430\u0440\u043E\u043B\u044C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u0443\u043F\u0440\u0430\u0432\u043B\u044F\u0435\u0442\u0441\u044F \u043F\u0435\u0440\u0435\u043C\u0435\u043D\u043D\u043E\u0439 \u043E\u043A\u0440\u0443\u0436\u0435\u043D\u0438\u044F ADMIN_PASSWORD."
+      });
+      return;
+    }
+  }
+  if (parsed.data.generatePassword) {
+    const generated = generateStrongPassword(18);
+    const { hash, salt } = hashPassword(generated);
+    target.passwordHash = hash;
+    target.passwordSalt = salt;
+    target.mustChangePassword = true;
+    if (target.role === "owner") {
+      db.admin = { username: target.username, passwordHash: hash, passwordSalt: salt, updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+    }
+    oneTimePassword = generated;
+    revokeAllSessionsForAdmin(target.id);
+    changes.push("password regenerated");
+  } else if (parsed.data.password) {
+    const { hash, salt } = hashPassword(parsed.data.password);
+    target.passwordHash = hash;
+    target.passwordSalt = salt;
+    if (target.role === "owner") {
+      db.admin = { username: target.username, passwordHash: hash, passwordSalt: salt, updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+    }
+    revokeAllSessionsForAdmin(target.id);
+    changes.push("password reset");
+  }
+  target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "admin.updated",
+    target: target.username,
+    objectType: "admin",
+    objectId: target.id,
+    detail: changes.join(" \xB7 ") || "No changes",
+    outcome: "success"
+  });
+  res.json({ admin: toSafeAdmin(target), oneTimePassword });
+});
+app.delete("/api/admins/:id", requireOwner, (req, res) => {
+  const db = loadDb();
+  const idx = db.admins.findIndex((a) => a.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ error: "Admin not found" });
+    return;
+  }
+  const target = db.admins[idx];
+  if (target.role === "owner") {
+    res.status(400).json({ error: "Cannot delete the owner account." });
+    return;
+  }
+  if (target.id === req.adminRecord?.id) {
+    res.status(400).json({ error: "Cannot delete your own active account." });
+    return;
+  }
+  const owner = getOwnerAdmin();
+  let reassigned = 0;
+  for (const u of db.users) {
+    if (u.ownerAdminId === target.id) {
+      u.ownerAdminId = owner.id;
+      reassigned++;
+    }
+  }
+  revokeAllSessionsForAdmin(target.id);
+  db.admins.splice(idx, 1);
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "admin.deleted",
+    target: target.username,
+    objectType: "admin",
+    objectId: target.id,
+    detail: `Deleted admin (${reassigned} user(s) reassigned to ${owner.username})`,
+    outcome: "warning"
+  });
+  res.json({ ok: true, reassignedUsers: reassigned });
+});
+app.get("/api/servers", (req, res) => {
+  const db = loadDb();
+  const actor = req.adminAccount;
+  const baseUrl = resolvePublicBaseUrl(req);
+  const visible = db.servers.filter((s) => canAdminAccessServer(actor, s.id));
+  res.json({ servers: visible.map((s) => toSafeServer(s, baseUrl)) });
+});
+app.post("/api/servers", requireOwner, async (req, res) => {
+  const parsed = createServerSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid server data" });
+    return;
+  }
+  const db = loadDb();
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const kp = generateRealityKeypair();
+  const sid = parsed.data.shortIds?.[0] ? parsed.data.shortIds : [generateShortId(8)];
+  const ssCipher = parsed.data.ssCipher || "2022-blake3-aes-256-gcm";
+  const newServer = {
+    id: `srv-${crypto6.randomUUID().slice(0, 8)}`,
+    name: parsed.data.name,
+    address: parsed.data.address,
+    country: parsed.data.country.toUpperCase(),
+    port: parsed.data.port,
+    endpointUrl: parsed.data.endpointUrl || "",
+    credentialsEncrypted: parsed.data.credentials ? encryptSecret(parsed.data.credentials) : "",
+    sni: parsed.data.sni,
+    serverNames: parsed.data.serverNames?.length ? parsed.data.serverNames : [parsed.data.sni],
+    dest: parsed.data.dest || `${parsed.data.sni}:443`,
+    fingerprint: parsed.data.fingerprint || "chrome",
+    flow: parsed.data.flow ?? "xtls-rprx-vision",
+    networkType: parsed.data.networkType || "tcp",
+    publicKey: kp.publicKey,
+    privateKeyEncrypted: encryptSecret(kp.privateKey),
+    shortIds: sid,
+    statsApiPort: 10085,
+    maxUsers: parsed.data.maxUsers ?? null,
+    maxMonthlyTrafficGb: parsed.data.maxMonthlyTrafficGb ?? null,
+    monthlyUsedBytes: 0,
+    enabled: parsed.data.enabled ?? true,
+    isPrimary: db.servers.length === 0,
+    healthStatus: "unknown",
+    xrayRunning: false,
+    configValid: true,
+    cpuPercent: null,
+    ramPercent: null,
+    metricsSource: "unavailable",
+    latencyMs: null,
+    lastProbeError: null,
+    lastCheckedAt: null,
+    lastSyncedAt: null,
+    ssEnabled: parsed.data.ssEnabled ?? true,
+    ssPort: parsed.data.ssPort ?? 8388,
+    ssCipher,
+    ssServerKeyEncrypted: encryptSecret(generateShadowsocks2022Key(ssCipher)),
+    hy2Enabled: parsed.data.hy2Enabled ?? true,
+    hy2Port: parsed.data.hy2Port ?? 8443,
+    hy2Sni: parsed.data.hy2Sni || parsed.data.sni,
+    hy2Insecure: parsed.data.hy2Insecure ?? false,
+    hy2ObfsPasswordEncrypted: encryptSecret(
+      parsed.data.hy2ObfsPassword?.trim() || generateHysteriaPassword(18)
+    ),
+    vmessEnabled: parsed.data.vmessEnabled ?? false,
+    vmessPort: parsed.data.vmessPort ?? 10086,
+    vmessNetwork: parsed.data.vmessNetwork ?? "ws",
+    vmessSecurity: parsed.data.vmessSecurity ?? "auto",
+    vmessPath: parsed.data.vmessPath?.trim() || "/vmess",
+    vmessHost: parsed.data.vmessHost?.trim() ?? parsed.data.sni,
+    vmessTls: parsed.data.vmessTls ?? false,
+    trojanEnabled: parsed.data.trojanEnabled ?? false,
+    trojanPort: parsed.data.trojanPort ?? 8444,
+    trojanSni: parsed.data.trojanSni?.trim() || parsed.data.sni,
+    trojanAllowInsecure: parsed.data.trojanAllowInsecure ?? false,
+    shareEnabled: true,
+    shareToken: crypto6.randomBytes(18).toString("base64url"),
+    shareUuid: crypto6.randomUUID(),
+    shareSsPassword: generateShadowsocks2022Key(ssCipher),
+    shareHy2Password: generateHysteriaPassword(18),
+    shareTrojanPassword: generateTrojanPassword(20),
+    diskPercent: parsed.data.diskPercent ?? null,
+    tlsCertExpiresAt: parsed.data.tlsCertExpiresAt !== void 0 ? parsed.data.tlsCertExpiresAt : new Date(Date.now() + 90 * 86400 * 1e3).toISOString(),
+    realityKeyRotatedAt: nowIso,
+    realityKeyExpiresAt: parsed.data.realityKeyExpiresAt !== void 0 ? parsed.data.realityKeyExpiresAt : new Date(Date.now() + 90 * 86400 * 1e3).toISOString(),
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+  db.servers.push(newServer);
+  const actor = auditActor(req);
+  syncConfigForServer(newServer, actor.actor, actor.actorAdminId, actor.actorRole, actor.ip);
+  await runServerHealthCheck(newServer);
+  saveDb();
+  addAudit({
+    ...actor,
+    action: "server.created",
+    target: newServer.name,
+    objectType: "server",
+    objectId: newServer.id,
+    detail: `${newServer.country} \xB7 ${newServer.address}:${newServer.port} \xB7 subscription share ready`,
+    outcome: "success"
+  });
+  const baseUrl = resolvePublicBaseUrl(req);
+  const share = await buildServerSharePayload(newServer, baseUrl);
+  res.status(201).json({ server: toSafeServer(newServer, baseUrl), share });
+});
+app.patch("/api/servers/:id", requireOwner, (req, res) => {
+  const parsed = updateServerSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid server update" });
+    return;
+  }
+  const db = loadDb();
+  const srv = db.servers.find((s) => s.id === req.params.id);
+  if (!srv) {
+    res.status(404).json({ error: "Server not found" });
+    return;
+  }
+  const d = parsed.data;
+  if (d.name !== void 0) srv.name = d.name;
+  if (d.address !== void 0) srv.address = d.address;
+  if (d.country !== void 0) srv.country = d.country.toUpperCase();
+  if (d.port !== void 0) srv.port = d.port;
+  if (d.endpointUrl !== void 0) srv.endpointUrl = d.endpointUrl;
+  if (d.credentials !== void 0 && d.credentials.trim() !== "") {
+    srv.credentialsEncrypted = encryptSecret(d.credentials.trim());
+  }
+  if (d.sni !== void 0) srv.sni = d.sni;
+  if (d.serverNames !== void 0) srv.serverNames = d.serverNames;
+  if (d.dest !== void 0) srv.dest = d.dest;
+  if (d.fingerprint !== void 0) srv.fingerprint = d.fingerprint;
+  if (d.flow !== void 0) srv.flow = d.flow;
+  if (d.networkType !== void 0) srv.networkType = d.networkType;
+  if (d.shortIds !== void 0) srv.shortIds = d.shortIds;
+  if (d.maxUsers !== void 0) srv.maxUsers = d.maxUsers;
+  if (d.maxMonthlyTrafficGb !== void 0) srv.maxMonthlyTrafficGb = d.maxMonthlyTrafficGb;
+  if (d.enabled !== void 0) srv.enabled = d.enabled;
+  if (d.ssEnabled !== void 0) srv.ssEnabled = d.ssEnabled;
+  if (d.ssPort !== void 0) srv.ssPort = d.ssPort;
+  if (d.ssCipher !== void 0 && d.ssCipher !== srv.ssCipher) {
+    srv.ssCipher = d.ssCipher;
+    srv.ssServerKeyEncrypted = encryptSecret(generateShadowsocks2022Key(d.ssCipher));
+  }
+  if (d.hy2Enabled !== void 0) srv.hy2Enabled = d.hy2Enabled;
+  if (d.hy2Port !== void 0) srv.hy2Port = d.hy2Port;
+  if (d.hy2Sni !== void 0) srv.hy2Sni = d.hy2Sni;
+  if (d.hy2Insecure !== void 0) srv.hy2Insecure = d.hy2Insecure;
+  if (d.hy2ObfsPassword !== void 0 && d.hy2ObfsPassword.trim() !== "") {
+    srv.hy2ObfsPasswordEncrypted = encryptSecret(d.hy2ObfsPassword.trim());
+  }
+  if (d.vmessEnabled !== void 0) srv.vmessEnabled = d.vmessEnabled;
+  if (d.vmessPort !== void 0) srv.vmessPort = d.vmessPort;
+  if (d.vmessNetwork !== void 0) srv.vmessNetwork = d.vmessNetwork;
+  if (d.vmessSecurity !== void 0) srv.vmessSecurity = d.vmessSecurity;
+  if (d.vmessPath !== void 0) srv.vmessPath = d.vmessPath;
+  if (d.vmessHost !== void 0) srv.vmessHost = d.vmessHost;
+  if (d.vmessTls !== void 0) srv.vmessTls = d.vmessTls;
+  if (d.trojanEnabled !== void 0) srv.trojanEnabled = d.trojanEnabled;
+  if (d.trojanPort !== void 0) srv.trojanPort = d.trojanPort;
+  if (d.trojanSni !== void 0) srv.trojanSni = d.trojanSni;
+  if (d.trojanAllowInsecure !== void 0) srv.trojanAllowInsecure = d.trojanAllowInsecure;
+  if (d.diskPercent !== void 0) srv.diskPercent = d.diskPercent;
+  if (d.tlsCertExpiresAt !== void 0) srv.tlsCertExpiresAt = d.tlsCertExpiresAt;
+  if (d.realityKeyExpiresAt !== void 0) srv.realityKeyExpiresAt = d.realityKeyExpiresAt;
+  if (srv.isPrimary) {
+    db.settings.serverAddress = srv.address;
+    db.settings.port = srv.port;
+    db.settings.sni = srv.sni;
+    db.settings.serverNames = srv.serverNames;
+    db.settings.dest = srv.dest;
+    db.settings.fingerprint = srv.fingerprint;
+    db.settings.flow = srv.flow;
+    db.settings.networkType = srv.networkType;
+    db.settings.shortIds = srv.shortIds;
+  }
+  srv.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "server.updated",
+    target: srv.name,
+    objectType: "server",
+    objectId: srv.id,
+    detail: `Updated fields: ${Object.keys(d).filter((k) => k !== "credentials").join(", ")}${d.credentials ? " + credentials rotated" : ""}`,
+    outcome: "success"
+  });
+  res.json({ server: toSafeServer(srv, resolvePublicBaseUrl(req)) });
+});
+app.delete("/api/servers/:id", requireOwner, (req, res) => {
+  const db = loadDb();
+  const idx = db.servers.findIndex((s) => s.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ error: "Server not found" });
+    return;
+  }
+  const srv = db.servers[idx];
+  db.servers.splice(idx, 1);
+  if (srv.isPrimary && db.servers.length > 0) {
+    db.servers[0].isPrimary = true;
+  }
+  for (const u of db.users) {
+    u.allowedServerIds = u.allowedServerIds.filter((id) => id !== srv.id);
+  }
+  for (const a of db.admins) {
+    a.allowedServerIds = a.allowedServerIds.filter((id) => id !== srv.id);
+  }
+  delete db.appliedConfigByServer[srv.id];
+  delete db.lastAppliedByServer[srv.id];
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "server.deleted",
+    target: srv.name,
+    objectType: "server",
+    objectId: srv.id,
+    detail: "Removed server and detached it from users/admins",
+    outcome: "warning"
+  });
+  res.json({ ok: true });
+});
+app.post("/api/servers/:id/health-check", async (req, res) => {
+  const db = loadDb();
+  const srv = db.servers.find((s) => s.id === req.params.id);
+  if (!srv) {
+    res.status(404).json({ error: "Server not found" });
+    return;
+  }
+  if (!canAdminAccessServer(req.adminAccount, srv.id)) {
+    res.status(403).json({ error: "Not allowed to inspect this server." });
+    return;
+  }
+  await runServerHealthCheck(srv);
+  const cpuTxt = srv.cpuPercent !== null ? `${srv.cpuPercent}%` : "n/a";
+  const ramTxt = srv.ramPercent !== null ? `${srv.ramPercent}%` : "n/a";
+  const pingTxt = srv.latencyMs !== null ? `${srv.latencyMs}ms` : "n/a";
+  addAudit({
+    ...auditActor(req),
+    action: "server.health_check",
+    target: srv.name,
+    objectType: "server",
+    objectId: srv.id,
+    detail: `Status: ${srv.healthStatus} \xB7 source=${srv.metricsSource} \xB7 CPU ${cpuTxt} \xB7 RAM ${ramTxt} \xB7 ping ${pingTxt}`,
+    outcome: srv.healthStatus === "healthy" ? "success" : "warning"
+  });
+  res.json({ server: toSafeServer(srv, resolvePublicBaseUrl(req)) });
+});
+app.post("/api/servers/:id/sync", (req, res) => {
+  const db = loadDb();
+  const srv = db.servers.find((s) => s.id === req.params.id);
+  if (!srv) {
+    res.status(404).json({ error: "Server not found" });
+    return;
+  }
+  if (!canAdminAccessServer(req.adminAccount, srv.id)) {
+    res.status(403).json({ error: "Not allowed to sync this server." });
+    return;
+  }
+  const actor = auditActor(req);
+  const result = syncConfigForServer(srv, actor.actor, actor.actorAdminId, actor.actorRole, actor.ip);
+  if (!result.ok) {
+    res.status(400).json(result);
+    return;
+  }
+  res.json({ ...result, server: toSafeServer(srv, resolvePublicBaseUrl(req)) });
+});
+app.post("/api/servers/:id/rotate-keys", requireOwner, (req, res) => {
+  const db = loadDb();
+  const srv = db.servers.find((s) => s.id === req.params.id);
+  if (!srv) {
+    res.status(404).json({ error: "Server not found" });
+    return;
+  }
+  const kp = generateRealityKeypair();
+  const sid = generateShortId(8);
+  srv.publicKey = kp.publicKey;
+  srv.privateKeyEncrypted = encryptSecret(kp.privateKey);
+  srv.shortIds = [sid];
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  srv.realityKeyRotatedAt = nowIso;
+  srv.realityKeyExpiresAt = new Date(Date.now() + 90 * 86400 * 1e3).toISOString();
+  srv.updatedAt = nowIso;
+  if (srv.isPrimary) {
+    db.settings.publicKey = kp.publicKey;
+    db.settings.privateKey = kp.privateKey;
+    db.settings.shortIds = [sid];
+  }
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "server.keypair_rotated",
+    target: srv.name,
+    objectType: "server",
+    objectId: srv.id,
+    detail: `Rotated encrypted X25519 keypair (${kp.method}) and shortId ${sid}`,
+    outcome: "warning"
+  });
+  res.json({ method: kp.method, server: toSafeServer(srv, resolvePublicBaseUrl(req)) });
+});
+app.get("/api/servers/:id/share", async (req, res) => {
+  const db = loadDb();
+  const srv = db.servers.find((s) => s.id === req.params.id);
+  if (!srv) {
+    res.status(404).json({ error: "Server not found" });
+    return;
+  }
+  if (!canAdminAccessServer(req.adminAccount, srv.id)) {
+    res.status(403).json({ error: "Not allowed to view this server subscription." });
+    return;
+  }
+  const share = await buildServerSharePayload(srv, resolvePublicBaseUrl(req));
+  res.json(share);
+});
+app.post("/api/servers/:id/share/rotate", requireOwner, async (req, res) => {
+  const db = loadDb();
+  const srv = db.servers.find((s) => s.id === req.params.id);
+  if (!srv) {
+    res.status(404).json({ error: "Server not found" });
+    return;
+  }
+  rotateServerShareCredentials(srv);
+  const actor = auditActor(req);
+  syncConfigForServer(srv, actor.actor, actor.actorAdminId, actor.actorRole, actor.ip);
+  addAudit({
+    ...actor,
+    action: "server.share_rotated",
+    target: srv.name,
+    objectType: "server",
+    objectId: srv.id,
+    detail: "Rotated server subscription token and client keys (old link disabled)",
+    outcome: "warning"
+  });
+  const baseUrl = resolvePublicBaseUrl(req);
+  res.json({
+    server: toSafeServer(srv, baseUrl),
+    share: await buildServerSharePayload(srv, baseUrl)
+  });
+});
+app.patch("/api/servers/:id/share", requireOwner, async (req, res) => {
+  const db = loadDb();
+  const srv = db.servers.find((s) => s.id === req.params.id);
+  if (!srv) {
+    res.status(404).json({ error: "Server not found" });
+    return;
+  }
+  const enabledVal = typeof req.body?.enabled === "boolean" ? req.body.enabled : null;
+  if (enabledVal === null) {
+    res.status(400).json({ error: 'Boolean "enabled" field is required.' });
+    return;
+  }
+  srv.shareEnabled = enabledVal;
+  srv.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveDb();
+  const actor = auditActor(req);
+  syncConfigForServer(srv, actor.actor, actor.actorAdminId, actor.actorRole, actor.ip);
+  addAudit({
+    ...actor,
+    action: "server.share_toggled",
+    target: srv.name,
+    objectType: "server",
+    objectId: srv.id,
+    detail: enabledVal ? "Enabled server subscription link" : "Disabled server subscription link",
+    outcome: "success"
+  });
+  const baseUrl = resolvePublicBaseUrl(req);
+  res.json({
+    server: toSafeServer(srv, baseUrl),
+    share: await buildServerSharePayload(srv, baseUrl)
+  });
+});
+app.get("/api/servers/:id/hysteria-config", (req, res) => {
+  const db = loadDb();
+  const srv = db.servers.find((s) => s.id === req.params.id);
+  if (!srv) {
+    res.status(404).json({ error: "Server not found" });
+    return;
+  }
+  if (!canAdminAccessServer(req.adminAccount, srv.id)) {
+    res.status(403).json({ error: "Not allowed to inspect this server config." });
+    return;
+  }
+  const now = /* @__PURE__ */ new Date();
+  const users = db.users.filter((u) => u.allowedServerIds.includes(srv.id) && isUserEligibleForConfig(u, now)).map((u) => ({ name: u.name, password: u.hy2Password }));
+  if (srv.shareEnabled !== false) {
+    const shareClient = getServerShareClient(srv);
+    users.push({ name: shareClient.name, password: shareClient.hy2Password });
+  }
+  const yaml = buildHysteria2ServerYaml({
+    port: srv.hy2Port || 8443,
+    sni: srv.hy2Sni || srv.sni,
+    obfsPassword: srv.hy2ObfsPasswordEncrypted ? decryptSecret(srv.hy2ObfsPasswordEncrypted) : "",
+    users
+  });
+  res.json({ serverId: srv.id, serverName: srv.name, hysteria2Yaml: yaml });
+});
+app.post("/api/diagnostics/links", async (req, res) => {
+  const db = loadDb();
+  const actor = req.adminAccount;
+  const baseUrl = resolvePublicBaseUrl(req);
+  const items = [];
+  const visibleServers = db.servers.filter((s) => canAdminAccessServer(actor, s.id));
+  await Promise.all(
+    visibleServers.map(async (srv) => {
+      const target = serverToSubTarget(srv);
+      const shareClient = getServerShareClient(srv);
+      const allLinks = buildAllProtocolLinks(shareClient, [target]);
+      const clashYaml = buildClashYaml(shareClient, [target]);
+      let singboxValid = false;
+      try {
+        const parsed = JSON.parse(buildSingboxJson(shareClient, [target]));
+        singboxValid = Array.isArray(parsed.outbounds) && parsed.outbounds.length > 0;
+      } catch {
+        singboxValid = false;
+      }
+      const tcp = srv.enabled ? await probeTcpPort(srv.address, srv.port, 1800) : { reachable: false, latencyMs: null, error: "\u0421\u0435\u0440\u0432\u0435\u0440 \u0432\u044B\u043A\u043B\u044E\u0447\u0435\u043D" };
+      const serverSubUrl = `${baseUrl}/api/sub/server/${srv.shareToken}`;
+      items.push({
+        id: `srv-sub-${srv.id}`,
+        kind: "server",
+        title: `\u041F\u043E\u0434\u043F\u0438\u0441\u043A\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0430 \xB7 ${srv.name}`,
+        url: serverSubUrl,
+        ok: srv.enabled && srv.shareEnabled !== false && allLinks.length > 0 && clashYaml.includes("proxies:") && singboxValid,
+        statusText: !srv.enabled ? "\u0441\u0435\u0440\u0432\u0435\u0440 \u0432\u044B\u043A\u043B." : srv.shareEnabled === false ? "\u0441\u0441\u044B\u043B\u043A\u0430 \u0432\u044B\u043A\u043B." : `${allLinks.length} \u043F\u0440\u043E\u0442\u043E\u043A\u043E\u043B(\u0430)`,
+        latencyMs: tcp.latencyMs,
+        detail: tcp.reachable ? `TCP ${srv.address}:${srv.port} \u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D (${tcp.latencyMs} \u043C\u0441)` : tcp.error || `\u041F\u043E\u0440\u0442 ${srv.port} \u043D\u0435 \u043E\u0442\u0432\u0435\u0442\u0438\u043B`
+      });
+      const vlessLink = allLinks.find((l) => l.protocol === "vless-reality")?.link || "";
+      items.push({
+        id: `srv-vless-${srv.id}`,
+        kind: "protocol",
+        title: `VLESS-Reality \xB7 ${srv.name}`,
+        url: `${srv.address}:${srv.port}`,
+        ok: vlessLink.startsWith("vless://") && vlessLink.includes("security=reality") && vlessLink.includes("pbk="),
+        statusText: vlessLink.startsWith("vless://") ? "URI \u0432\u0430\u043B\u0438\u0434\u0435\u043D" : "\u043E\u0448\u0438\u0431\u043A\u0430 URI",
+        latencyMs: tcp.latencyMs,
+        detail: `SNI ${srv.sni} \xB7 Clash/sing-box: ${clashYaml.includes("type: vless") && singboxValid ? "OK" : "\u043E\u0448\u0438\u0431\u043A\u0430"}`
+      });
+      if (srv.vmessEnabled) {
+        const vmessLink = allLinks.find((l) => l.protocol === "vmess")?.link || "";
+        items.push({
+          id: `srv-vmess-${srv.id}`,
+          kind: "protocol",
+          title: `VMess \xB7 ${srv.name}`,
+          url: `${srv.address}:${srv.vmessPort || 10086}`,
+          ok: vmessLink.startsWith("vmess://") && clashYaml.includes("type: vmess"),
+          statusText: vmessLink.startsWith("vmess://") ? "URI \u0432\u0430\u043B\u0438\u0434\u0435\u043D" : "\u043E\u0448\u0438\u0431\u043A\u0430 URI",
+          latencyMs: tcp.latencyMs,
+          detail: `${(srv.vmessNetwork || "ws").toUpperCase()}${srv.vmessTls ? " + TLS" : ""} \xB7 path ${srv.vmessPath || "/vmess"}`
+        });
+      }
+      if (srv.trojanEnabled) {
+        const trojanLink = allLinks.find((l) => l.protocol === "trojan")?.link || "";
+        items.push({
+          id: `srv-trojan-${srv.id}`,
+          kind: "protocol",
+          title: `Trojan \xB7 ${srv.name}`,
+          url: `${srv.address}:${srv.trojanPort || 8444}`,
+          ok: trojanLink.startsWith("trojan://") && clashYaml.includes("type: trojan"),
+          statusText: trojanLink.startsWith("trojan://") ? "URI \u0432\u0430\u043B\u0438\u0434\u0435\u043D" : "\u043E\u0448\u0438\u0431\u043A\u0430 URI",
+          latencyMs: tcp.latencyMs,
+          detail: `TLS \xB7 SNI ${srv.trojanSni || srv.sni}`
+        });
+      }
+    })
+  );
+  const visibleUsers = db.users.filter((u) => canAdminAccessUser(actor, u)).slice(0, 20);
+  for (const user of visibleUsers) {
+    const sub = getOrCreateSubscription(user);
+    const eligible = isUserEligibleForConfig(user);
+    const assignedCount = db.servers.filter((s) => s.enabled && user.allowedServerIds.includes(s.id)).length;
+    const url = `${baseUrl}/api/sub/${user.subToken}`;
+    const ok = !sub.revoked && eligible && assignedCount > 0;
+    items.push({
+      id: `usr-sub-${user.id}`,
+      kind: "user",
+      title: `\u041F\u043E\u0434\u043F\u0438\u0441\u043A\u0430 \xB7 ${user.name}`,
+      url,
+      ok,
+      statusText: sub.revoked ? "\u043E\u0442\u043E\u0437\u0432\u0430\u043D\u0430" : !eligible ? getUserStatus(user) : assignedCount === 0 ? "\u043D\u0435\u0442 \u0441\u0435\u0440\u0432\u0435\u0440\u043E\u0432" : `${assignedCount} \u0441\u0435\u0440\u0432.`,
+      detail: user.maxDevices ? `\u0423\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430: ${(sub.devices || []).length} / ${user.maxDevices}` : `\u0417\u0430\u043F\u0440\u043E\u0441\u043E\u0432: ${sub.fetchCount}`
+    });
+  }
+  const okCount = items.filter((i) => i.ok).length;
+  res.json({
+    checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    totalChecks: items.length,
+    okCount,
+    warningCount: items.length - okCount,
+    items
+  });
+});
+app.get("/api/users", (req, res) => {
+  const db = loadDb();
+  const actor = req.adminAccount;
+  const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+  const statusFilter = typeof req.query.status === "string" ? req.query.status : "all";
+  const baseUrl = resolvePublicBaseUrl(req);
+  let list = db.users.filter((u) => canAdminAccessUser(actor, u)).map((u) => serializeUserWithStatus(u, baseUrl));
+  if (statusFilter !== "all") {
+    list = list.filter((u) => u.status === statusFilter);
+  }
+  if (q) {
+    list = list.filter(
+      (u) => u.name.toLowerCase().includes(q) || u.uuid.toLowerCase().includes(q) || u.notes.toLowerCase().includes(q) || (u.ownerUsername || "").toLowerCase().includes(q)
+    );
+  }
+  list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  res.json({ users: list });
+});
+app.post("/api/users", (req, res) => {
+  const parsed = createUserSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid user data" });
+    return;
+  }
+  const db = loadDb();
+  const actor = req.adminAccount;
+  if (db.users.some((u) => u.name.toLowerCase() === parsed.data.name.toLowerCase())) {
+    res.status(409).json({ error: `A user named "${parsed.data.name}" already exists.` });
+    return;
+  }
+  const primarySrvForDefault = getPrimaryServer();
+  const defaultServers = actor.role === "owner" ? primarySrvForDefault ? [primarySrvForDefault.id] : [] : actor.limits.allowedServerIds.slice(0, 1);
+  const allowedServerIds = parsed.data.allowedServerIds && parsed.data.allowedServerIds.length > 0 ? Array.from(new Set(parsed.data.allowedServerIds)) : defaultServers;
+  const protocol = parsed.data.protocol || "vless-reality";
+  const trafficLimitGb = parsed.data.trafficLimitGb ?? null;
+  const ownedUsers = db.users.filter((u) => u.ownerAdminId === actor.id);
+  const limitCheck = checkAdminLimitsForUserCreate(
+    actor,
+    ownedUsers,
+    { trafficLimitGb, allowedServerIds, protocol },
+    getServerMap(),
+    getActiveCountByServer()
+  );
+  if (!limitCheck.allowed) {
+    res.status(403).json({ error: limitCheck.error });
+    return;
+  }
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const newUser = {
+    id: crypto6.randomUUID(),
+    name: parsed.data.name,
+    uuid: crypto6.randomUUID(),
+    subToken: crypto6.randomBytes(18).toString("base64url"),
+    enabled: parsed.data.enabled ?? true,
+    trafficLimitGb,
+    uploadBytes: 0,
+    downloadBytes: 0,
+    expiresAt: parsed.data.expiresAt ? parsed.data.expiresAt : null,
+    notes: parsed.data.notes?.trim() || "",
+    ownerAdminId: actor.id,
+    allowedServerIds,
+    protocol,
+    ssPassword: generateShadowsocks2022Key("2022-blake3-aes-256-gcm"),
+    hy2Password: generateHysteriaPassword(18),
+    trojanPassword: generateTrojanPassword(20),
+    maxDevices: parsed.data.maxDevices ?? null,
+    onHold: Boolean(parsed.data.onHold),
+    onHoldDays: parsed.data.onHold ? parsed.data.onHoldDays ?? 30 : null,
+    trafficResetStrategy: parsed.data.trafficResetStrategy || "no_reset",
+    lastTrafficResetAt: nowIso,
+    squadIds: Array.isArray(parsed.data.squadIds) ? Array.from(new Set(parsed.data.squadIds)) : [],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    lastSeenAt: null,
+    disabledReason: null
+  };
+  db.users.unshift(newUser);
+  getOrCreateSubscription(newUser);
+  saveDb();
+  syncAffectedServers(allowedServerIds, req);
+  appendLog("info", "panel", `Created user ${newUser.name} (${newUser.uuid}) on ${allowedServerIds.length} server(s)`);
+  addAudit({
+    ...auditActor(req),
+    action: "user.created",
+    target: newUser.name,
+    objectType: "user",
+    objectId: newUser.id,
+    detail: `Limit: ${newUser.trafficLimitGb ? `${newUser.trafficLimitGb} GB` : "unlimited"} \xB7 Expiry: ${newUser.expiresAt || "never"} \xB7 Servers: ${allowedServerIds.length}`,
+    outcome: "success"
+  });
+  res.status(201).json({ user: serializeUserWithStatus(newUser, resolvePublicBaseUrl(req)) });
+});
+app.post("/api/users/bulk", (req, res) => {
+  const parsed = bulkUserSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid bulk request" });
+    return;
+  }
+  const db = loadDb();
+  const actor = req.adminAccount;
+  const affectedServerIds = [];
+  let updatedCount = 0;
+  let skippedCount = 0;
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  for (const id of parsed.data.userIds) {
+    const user = db.users.find((u) => u.id === id);
+    if (!user || !canAdminAccessUser(actor, user)) {
+      skippedCount++;
+      continue;
+    }
+    if (parsed.data.action === "disable") {
+      user.enabled = false;
+      user.disabledReason = "Disabled in bulk action";
+    } else if (parsed.data.action === "enable") {
+      user.enabled = true;
+      user.disabledReason = null;
+    } else if (parsed.data.action === "reset_traffic") {
+      user.uploadBytes = 0;
+      user.downloadBytes = 0;
+      user.disabledReason = null;
+      for (const sid of user.allowedServerIds) {
+        const key = `${user.id}:${sid}`;
+        if (db.userServerTraffic[key]) {
+          db.userServerTraffic[key] = { uploadBytes: 0, downloadBytes: 0, updatedAt: nowIso };
+        }
+      }
+    } else if (parsed.data.action === "extend_expiry") {
+      const days = parsed.data.days || 30;
+      const baseMs = user.expiresAt && Date.parse(`${user.expiresAt}T00:00:00Z`) > Date.now() ? Date.parse(`${user.expiresAt}T00:00:00Z`) : Date.now();
+      user.expiresAt = new Date(baseMs + days * 86400 * 1e3).toISOString().slice(0, 10);
+    }
+    user.updatedAt = nowIso;
+    affectedServerIds.push(...user.allowedServerIds);
+    updatedCount++;
+  }
+  saveDb();
+  if (affectedServerIds.length > 0) syncAffectedServers(affectedServerIds, req);
+  addAudit({
+    ...auditActor(req),
+    action: `users.bulk_${parsed.data.action}`,
+    target: `${updatedCount} user(s)`,
+    objectType: "user_batch",
+    objectId: parsed.data.action,
+    detail: `Updated ${updatedCount}, skipped ${skippedCount}${parsed.data.days ? ` (+${parsed.data.days} days)` : ""}`,
+    outcome: updatedCount > 0 ? "success" : "warning"
+  });
+  res.json({ ok: true, updatedCount, skippedCount });
+});
+app.patch("/api/users/:id", (req, res) => {
+  const parsed = updateUserSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid update payload" });
+    return;
+  }
+  const db = loadDb();
+  const actor = req.adminAccount;
+  const user = db.users.find((u) => u.id === req.params.id);
+  if (!user) {
+    res.status(404).json({ error: "User not found" });
+    return;
+  }
+  if (!canAdminAccessUser(actor, user)) {
+    res.status(403).json({ error: "You do not have permission to edit this user." });
+    return;
+  }
+  const ownedUsers = db.users.filter((u) => u.ownerAdminId === user.ownerAdminId);
+  const limitCheck = checkAdminLimitsForUserUpdate(
+    actor,
+    ownedUsers,
+    user,
+    {
+      trafficLimitGb: parsed.data.trafficLimitGb,
+      allowedServerIds: parsed.data.allowedServerIds,
+      protocol: parsed.data.protocol
+    },
+    getServerMap(),
+    getActiveCountByServer(user.id)
+  );
+  if (!limitCheck.allowed) {
+    res.status(403).json({ error: limitCheck.error });
+    return;
+  }
+  if (parsed.data.name && parsed.data.name.toLowerCase() !== user.name.toLowerCase() && db.users.some((u) => u.id !== user.id && u.name.toLowerCase() === parsed.data.name.toLowerCase())) {
+    res.status(409).json({ error: `A user named "${parsed.data.name}" already exists.` });
+    return;
+  }
+  const affectedServers = new Set(user.allowedServerIds);
+  const changes = [];
+  if (parsed.data.name !== void 0 && parsed.data.name !== user.name) {
+    changes.push(`renamed ${user.name} -> ${parsed.data.name}`);
+    user.name = parsed.data.name;
+  }
+  if (parsed.data.trafficLimitGb !== void 0) {
+    user.trafficLimitGb = parsed.data.trafficLimitGb;
+    changes.push(`limit=${user.trafficLimitGb ? `${user.trafficLimitGb}GB` : "unlimited"}`);
+  }
+  if (parsed.data.expiresAt !== void 0) {
+    user.expiresAt = parsed.data.expiresAt ? parsed.data.expiresAt : null;
+    changes.push(`expiry=${user.expiresAt || "never"}`);
+  }
+  if (parsed.data.notes !== void 0) {
+    user.notes = parsed.data.notes.trim();
+    changes.push("notes updated");
+  }
+  if (parsed.data.allowedServerIds !== void 0) {
+    const nextServers = Array.from(new Set(parsed.data.allowedServerIds));
+    for (const sid of nextServers) affectedServers.add(sid);
+    user.allowedServerIds = nextServers;
+    changes.push(`servers=${nextServers.length}`);
+  }
+  if (parsed.data.protocol !== void 0) {
+    user.protocol = parsed.data.protocol;
+    changes.push(`protocol=${user.protocol}`);
+  }
+  if (parsed.data.maxDevices !== void 0) {
+    user.maxDevices = parsed.data.maxDevices;
+    changes.push(`maxDevices=${user.maxDevices ?? "unlimited"}`);
+  }
+  if (parsed.data.onHold !== void 0) {
+    user.onHold = parsed.data.onHold;
+    if (!user.onHold) user.onHoldDays = null;
+    changes.push(user.onHold ? "onHold=true" : "onHold=false");
+  }
+  if (parsed.data.onHoldDays !== void 0) {
+    user.onHoldDays = user.onHold ? parsed.data.onHoldDays : null;
+  }
+  if (parsed.data.trafficResetStrategy !== void 0) {
+    user.trafficResetStrategy = parsed.data.trafficResetStrategy;
+    changes.push(`resetStrategy=${user.trafficResetStrategy}`);
+  }
+  if (parsed.data.squadIds !== void 0) {
+    user.squadIds = Array.from(new Set(parsed.data.squadIds));
+    changes.push(`squads=${user.squadIds.length}`);
+  }
+  if (parsed.data.resetTraffic) {
+    user.uploadBytes = 0;
+    user.downloadBytes = 0;
+    user.disabledReason = null;
+    for (const sid of user.allowedServerIds) {
+      db.userServerTraffic[`${user.id}:${sid}`] = {
+        uploadBytes: 0,
+        downloadBytes: 0,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+    }
+    changes.push("traffic reset");
+  }
+  if (parsed.data.regenerateUuid) {
+    user.uuid = crypto6.randomUUID();
+    user.ssPassword = generateShadowsocks2022Key("2022-blake3-aes-256-gcm");
+    user.hy2Password = generateHysteriaPassword(18);
+    rotateUserSubscriptionToken(user);
+    changes.push("UUID, SS/Hy2 keys & subscription rotated");
+  }
+  if (parsed.data.enabled !== void 0 && parsed.data.enabled !== user.enabled) {
+    user.enabled = parsed.data.enabled;
+    user.disabledReason = parsed.data.enabled ? null : "Disabled by admin";
+    changes.push(parsed.data.enabled ? "enabled" : "disabled");
+  }
+  user.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveDb();
+  syncAffectedServers(Array.from(affectedServers), req);
+  addAudit({
+    ...auditActor(req),
+    action: "user.updated",
+    target: user.name,
+    objectType: "user",
+    objectId: user.id,
+    detail: changes.join(" \xB7 ") || "No changes",
+    outcome: "success"
+  });
+  res.json({ user: serializeUserWithStatus(user, resolvePublicBaseUrl(req)) });
+});
+app.delete("/api/users/:id", (req, res) => {
+  const db = loadDb();
+  const actor = req.adminAccount;
+  const idx = db.users.findIndex((u) => u.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ error: "User not found" });
+    return;
+  }
+  const target = db.users[idx];
+  if (!canAdminAccessUser(actor, target)) {
+    res.status(403).json({ error: "You do not have permission to delete this user." });
+    return;
+  }
+  const affectedServers = [...target.allowedServerIds];
+  db.users.splice(idx, 1);
+  db.subscriptions = db.subscriptions.filter((s) => s.userId !== target.id);
+  for (const key of Object.keys(db.userServerTraffic)) {
+    if (key.startsWith(`${target.id}:`)) {
+      delete db.userServerTraffic[key];
+    }
+  }
+  saveDb();
+  syncAffectedServers(affectedServers, req);
+  appendLog("info", "panel", `Cascade deleted user ${target.name} from ${affectedServers.length} server(s) and revoked subscription`);
+  addAudit({
+    ...auditActor(req),
+    action: "user.deleted",
+    target: target.name,
+    objectType: "user",
+    objectId: target.id,
+    detail: `Removed client UUID ${target.uuid} from ${affectedServers.length} server(s) and revoked subscription`,
+    outcome: "warning"
+  });
+  res.json({ ok: true, id: target.id, syncedServers: affectedServers.length });
+});
+app.get("/api/users/:id/config", async (req, res) => {
+  const db = loadDb();
+  const user = db.users.find((u) => u.id === req.params.id);
+  if (!user) {
+    res.status(404).json({ error: "User not found" });
+    return;
+  }
+  if (!canAdminAccessUser(req.adminAccount, user)) {
+    res.status(403).json({ error: "You do not have permission to view this user config." });
+    return;
+  }
+  const assignedTargets = db.servers.filter((s) => s.enabled && user.allowedServerIds.includes(s.id)).map(serverToSubTarget);
+  const baseUrl = resolvePublicBaseUrl(req);
+  const happMeta = buildHappMetaForUser(user, baseUrl);
+  const tpl = happMeta.remarkTemplate;
+  const vlessLinks = buildUserVlessLinks(user, assignedTargets, tpl);
+  const vmessLinks = buildUserVmessLinks(user, assignedTargets, tpl);
+  const trojanLinks = buildUserTrojanLinks(user, assignedTargets, tpl);
+  const ssLinks = buildUserShadowsocksLinks(user, assignedTargets, tpl);
+  const hy2Links = buildUserHysteria2Links(user, assignedTargets, tpl);
+  const allLinks = buildAllProtocolLinks(user, assignedTargets, tpl);
+  const primaryServer = db.servers.find((s) => s.enabled && user.allowedServerIds.includes(s.id)) || getPrimaryServer();
+  const primaryTarget = assignedTargets[0] || (primaryServer ? serverToSubTarget(primaryServer) : null);
+  const primaryLink = vlessLinks[0]?.link || vmessLinks[0]?.link || trojanLinks[0]?.link || ssLinks[0]?.link || hy2Links[0]?.link || "";
+  const sub = getOrCreateSubscription(user);
+  const subscriptionUrl = `${baseUrl}/api/sub/${user.subToken}`;
+  const subPageUrl = `${baseUrl}/sub/${user.subToken}`;
+  const happDeepLink = buildHappAddDeepLink(`${subscriptionUrl}?format=happ`);
+  const happRoutingDeepLink = buildHappRoutingDeepLink(happMeta.routingPreset);
+  const happSubscriptionText = buildHappSubscriptionBody(user, assignedTargets, happMeta);
+  const hy2Users = primaryServer ? db.users.filter((u) => u.allowedServerIds.includes(primaryServer.id) && isUserEligibleForConfig(u)).map((u) => ({ name: u.name, password: u.hy2Password })) : [];
+  const hysteria2ServerYaml = primaryTarget ? buildHysteria2ServerYaml({
+    port: primaryTarget.hy2Port,
+    sni: primaryTarget.hy2Sni || primaryTarget.sni,
+    obfsPassword: primaryTarget.hy2ObfsPassword,
+    users: hy2Users
+  }) : "# \u0414\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u0445\u043E\u0442\u044F \u0431\u044B \u043E\u0434\u0438\u043D \u0441\u0435\u0440\u0432\u0435\u0440 \u0441 Hysteria2";
+  const [qrDataUrl, happQrDataUrl] = await Promise.all([
+    QRCode.toDataURL(primaryLink || subscriptionUrl, {
+      width: 280,
+      margin: 2,
+      color: { dark: "#0f172a", light: "#f8fafc" },
+      errorCorrectionLevel: "M"
+    }),
+    QRCode.toDataURL(subscriptionUrl, {
+      width: 280,
+      margin: 2,
+      color: { dark: "#0f172a", light: "#f8fafc" },
+      errorCorrectionLevel: "M"
+    })
+  ]);
+  res.json({
+    userId: user.id,
+    name: user.name,
+    uuid: user.uuid,
+    ssPassword: user.ssPassword,
+    hy2Password: user.hy2Password,
+    trojanPassword: user.trojanPassword || "",
+    maxDevices: user.maxDevices ?? null,
+    onHold: Boolean(user.onHold),
+    onHoldDays: user.onHoldDays ?? null,
+    trafficResetStrategy: user.trafficResetStrategy || "no_reset",
+    vlessLink: primaryLink,
+    vlessLinks,
+    vmessLinks,
+    trojanLinks,
+    ssLinks,
+    hy2Links,
+    allLinks,
+    subscriptionUrl,
+    subPageUrl,
+    happDeepLink,
+    happRoutingDeepLink,
+    happSubscriptionText,
+    subscriptionRevoked: sub.revoked,
+    clashYaml: buildClashYaml(user, assignedTargets, tpl),
+    singboxJson: buildSingboxJson(user, assignedTargets, tpl),
+    hysteria2ServerYaml,
+    qrDataUrl,
+    happQrDataUrl,
+    eligible: isUserEligibleForConfig(user),
+    status: getUserStatus(user),
+    params: {
+      address: primaryTarget?.address || "",
+      port: primaryTarget?.port || 443,
+      security: "reality",
+      pbk: primaryTarget?.publicKey || "",
+      sid: primaryTarget?.shortIds[0] || "",
+      sni: primaryTarget?.sni || "",
+      fp: primaryTarget?.fingerprint || "chrome",
+      flow: primaryTarget?.flow ?? "xtls-rprx-vision",
+      type: primaryTarget?.networkType || "tcp"
+    }
+  });
+});
+app.get("/api/subscriptions", (req, res) => {
+  const db = loadDb();
+  const actor = req.adminAccount;
+  const baseUrl = resolvePublicBaseUrl(req);
+  const list = db.users.filter((u) => canAdminAccessUser(actor, u)).map((u) => {
+    const sub = getOrCreateSubscription(u);
+    return toSubscriptionInfo(sub, u, baseUrl);
+  });
+  res.json({ subscriptions: list });
+});
+app.post("/api/users/:id/subscription/rotate", (req, res) => {
+  const db = loadDb();
+  const user = db.users.find((u) => u.id === req.params.id);
+  if (!user) {
+    res.status(404).json({ error: "User not found" });
+    return;
+  }
+  if (!canAdminAccessUser(req.adminAccount, user)) {
+    res.status(403).json({ error: "You do not have permission to rotate this subscription." });
+    return;
+  }
+  const nextSub = rotateUserSubscriptionToken(user);
+  addAudit({
+    ...auditActor(req),
+    action: "subscription.rotated",
+    target: user.name,
+    objectType: "subscription",
+    objectId: nextSub.id,
+    detail: "Rotated subscription token (old URL invalidated)",
+    outcome: "warning"
+  });
+  res.json({ subscription: toSubscriptionInfo(nextSub, user, resolvePublicBaseUrl(req)) });
+});
+app.delete("/api/users/:id/subscription", (req, res) => {
+  const db = loadDb();
+  const user = db.users.find((u) => u.id === req.params.id);
+  if (!user) {
+    res.status(404).json({ error: "User not found" });
+    return;
+  }
+  if (!canAdminAccessUser(req.adminAccount, user)) {
+    res.status(403).json({ error: "You do not have permission to revoke this subscription." });
+    return;
+  }
+  const sub = revokeUserSubscriptionToken(user);
+  addAudit({
+    ...auditActor(req),
+    action: "subscription.revoked",
+    target: user.name,
+    objectType: "subscription",
+    objectId: sub.id,
+    detail: "Revoked subscription token; client can no longer fetch configs",
+    outcome: "warning"
+  });
+  res.json({ ok: true, subscription: toSubscriptionInfo(sub, user, resolvePublicBaseUrl(req)) });
+});
+app.delete("/api/users/:id/devices/:deviceId", (req, res) => {
+  const db = loadDb();
+  const user = db.users.find((u) => u.id === req.params.id);
+  if (!user) {
+    res.status(404).json({ error: "User not found" });
+    return;
+  }
+  if (!canAdminAccessUser(req.adminAccount, user)) {
+    res.status(403).json({ error: "You do not have permission to manage devices for this user." });
+    return;
+  }
+  const { removed, sub } = removeSubscriptionDevice(user, req.params.deviceId);
+  if (!removed) {
+    res.status(404).json({ error: "Device not found" });
+    return;
+  }
+  addAudit({
+    ...auditActor(req),
+    action: "subscription.device_removed",
+    target: user.name,
+    objectType: "subscription",
+    objectId: sub.id,
+    detail: `Removed bound device ${req.params.deviceId}`,
+    outcome: "success"
+  });
+  res.json({ ok: true, subscription: toSubscriptionInfo(sub, user, resolvePublicBaseUrl(req)) });
+});
+app.post("/api/users/:id/devices/reset", (req, res) => {
+  const db = loadDb();
+  const user = db.users.find((u) => u.id === req.params.id);
+  if (!user) {
+    res.status(404).json({ error: "User not found" });
+    return;
+  }
+  if (!canAdminAccessUser(req.adminAccount, user)) {
+    res.status(403).json({ error: "You do not have permission to reset devices for this user." });
+    return;
+  }
+  const { clearedCount, sub } = resetSubscriptionDevices(user);
+  addAudit({
+    ...auditActor(req),
+    action: "subscription.devices_reset",
+    target: user.name,
+    objectType: "subscription",
+    objectId: sub.id,
+    detail: `Reset ${clearedCount} bound device(s) for subscription`,
+    outcome: "warning"
+  });
+  res.json({ ok: true, clearedCount, subscription: toSubscriptionInfo(sub, user, resolvePublicBaseUrl(req)) });
+});
+app.post("/api/users/reset-due-traffic", requireOwner, (req, res) => {
+  const resetUsers = applyScheduledTrafficResets(/* @__PURE__ */ new Date(), getClientIp(req));
+  res.json({ ok: true, resetCount: resetUsers.length, resetUsers });
+});
+app.get("/api/squads", (_req, res) => {
+  const db = loadDb();
+  const list = (db.squads || []).map((sq) => ({
+    ...sq,
+    memberCount: db.users.filter((u) => Array.isArray(u.squadIds) && u.squadIds.includes(sq.id)).length
+  }));
+  res.json({ squads: list });
+});
+app.post("/api/squads", requireOwner, (req, res) => {
+  const parsed = squadSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid squad payload" });
+    return;
+  }
+  const db = loadDb();
+  if (!Array.isArray(db.squads)) db.squads = [];
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const squad = {
+    id: `sq-${crypto6.randomBytes(6).toString("hex")}`,
+    name: parsed.data.name,
+    description: parsed.data.description || "",
+    serverIds: Array.from(new Set(parsed.data.serverIds)),
+    protocols: Array.from(new Set(parsed.data.protocols)),
+    defaultTrafficLimitGb: parsed.data.defaultTrafficLimitGb ?? null,
+    defaultMaxDevices: parsed.data.defaultMaxDevices ?? null,
+    defaultResetStrategy: parsed.data.defaultResetStrategy || "no_reset",
+    defaultOnHoldDays: parsed.data.defaultOnHoldDays ?? null,
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+  db.squads.push(squad);
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "squad.created",
+    target: squad.name,
+    objectType: "squad",
+    objectId: squad.id,
+    detail: `Servers: ${squad.serverIds.length} \xB7 Protocols: ${squad.protocols.join(",")}`,
+    outcome: "success"
+  });
+  res.status(201).json({ squad: { ...squad, memberCount: 0 } });
+});
+app.patch("/api/squads/:id", requireOwner, (req, res) => {
+  const parsed = squadSchema.partial().safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid squad update" });
+    return;
+  }
+  const db = loadDb();
+  if (!Array.isArray(db.squads)) db.squads = [];
+  const sq = db.squads.find((item) => item.id === req.params.id);
+  if (!sq) {
+    res.status(404).json({ error: "Squad not found" });
+    return;
+  }
+  const d = parsed.data;
+  if (d.name !== void 0) sq.name = d.name;
+  if (d.description !== void 0) sq.description = d.description;
+  if (d.serverIds !== void 0) sq.serverIds = Array.from(new Set(d.serverIds));
+  if (d.protocols !== void 0) sq.protocols = Array.from(new Set(d.protocols));
+  if (d.defaultTrafficLimitGb !== void 0) sq.defaultTrafficLimitGb = d.defaultTrafficLimitGb;
+  if (d.defaultMaxDevices !== void 0) sq.defaultMaxDevices = d.defaultMaxDevices;
+  if (d.defaultResetStrategy !== void 0) sq.defaultResetStrategy = d.defaultResetStrategy;
+  if (d.defaultOnHoldDays !== void 0) sq.defaultOnHoldDays = d.defaultOnHoldDays;
+  sq.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveDb();
+  const memberCount = db.users.filter((u) => Array.isArray(u.squadIds) && u.squadIds.includes(sq.id)).length;
+  res.json({ squad: { ...sq, memberCount } });
+});
+app.delete("/api/squads/:id", requireOwner, (req, res) => {
+  const db = loadDb();
+  if (!Array.isArray(db.squads)) db.squads = [];
+  const idx = db.squads.findIndex((item) => item.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ error: "Squad not found" });
+    return;
+  }
+  const [removed] = db.squads.splice(idx, 1);
+  for (const user of db.users) {
+    if (Array.isArray(user.squadIds)) {
+      user.squadIds = user.squadIds.filter((id) => id !== removed.id);
+    }
+  }
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "squad.deleted",
+    target: removed.name,
+    objectType: "squad",
+    objectId: removed.id,
+    detail: "Squad deleted and detached from users",
+    outcome: "warning"
+  });
+  res.json({ ok: true });
+});
+app.get("/api/settings", (_req, res) => {
+  res.json({ settings: toSafeSettings() });
+});
+app.patch("/api/settings", requireOwner, (req, res) => {
+  const parsed = updateSettingsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid settings" });
+    return;
+  }
+  const db = loadDb();
+  const updates = parsed.data;
+  const { warp: warpPatch, ...otherUpdates } = updates;
+  Object.assign(db.settings, otherUpdates);
+  if (warpPatch) {
+    const prevWarp = { ...defaultWarpSettings(), ...db.settings.warp || {} };
+    db.settings.warp = {
+      ...prevWarp,
+      ...warpPatch,
+      privateKey: warpPatch.privateKey && warpPatch.privateKey.trim().length > 0 ? warpPatch.privateKey.trim() : prevWarp.privateKey
+    };
+  }
+  const primary = getPrimaryServer();
+  if (primary) {
+    if (updates.serverAddress !== void 0) primary.address = updates.serverAddress;
+    if (updates.port !== void 0) primary.port = updates.port;
+    if (updates.sni !== void 0) primary.sni = updates.sni;
+    if (updates.serverNames !== void 0) primary.serverNames = updates.serverNames;
+    if (updates.dest !== void 0) primary.dest = updates.dest;
+    if (updates.fingerprint !== void 0) primary.fingerprint = updates.fingerprint;
+    if (updates.flow !== void 0) primary.flow = updates.flow;
+    if (updates.networkType !== void 0) primary.networkType = updates.networkType;
+    if (updates.shortIds !== void 0) primary.shortIds = updates.shortIds;
+    if (updates.statsApiPort !== void 0) primary.statsApiPort = updates.statsApiPort;
+    primary.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  }
+  saveDb();
+  if (updates.statsIntervalSeconds !== void 0) {
+    startBackgroundScheduler();
+  }
+  addAudit({
+    ...auditActor(req),
+    action: "settings.updated",
+    target: "xray-settings",
+    objectType: "settings",
+    objectId: primary?.id || "global",
+    detail: `Updated fields: ${Object.keys(updates).join(", ")}`,
+    outcome: "success"
+  });
+  res.json({ settings: toSafeSettings() });
+});
+app.post("/api/settings/generate-keys", requireOwner, (req, res) => {
+  const db = loadDb();
+  const kp = generateRealityKeypair();
+  const shortId = generateShortId(8);
+  db.settings.privateKey = kp.privateKey;
+  db.settings.publicKey = kp.publicKey;
+  db.settings.shortIds = [shortId];
+  const primary = getPrimaryServer();
+  if (primary) {
+    primary.privateKeyEncrypted = encryptSecret(kp.privateKey);
+    primary.publicKey = kp.publicKey;
+    primary.shortIds = [shortId];
+    const rotNowIso = (/* @__PURE__ */ new Date()).toISOString();
+    primary.realityKeyRotatedAt = rotNowIso;
+    primary.realityKeyExpiresAt = new Date(Date.now() + 90 * 86400 * 1e3).toISOString();
+    primary.updatedAt = rotNowIso;
+  }
+  saveDb();
+  appendLog("info", "panel", `Generated new X25519 Reality keypair (${kp.method}) and shortId ${shortId}`);
+  addAudit({
+    ...auditActor(req),
+    action: "settings.keypair_rotated",
+    target: primary?.name || "global-settings",
+    objectType: "server",
+    objectId: primary?.id || "global",
+    detail: `Generated new encrypted X25519 keypair via ${kp.method} and shortId ${shortId}`,
+    outcome: "warning"
+  });
+  res.json({
+    method: kp.method,
+    publicKey: kp.publicKey,
+    shortId,
+    settings: toSafeSettings()
+  });
+});
+app.get("/api/xray/config", (req, res) => {
+  const db = loadDb();
+  const actor = req.adminAccount;
+  const serverId = typeof req.query.serverId === "string" ? req.query.serverId : "";
+  const visibleServers = db.servers.filter((s) => canAdminAccessServer(actor, s.id));
+  let srv = serverId ? db.servers.find((s) => s.id === serverId) : void 0;
+  if (srv && !canAdminAccessServer(actor, srv.id)) {
+    res.status(403).json({ error: "\u041D\u0435\u0442 \u0434\u043E\u0441\u0442\u0443\u043F\u0430 \u043A \u043A\u043E\u043D\u0444\u0438\u0433\u0443\u0440\u0430\u0446\u0438\u0438 \u044D\u0442\u043E\u0433\u043E \u0441\u0435\u0440\u0432\u0435\u0440\u0430." });
+    return;
+  }
+  if (!srv) {
+    const primary = getPrimaryServer();
+    srv = primary && canAdminAccessServer(actor, primary.id) ? primary : visibleServers[0];
+  }
+  if (!srv) {
+    res.json({
+      serverId: "",
+      serverName: db.servers.length === 0 ? "\u041D\u0435\u0442 \u0441\u0435\u0440\u0432\u0435\u0440\u043E\u0432" : "\u041D\u0435\u0442 \u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B\u0445 \u0441\u0435\u0440\u0432\u0435\u0440\u043E\u0432",
+      generatedConfig: "{}",
+      appliedConfig: null,
+      pendingChanges: false,
+      includedUsers: [],
+      excludedUsers: [],
+      backups: db.backups.map(({ configJson: _omit, ...rest }) => rest),
+      validation: {
+        valid: true,
+        mode: "schema",
+        errors: [],
+        warnings: [
+          db.servers.length === 0 ? "\u0421\u0435\u0440\u0432\u0435\u0440\u044B \u0435\u0449\u0451 \u043D\u0435 \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u044B." : "\u0414\u043B\u044F \u0432\u0430\u0448\u0435\u0433\u043E \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430 \u043D\u0435 \u043D\u0430\u0437\u043D\u0430\u0447\u0435\u043D\u043E \u043D\u0438 \u043E\u0434\u043D\u043E\u0433\u043E \u0441\u0435\u0440\u0432\u0435\u0440\u0430."
+        ]
+      },
+      xrayBinaryAvailable: detectXrayBinary().available,
+      lastAppliedAt: null
+    });
+    return;
+  }
+  const now = /* @__PURE__ */ new Date();
+  const assignedUsers = db.users.filter((u) => u.allowedServerIds.includes(srv.id));
+  const cfgUsers = srv.shareEnabled !== false ? [...assignedUsers, getServerShareClient(srv)] : assignedUsers;
+  const configObj = buildXrayConfig(
+    cfgUsers,
+    serverToPanelSettings(srv, db.settings),
+    now,
+    serverToSsOptions(srv),
+    serverToVmessOptions(srv),
+    serverToTrojanOptions(srv)
+  );
+  const generatedConfig = JSON.stringify(configObj, null, 2);
+  const validation = validateXrayConfig(configObj);
+  const includedUsers = assignedUsers.filter((u) => isUserEligibleForConfig(u, now)).map((u) => ({ id: u.id, name: u.name, uuid: u.uuid }));
+  const excludedUsers = assignedUsers.filter((u) => !isUserEligibleForConfig(u, now)).map((u) => ({ id: u.id, name: u.name, reason: getUserStatus(u, now) }));
+  const appliedConfig = db.appliedConfigByServer[srv.id] || (srv.isPrimary ? db.appliedConfigJson : null);
+  res.json({
+    serverId: srv.id,
+    serverName: srv.name,
+    generatedConfig,
+    appliedConfig,
+    pendingChanges: appliedConfig !== generatedConfig,
+    includedUsers,
+    excludedUsers,
+    backups: db.backups.map(({ configJson: _omit, ...rest }) => rest),
+    validation,
+    xrayBinaryAvailable: detectXrayBinary().available,
+    lastAppliedAt: db.lastAppliedByServer[srv.id] || db.lastAppliedAt
+  });
+});
+app.post("/api/xray/apply", (req, res) => {
+  const db = loadDb();
+  const serverId = typeof req.body?.serverId === "string" ? req.body.serverId : "";
+  const srv = db.servers.find((s) => s.id === serverId) || getPrimaryServer();
+  if (!srv) {
+    res.status(400).json({ error: "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0434\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u0445\u043E\u0442\u044F \u0431\u044B \u043E\u0434\u0438\u043D \u0441\u0435\u0440\u0432\u0435\u0440." });
+    return;
+  }
+  if (!canAdminAccessServer(req.adminAccount, srv.id)) {
+    res.status(403).json({ error: "Not allowed to apply config to this server." });
+    return;
+  }
+  const actor = auditActor(req);
+  const result = syncConfigForServer(srv, actor.actor, actor.actorAdminId, actor.actorRole, actor.ip);
+  if (!result.ok) {
+    res.status(400).json({ error: result.error, validation: result.validation });
+    return;
+  }
+  res.json({
+    ok: true,
+    appliedAt: srv.lastSyncedAt,
+    reloaded: false,
+    message: `Validated and synced config for ${srv.name}.`,
+    validation: result.validation
+  });
+});
+app.post("/api/xray/rollback/:backupId", requireOwner, (req, res) => {
+  const db = loadDb();
+  const backup = db.backups.find((b) => b.id === req.params.backupId);
+  if (!backup) {
+    res.status(404).json({ error: "Backup snapshot not found." });
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(backup.configJson);
+  } catch {
+    res.status(400).json({ error: "Backup snapshot contains invalid JSON." });
+    return;
+  }
+  const validation = validateXrayConfig(parsed);
+  if (!validation.valid) {
+    res.status(400).json({ error: "Backup snapshot failed validation.", validation });
+    return;
+  }
+  const targetSrv = backup.serverId && db.servers.find((s) => s.id === backup.serverId) || getPrimaryServer();
+  if (!targetSrv) {
+    res.status(400).json({ error: "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0434\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u0445\u043E\u0442\u044F \u0431\u044B \u043E\u0434\u0438\u043D \u0441\u0435\u0440\u0432\u0435\u0440." });
+    return;
+  }
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  db.appliedConfigByServer[targetSrv.id] = backup.configJson;
+  db.lastAppliedByServer[targetSrv.id] = nowIso;
+  if (targetSrv.isPrimary) {
+    writeAppliedConfigFile(backup.configJson);
+    db.appliedConfigJson = backup.configJson;
+    db.lastAppliedAt = nowIso;
+  }
+  saveDb();
+  appendLog("warning", "core", `Rolled back ${targetSrv.name} config to backup ${backup.id}`);
+  addAudit({
+    ...auditActor(req),
+    action: "xray.rollback",
+    target: targetSrv.name,
+    objectType: "backup",
+    objectId: backup.id,
+    detail: `Restored backup from ${backup.createdAt} (${backup.sha256.slice(0, 12)})`,
+    outcome: "warning"
+  });
+  res.json({ ok: true, backupId: backup.id, validation });
+});
+app.post("/api/xray/sync-stats", (req, res) => {
+  const result = runTrafficSyncAndEnforcement(req.adminUser || "admin", getClientIp(req));
+  res.json(result);
+});
+app.get("/api/xray/logs", (req, res) => {
+  const db = loadDb();
+  const linesParam = Math.max(10, Math.min(1e3, Number(req.query.lines || 200)));
+  const level = typeof req.query.level === "string" ? req.query.level.toLowerCase() : "all";
+  const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+  let filtered = db.logs;
+  if (level !== "all") {
+    filtered = filtered.filter((l) => l.level === level);
+  }
+  if (q) {
+    filtered = filtered.filter(
+      (l) => l.message.toLowerCase().includes(q) || l.source.toLowerCase().includes(q)
+    );
+  }
+  const sliced = filtered.slice(-linesParam).reverse();
+  res.json({ lines: sliced, totalStored: db.logs.length });
+});
+app.get("/api/audit", (req, res) => {
+  const db = loadDb();
+  const actor = req.adminAccount;
+  const limit = Math.max(10, Math.min(500, Number(req.query.limit || 150)));
+  const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+  const roleFilter = typeof req.query.role === "string" ? req.query.role.toLowerCase() : "all";
+  let entries = db.audits;
+  if (actor.role !== "owner") {
+    entries = entries.filter((e) => e.actorAdminId === actor.id);
+  }
+  if (roleFilter !== "all") {
+    entries = entries.filter((e) => (e.actorRole || "system") === roleFilter);
+  }
+  if (q) {
+    entries = entries.filter(
+      (e) => e.action.toLowerCase().includes(q) || e.target.toLowerCase().includes(q) || e.detail.toLowerCase().includes(q) || e.actor.toLowerCase().includes(q) || (e.objectType || "").toLowerCase().includes(q)
+    );
+  }
+  res.json({ entries: entries.slice(0, limit) });
+});
+app.get("/api/backups", requireOwner, (_req, res) => {
+  const db = loadDb();
+  const cfg = getBackupConfig();
+  const overview = {
+    backups: db.fullBackups,
+    retentionCount: cfg.retentionCount,
+    scheduleHours: cfg.scheduleHours,
+    encryptionConfigured: cfg.encryptionConfigured,
+    encryptionSource: cfg.encryptionSource,
+    remoteTarget: cfg.remoteTarget,
+    remoteConfigured: cfg.remoteConfigured,
+    lastBackupAt: db.fullBackups[0]?.createdAt || null
+  };
+  res.json(overview);
+});
+app.post("/api/backups", requireOwner, async (req, res) => {
+  const result = await performFullEncryptedBackup("manual", auditActor(req));
+  if (!result.ok) {
+    res.status(500).json({ error: result.error });
+    return;
+  }
+  res.status(201).json(result);
+});
+app.get("/api/backups/:id/download", requireOwner, (req, res) => {
+  const db = loadDb();
+  const rec = db.fullBackups.find((b) => b.id === req.params.id);
+  if (!rec) {
+    res.status(404).json({ error: "Backup record not found." });
+    return;
+  }
+  let safePath;
+  try {
+    safePath = resolveSafeBackupPath(rec.fileName, getBackupConfig().dir);
+  } catch {
+    res.status(400).json({ error: "Invalid backup archive path." });
+    return;
+  }
+  if (!fs6.existsSync(safePath)) {
+    res.status(404).json({ error: "Backup archive file no longer exists on disk." });
+    return;
+  }
+  addAudit({
+    ...auditActor(req),
+    action: "backup.downloaded",
+    target: rec.fileName,
+    objectType: "backup_archive",
+    objectId: rec.id,
+    detail: "Downloaded encrypted backup archive",
+    outcome: "success"
+  });
+  res.setHeader("Content-Type", "application/octet-stream");
+  res.setHeader("Content-Disposition", `attachment; filename="${rec.fileName}"`);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  fs6.createReadStream(safePath).pipe(res);
+});
+app.post("/api/backups/:id/restore", requireOwner, async (req, res) => {
+  const db = loadDb();
+  const rec = db.fullBackups.find((b) => b.id === req.params.id);
+  if (!rec) {
+    res.status(404).json({ error: "Backup record not found." });
+    return;
+  }
+  let safePath;
+  try {
+    safePath = resolveSafeBackupPath(rec.fileName, getBackupConfig().dir);
+  } catch {
+    res.status(400).json({ error: "Invalid backup archive path." });
+    return;
+  }
+  if (!fs6.existsSync(safePath)) {
+    res.status(404).json({ error: "Backup archive file missing from disk." });
+    return;
+  }
+  const check = decryptAndValidateBackup({ filePath: safePath, expectedSha256: rec.sha256 });
+  if (!check.valid || !check.archive) {
+    addAudit({
+      ...auditActor(req),
+      action: "backup.restore_rejected",
+      target: rec.fileName,
+      objectType: "backup_archive",
+      objectId: rec.id,
+      detail: check.errors.join("; ") || "Validation failed before restore",
+      outcome: "failure"
+    });
+    res.status(400).json({
+      error: check.errors[0] || "Backup failed validation before restore.",
+      errors: check.errors,
+      validationMode: check.validationMode
+    });
+    return;
+  }
+  const prevStateSnapshot = JSON.parse(JSON.stringify(db));
+  const safetyRes = await performFullEncryptedBackup("pre_restore", auditActor(req));
+  if (!safetyRes.ok) {
+    res.status(500).json({ error: `Aborted restore: could not create pre-restore safety backup (${safetyRes.error}).` });
+    return;
+  }
+  try {
+    const currentDb = loadDb();
+    const preserved = {
+      fullBackups: currentDb.fullBackups
+    };
+    const nextDb = replaceDbStateForRestore(check.archive.db, preserved);
+    for (const [sid, cfgJson] of Object.entries(check.archive.configs)) {
+      nextDb.appliedConfigByServer[sid] = cfgJson;
+      nextDb.lastAppliedByServer[sid] = (/* @__PURE__ */ new Date()).toISOString();
+      const srv = nextDb.servers.find((s) => s.id === sid);
+      if (srv && srv.isPrimary) {
+        nextDb.appliedConfigJson = cfgJson;
+        nextDb.lastAppliedAt = (/* @__PURE__ */ new Date()).toISOString();
+        writeAppliedConfigFile(cfgJson);
+      }
+    }
+    saveDb();
+    appendLog(
+      "warning",
+      "backup",
+      `Restored backup ${rec.fileName} (${Object.keys(check.archive.configs).length} config(s) validated via ${check.validationMode}); safety backup: ${safetyRes.record.fileName}`
+    );
+    addAudit({
+      ...auditActor(req),
+      action: "backup.restored",
+      target: rec.fileName,
+      objectType: "backup_archive",
+      objectId: rec.id,
+      detail: `Validated (${check.validationMode}) and restored DB + ${Object.keys(check.archive.configs).length} config(s). Pre-restore backup: ${safetyRes.record.id}`,
+      outcome: "warning"
+    });
+    res.json({
+      ok: true,
+      restoredBackupId: rec.id,
+      safetyBackupId: safetyRes.record.id,
+      validationMode: check.validationMode
+    });
+  } catch (err) {
+    const currentDb = loadDb();
+    replaceDbStateForRestore(prevStateSnapshot, {
+      fullBackups: currentDb.fullBackups
+    });
+    const safeMsg = redactSecrets(err instanceof Error ? err.message : "Restore failed and rolled back");
+    res.status(500).json({ error: safeMsg });
+  }
+});
+app.delete("/api/backups/:id", requireOwner, (req, res) => {
+  const db = loadDb();
+  const idx = db.fullBackups.findIndex((b) => b.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ error: "Backup record not found." });
+    return;
+  }
+  const [removed] = db.fullBackups.splice(idx, 1);
+  try {
+    const safePath = resolveSafeBackupPath(removed.fileName, getBackupConfig().dir);
+    if (fs6.existsSync(safePath)) fs6.unlinkSync(safePath);
+  } catch {
+  }
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "backup.deleted",
+    target: removed.fileName,
+    objectType: "backup_archive",
+    objectId: removed.id,
+    detail: "Deleted encrypted backup archive from local storage",
+    outcome: "warning"
+  });
+  res.json({ ok: true, id: removed.id });
+});
+app.get("/api/export/vps-files", (_req, res) => {
+  res.json({ files: listVpsBundleFiles() });
+});
+app.get("/api/export/python-repo", async (req, res) => {
+  try {
+    const zipBuffer = await buildVpsBundleZip();
+    addAudit({
+      ...auditActor(req),
+      action: "repo.exported",
+      target: "xray-reality-panel-vps.zip",
+      objectType: "bundle",
+      objectId: "vps-zip",
+      detail: `Exported Python 3.12 + FastAPI + Alembic + Docker Compose VPS repo (${Math.round(zipBuffer.length / 1024)} KB)`,
+      outcome: "success"
+    });
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", 'attachment; filename="xray-reality-panel-vps.zip"');
+    res.send(zipBuffer);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Failed to build VPS zip archive";
+    res.status(500).json({ error: msg });
+  }
+});
+async function startServer() {
+  if (process.env.NODE_ENV === "production") {
+    const distDir = path5.resolve(process.cwd(), "dist");
+    app.use(express.static(distDir));
+    app.get("*", (_req, res) => {
+      const indexHtml = path5.join(distDir, "index.html");
+      if (fs6.existsSync(indexHtml)) {
+        res.sendFile(indexHtml);
+      } else {
+        res.status(500).send("Frontend build not found.");
+      }
+    });
+  } else {
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa"
+    });
+    app.use(vite.middlewares);
+  }
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Xray Reality Control server listening on http://localhost:${PORT}`);
+  });
+}
+startServer().catch((err) => {
+  console.error("Fatal startup error:", err);
+  process.exit(1);
+});

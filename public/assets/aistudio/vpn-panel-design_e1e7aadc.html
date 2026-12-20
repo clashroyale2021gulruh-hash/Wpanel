@@ -1,0 +1,888 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>VPN Панель</title>
+<style>
+  /* Palette: two colors only. Graphite (neutral) + mint (accent). */
+  :root {
+    --accent: #5EE6C1;
+    --accent-ink: #04221A;
+    --ink: #EEF2F6;
+    --ink-2: rgba(238, 242, 246, .62);
+    --ink-3: rgba(238, 242, 246, .38);
+    --bg: #0C0F13;
+    --glass: rgba(255, 255, 255, .08);
+    --glass-strong: rgba(255, 255, 255, .14);
+    --edge: rgba(255, 255, 255, .18);
+    --shine: rgba(255, 255, 255, .28);
+    --orb: rgba(94, 230, 193, .22);
+    --shadow: 0 20px 50px rgba(0, 0, 0, .45);
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --ink: #0E1419;
+      --ink-2: rgba(14, 20, 25, .6);
+      --ink-3: rgba(14, 20, 25, .38);
+      --bg: #E7ECF1;
+      --glass: rgba(255, 255, 255, .5);
+      --glass-strong: rgba(255, 255, 255, .72);
+      --edge: rgba(255, 255, 255, .8);
+      --shine: rgba(255, 255, 255, .95);
+      --orb: rgba(94, 230, 193, .45);
+      --shadow: 0 18px 40px rgba(40, 60, 80, .16);
+    }
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+    color: var(--ink);
+    background: var(--bg);
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  /* Ambient light: the accent glows behind the glass so the blur has something to refract. */
+  body::before, body::after {
+    content: ""; position: fixed; width: 420px; height: 420px; border-radius: 50%;
+    filter: blur(60px); z-index: -1; pointer-events: none;
+  }
+  body::before { background: var(--orb); top: -160px; left: -120px; }
+  body::after  { background: var(--orb); bottom: -180px; right: -140px; opacity: .7; }
+
+  button { font: inherit; color: inherit; border: 0; background: none; cursor: pointer; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* Liquid glass surface */
+  .glass {
+    background: var(--glass);
+    -webkit-backdrop-filter: blur(28px) saturate(180%);
+    backdrop-filter: blur(28px) saturate(180%);
+    border: 1px solid var(--edge);
+    border-radius: 28px;
+    box-shadow: inset 0 1px 0 var(--shine), inset 0 -1px 0 rgba(255,255,255,.06), var(--shadow);
+    position: relative;
+    overflow: hidden;
+  }
+  .glass::before { /* specular sheen across the top edge */
+    content: ""; position: absolute; inset: 0 0 auto 0; height: 46%;
+    background: linear-gradient(180deg, var(--shine), transparent);
+    opacity: .14; pointer-events: none;
+  }
+  .glass.small { border-radius: 20px; }
+  .glass.strong { background: var(--glass-strong); }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    height: 44px; padding: 0 18px; border-radius: 16px; font-weight: 600; font-size: 15px;
+    background: var(--accent); color: var(--accent-ink);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 22px rgba(94,230,193,.28);
+    transition: transform .15s ease;
+  }
+  .btn:active { transform: scale(.97); }
+  .btn.ghost {
+    background: var(--glass-strong); color: var(--ink);
+    box-shadow: inset 0 1px 0 var(--shine);
+    border: 1px solid var(--edge);
+  }
+  .btn.block { width: 100%; }
+
+  .field { display: grid; gap: 6px; margin-bottom: 14px; }
+  .field span { font-size: 13px; color: var(--ink-2); }
+  .field input {
+    height: 48px; padding: 0 16px; border-radius: 16px; font: inherit; color: var(--ink);
+    background: rgba(255,255,255,.06); border: 1px solid var(--edge);
+    -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+  }
+  .field input::placeholder { color: var(--ink-3); }
+
+  .muted { color: var(--ink-2); font-size: 14px; }
+  .title { font-size: 28px; font-weight: 700; letter-spacing: -.02em; }
+  .section-title { font-size: 17px; font-weight: 650; margin-bottom: 12px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .num { font-variant-numeric: tabular-nums; font-weight: 700; }
+
+  /* App shell */
+  .app { min-height: 100%; padding: 18px 16px 120px; max-width: 560px; margin: 0 auto; }
+  .topbar { display: flex; align-items: center; justify-content: space-between; margin: 8px 4px 18px; }
+  .avatar {
+    width: 40px; height: 40px; border-radius: 14px; display: grid; place-items: center;
+    background: var(--accent); color: var(--accent-ink); font-weight: 700;
+  }
+  .stack { display: grid; gap: 14px; }
+  .card { padding: 18px; }
+
+  /* Stats */
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .stat .label { font-size: 13px; color: var(--ink-2); margin-bottom: 6px; }
+  .stat .value { font-size: 26px; }
+
+  /* Meters */
+  .meter { height: 8px; border-radius: 99px; background: rgba(255,255,255,.12); overflow: hidden; margin-top: 10px; }
+  .meter > i { display: block; height: 100%; border-radius: 99px; background: var(--accent); }
+
+  /* Status: shape + text, not extra colors */
+  .status { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--ink-2); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+  .dot.off { background: transparent; border: 1.5px solid var(--ink-3); box-shadow: none; }
+
+  /* Lists */
+  .list { padding: 6px; }
+  .item { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 20px; }
+  .item + .item { border-top: 1px solid rgba(255,255,255,.07); border-radius: 0; }
+  .avatar.sm { width: 36px; height: 36px; border-radius: 12px; font-size: 14px; background: var(--glass-strong); color: var(--ink); border: 1px solid var(--edge); }
+  .grow { flex: 1; min-width: 0; }
+  .name { font-weight: 600; font-size: 16px; }
+  .sub { font-size: 13px; color: var(--ink-2); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .chip {
+    font-size: 13px; padding: 6px 12px; border-radius: 99px;
+    background: var(--glass-strong); border: 1px solid var(--edge); color: var(--ink-2);
+  }
+  .chip.on { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
+
+  .switch {
+    width: 50px; height: 30px; border-radius: 99px; background: rgba(255,255,255,.16);
+    position: relative; transition: background .2s ease; flex: none;
+    border: 1px solid var(--edge);
+  }
+  .switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 24px; height: 24px; border-radius: 50%;
+    background: var(--ink); transition: transform .2s ease; box-shadow: 0 2px 6px rgba(0,0,0,.3);
+  }
+  .switch[aria-checked="true"] { background: var(--accent); border-color: transparent; }
+  .switch[aria-checked="true"]::after { transform: translateX(20px); background: var(--accent-ink); }
+
+  /* Tab bar: floating glass, like iOS */
+  .tabbar {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: max(14px, env(safe-area-inset-bottom));
+    width: min(420px, calc(100% - 28px)); display: flex; justify-content: space-around;
+    padding: 8px; border-radius: 26px; z-index: 10;
+  }
+  .tab {
+    flex: 1; display: grid; justify-items: center; gap: 4px; padding: 8px 0;
+    border-radius: 18px; font-size: 11px; color: var(--ink-3);
+  }
+  .tab svg { width: 22px; height: 22px; }
+  .tab[aria-selected="true"] { color: var(--ink); background: var(--glass-strong); box-shadow: inset 0 1px 0 var(--shine); }
+  .tab[aria-selected="true"] svg { color: var(--accent); }
+
+  /* Screens */
+  /* Motion answers a tap or a screen change. Nothing loops or plays on its own. */
+  @keyframes screenIn { from { opacity: 0; transform: translateX(18px) scale(.985); filter: blur(6px); } to { opacity: 1; transform: none; filter: none; } }
+  @keyframes rise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
+  @keyframes grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+
+  .screen { display: none; }
+  .screen.active { display: block; animation: screenIn .5s cubic-bezier(.2,.8,.2,1) both; }
+  .screen.active .topbar,
+  .screen.active .stack > *,
+  .screen.active .list > .item { animation: rise .55s cubic-bezier(.2,.8,.2,1) both; }
+  .screen.active .stack > *:nth-child(2), .screen.active .list > .item:nth-child(2) { animation-delay: 60ms; }
+  .screen.active .stack > *:nth-child(3), .screen.active .list > .item:nth-child(3) { animation-delay: 120ms; }
+  .screen.active .stack > *:nth-child(4), .screen.active .list > .item:nth-child(4) { animation-delay: 180ms; }
+  .screen.active .stack > *:nth-child(5), .screen.active .list > .item:nth-child(5) { animation-delay: 240ms; }
+  .screen.active .stack > *:nth-child(n+6), .screen.active .list > .item:nth-child(n+6) { animation-delay: 300ms; }
+  .screen.active .meter > i { transform-origin: left center; animation: grow 1s cubic-bezier(.2,.8,.2,1) .15s both; }
+
+  .tab { transition: background .35s ease, color .25s ease, transform .2s ease; }
+  .tab:active { transform: scale(.92); }
+  .tappable { cursor: pointer; transition: background .25s ease, transform .2s ease; }
+  .tappable:active { background: var(--glass); transform: scale(.99); }
+  .back { height: 40px; padding: 0 14px; font-size: 14px; }
+  .big-avatar { width: 72px; height: 72px; border-radius: 24px; font-size: 24px; }
+  .event .time { font-size: 13px; color: var(--ink-3); font-variant-numeric: tabular-nums; width: 48px; flex: none; }
+
+  /* Sheet for create/edit */
+  .sheet-wrap { position: fixed; inset: 0; background: rgba(0,0,0,0); display: flex; align-items: flex-end; justify-content: center; z-index: 20; padding: 12px; visibility: hidden; opacity: 0; transition: opacity .35s ease, visibility 0s linear .35s, background .35s ease; }
+  .sheet-wrap.open { visibility: visible; opacity: 1; background: rgba(0,0,0,.28); transition: opacity .35s ease, visibility 0s, background .35s ease; }
+  .sheet { transform: translateY(110%); transition: transform .55s cubic-bezier(.2,.9,.2,1); }
+  .sheet-wrap.open .sheet { transform: none; }
+  .sheet { width: min(560px, 100%); padding: 20px 18px calc(18px + env(safe-area-inset-bottom)); border-radius: 30px 30px 24px 24px; }
+  .grabber { width: 40px; height: 5px; border-radius: 99px; background: var(--ink-3); margin: 0 auto 14px; }
+
+  /* Login */
+  .login { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+  .login .glass { width: min(400px, 100%); padding: 28px 24px; }
+  .logo { width: 64px; height: 64px; border-radius: 22px; display: grid; place-items: center; background: var(--accent); color: var(--accent-ink); font-size: 26px; font-weight: 800; margin: 0 auto 16px; box-shadow: inset 0 1px 0 rgba(255,255,255,.5), 0 12px 30px rgba(94,230,193,.35); }
+
+  .toast-stack { position: fixed; top: max(14px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); display: grid; gap: 8px; z-index: 40; width: min(420px, calc(100% - 28px)); pointer-events: none; }
+  .toastx { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-radius: 18px; font-size: 14px; animation: toastIn .45s cubic-bezier(.2,.9,.2,1) both; }
+  .toastx.out { animation: toastOut .35s ease both; }
+  @keyframes toastIn { from { opacity: 0; transform: translateY(-16px) scale(.96); } to { opacity: 1; transform: none; } }
+  @keyframes toastOut { to { opacity: 0; transform: translateY(-10px); } }
+  .check { width: 20px; height: 20px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; font-size: 12px; font-weight: 800; flex: none; }
+
+  .skel { border-radius: 10px; background: linear-gradient(90deg, rgba(255,255,255,.05), rgba(255,255,255,.2), rgba(255,255,255,.05)); background-size: 200% 100%; animation: shimmer 1.4s linear infinite; }
+  @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
+  .box { display: none; width: 22px; height: 22px; border-radius: 8px; border: 1.5px solid var(--ink-3); place-items: center; flex: none; font-size: 12px; transition: background .25s ease, border-color .25s ease, transform .25s cubic-bezier(.2,.9,.2,1); }
+  .select-mode .box { display: grid; }
+  .select-mode .switch { display: none; }
+  .item.selected { background: var(--glass-strong); }
+  .item.selected .box { background: var(--accent); border-color: transparent; color: var(--accent-ink); transform: scale(1.08); }
+
+  .bulk { position: fixed; left: 50%; bottom: calc(max(14px, env(safe-area-inset-bottom)) + 84px); width: min(420px, calc(100% - 28px)); padding: 12px; border-radius: 22px; display: flex; align-items: center; justify-content: space-between; gap: 8px; z-index: 9; transform: translate(-50%, 160%); transition: transform .5s cubic-bezier(.2,.9,.2,1); }
+  .bulk.show { transform: translate(-50%, 0); }
+
+  .range { width: 100%; accent-color: var(--accent); margin-top: 8px; }
+  .range-row { display: flex; justify-content: space-between; font-size: 14px; color: var(--ink-2); margin-top: 16px; }
+  .step { display: flex; gap: 12px; align-items: center; padding: 12px 0; }
+  .step + .step { border-top: 1px solid rgba(255,255,255,.07); }
+
+  .hidden { display: none !important; }
+  .toast {
+    position: fixed; top: max(14px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+    padding: 12px 18px; border-radius: 18px; font-size: 14px; z-index: 30;
+  }
+</style>
+</head>
+<body>
+
+<!-- LOGIN -->
+<section class="login" id="login">
+  <div class="glass">
+    <div class="logo">V</div>
+    <div class="title" style="text-align:center">Вход</div>
+    <p class="muted" style="text-align:center; margin: 6px 0 22px">Введите логин и пароль, которые выдал владелец</p>
+    <label class="field"><span>Логин</span><input type="text" placeholder="admin" autocomplete="username"></label>
+    <label class="field"><span>Пароль</span><input type="password" placeholder="••••••••" autocomplete="current-password"></label>
+    <button class="btn block" id="signin">Войти</button>
+    <p class="muted" style="text-align:center; margin-top: 14px; font-size: 13px">После пяти неудачных попыток вход временно закроется</p>
+  </div>
+</section>
+
+<!-- APP -->
+<main class="app hidden" id="app">
+
+  <!-- DASHBOARD -->
+  <section class="screen active" data-screen="home">
+    <div class="topbar">
+      <div>
+        <div class="muted">Сегодня</div>
+        <div class="title">Обзор</div>
+      </div>
+      <div class="avatar">A</div>
+    </div>
+    <div class="stack">
+      <div class="glass card">
+        <div class="row">
+          <div>
+            <div class="muted">Трафик за месяц</div>
+            <div class="num" style="font-size:30px; margin-top:4px">412 <span class="muted" style="font-size:16px">из 1 000 ГБ</span></div>
+          </div>
+          <span class="chip">Июнь</span>
+        </div>
+        <div class="meter"><i style="width:41%"></i></div>
+      </div>
+
+      <div class="stats">
+        <div class="glass small card stat"><div class="label">Пользователи</div><div class="value num">38</div></div>
+        <div class="glass small card stat"><div class="label">Онлайн сейчас</div><div class="value num">11</div></div>
+        <div class="glass small card stat"><div class="label">Серверы</div><div class="value num">3</div></div>
+        <div class="glass small card stat"><div class="label">Истекают за 7 дней</div><div class="value num">4</div></div>
+      </div>
+
+      <div class="glass card">
+        <div class="section-title">Серверы</div>
+        <div class="list">
+          <div class="item">
+            <span class="dot"></span>
+            <div class="grow"><div class="name">Амстердам</div><div class="sub">Xray работает, CPU 18%, RAM 42%</div></div>
+            <span class="status">в сети</span>
+          </div>
+          <div class="item">
+            <span class="dot"></span>
+            <div class="grow"><div class="name">Франкфурт</div><div class="sub">Xray работает, диск 71%</div></div>
+            <span class="status">в сети</span>
+          </div>
+          <div class="item">
+            <span class="dot off"></span>
+            <div class="grow"><div class="name">Хельсинки</div><div class="sub">Нет ответа, проверка через 5 минут</div></div>
+            <span class="status">недоступен</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- USERS -->
+  <section class="screen" data-screen="users">
+    <div class="topbar">
+      <div><div class="muted">Всего 38</div><div class="title">Пользователи</div></div>
+      <div style="display:flex; gap:8px">
+        <button class="btn ghost" data-go="search" aria-label="Поиск" style="width:44px; padding:0">⌕</button>
+        <button class="btn ghost" id="select-toggle">Выбрать</button>
+        <button class="btn" data-open="user-sheet">+ Добавить</button>
+      </div>
+    </div>
+    <div class="glass card" style="margin-bottom:14px">
+      <input placeholder="Поиск по имени" style="width:100%; height:44px; padding:0 14px; border-radius:16px; border:1px solid var(--edge); background:rgba(255,255,255,.06); color:var(--ink); font:inherit;">
+      <div style="display:flex; gap:8px; margin-top:12px; overflow-x:auto">
+        <span class="chip on">Все</span><span class="chip">Активные</span><span class="chip">Истекают</span><span class="chip">Отключены</span>
+      </div>
+    </div>
+    <div class="glass list">
+      <div class="item">
+        <div class="avatar sm">АК</div>
+        <div class="grow">
+          <div class="name">Анна К.</div>
+          <div class="sub">до 14 июля · 12 из 50 ГБ · добавила Вера</div>
+          <div class="meter" style="margin-top:8px"><i style="width:24%"></i></div>
+        </div>
+        <button class="switch" aria-checked="true" aria-label="Доступ включён"></button>
+      </div>
+      <div class="item">
+        <div class="avatar sm">ДМ</div>
+        <div class="grow">
+          <div class="name">Дмитрий М.</div>
+          <div class="sub">до 2 июля · осталось 3 дня</div>
+          <div class="meter" style="margin-top:8px"><i style="width:88%"></i></div>
+        </div>
+        <button class="switch" aria-checked="true" aria-label="Доступ включён"></button>
+      </div>
+      <div class="item">
+        <div class="avatar sm">ОС</div>
+        <div class="grow">
+          <div class="name">Олег С.</div>
+          <div class="sub">Доступ отключён вручную</div>
+        </div>
+        <button class="switch" aria-checked="false" aria-label="Доступ выключен"></button>
+      </div>
+    </div>
+  </section>
+
+  <!-- SERVERS -->
+  <section class="screen" data-screen="servers">
+    <div class="topbar">
+      <div><div class="muted">3 сервера</div><div class="title">Серверы</div></div>
+      <button class="btn" data-open="server-sheet">+ Сервер</button>
+    </div>
+    <div class="stack">
+      <div class="glass card">
+        <div class="row">
+          <div><div class="name" style="font-size:18px">Амстердам</div><div class="muted">VLESS · Reality · порт 443</div></div>
+          <span class="status"><span class="dot"></span>в сети</span>
+        </div>
+        <div class="row" style="margin-top:16px">
+          <div class="muted">Пользователей</div><div class="num">21 из 40</div>
+        </div>
+        <div class="meter"><i style="width:52%"></i></div>
+        <div class="row" style="margin-top:16px; gap:8px">
+          <span class="chip">Проверить</span><span class="chip">Ключи</span><span class="chip">Логи</span>
+        </div>
+      </div>
+      <div class="glass card">
+        <div class="row">
+          <div><div class="name" style="font-size:18px">Франкфурт</div><div class="muted">VLESS · Reality · порт 443</div></div>
+          <span class="status"><span class="dot"></span>в сети</span>
+        </div>
+        <div class="row" style="margin-top:16px">
+          <div class="muted">Пользователей</div><div class="num">14 из 40</div>
+        </div>
+        <div class="meter"><i style="width:35%"></i></div>
+      </div>
+      <div class="glass card">
+        <div class="row">
+          <div><div class="name" style="font-size:18px">Хельсинки</div><div class="muted">Нет ответа с 09:14</div></div>
+          <span class="status"><span class="dot off"></span>недоступен</span>
+        </div>
+        <div class="row" style="margin-top:16px; gap:8px">
+          <button class="btn ghost">Повторить проверку</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ADMINS & SUBSCRIPTIONS -->
+  <section class="screen" data-screen="admins">
+    <div class="topbar">
+      <div><div class="muted">Доступ и подписки</div><div class="title">Админы</div></div>
+      <button class="btn" data-open="admin-sheet">+ Админ</button>
+    </div>
+    <div class="stack">
+      <div class="glass list">
+        <div class="item">
+          <div class="avatar sm">ВЛ</div>
+          <div class="grow"><div class="name">Владелец · Вы</div><div class="sub">Все пользователи и серверы</div></div>
+          <span class="chip on">владелец</span>
+        </div>
+        <div class="item">
+          <div class="avatar sm">ВА</div>
+          <div class="grow">
+            <div class="name">Вера</div>
+            <div class="sub">Лимит 50 пользователей · 500 ГБ · 2 сервера</div>
+            <div class="meter" style="margin-top:8px"><i style="width:60%"></i></div>
+          </div>
+          <span class="chip">админ</span>
+        </div>
+      </div>
+
+      <div class="glass card">
+        <div class="section-title">Подписки</div>
+        <div class="muted" style="margin-bottom:12px">Одна ссылка на пользователя. Клиент сам обновляет серверы.</div>
+        <div class="list" style="padding:0">
+          <div class="item">
+            <div class="grow"><div class="name">Анна К.</div><div class="sub">Обновлена 2 часа назад · 3 сервера</div></div>
+            <button class="chip">Копировать</button>
+          </div>
+          <div class="item">
+            <div class="grow"><div class="name">Дмитрий М.</div><div class="sub">Ни разу не открывал · 2 сервера</div></div>
+            <button class="chip">Копировать</button>
+          </div>
+        </div>
+        <div style="margin-top:14px; display:flex; gap:8px; flex-wrap:wrap">
+          <button class="btn ghost">Сменить токен</button>
+          <button class="btn ghost">Отозвать подписку</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SETTINGS -->
+  <section class="screen" data-screen="settings">
+    <div class="topbar">
+      <div><div class="muted">Система</div><div class="title">Настройки</div></div>
+    </div>
+    <div class="stack">
+      <div class="glass list">
+        <div class="item">
+          <div class="grow"><div class="name">Резервная копия</div><div class="sub">Вчера, 03:00 · 14 копий хранится</div></div>
+          <button class="chip" data-go="backups">Восстановить</button>
+        </div>
+        <div class="item">
+          <div class="grow"><div class="name">Уведомления в Telegram</div><div class="sub">Сервер недоступен, срок истекает, диск</div></div>
+          <button class="switch" aria-checked="true" aria-label="Уведомления включены"></button>
+        </div>
+        <div class="item">
+          <div class="grow"><div class="name">Смена ключей Reality</div><div class="sub">Старый ключ работает ещё 24 часа</div></div>
+          <button class="chip" data-go="reality">Сменить</button>
+        </div>
+        <div class="item tappable" data-go="activity">
+          <div class="grow"><div class="name">Журнал действий</div><div class="sub">Кто что создал, изменил или удалил</div></div>
+          <span class="muted">›</span>
+        </div>
+      </div>
+      <button class="btn ghost block" onclick="document.getElementById('app').classList.add('hidden');document.getElementById('login').classList.remove('hidden')">Выйти</button>
+    </div>
+  </section>
+
+  <!-- USER DETAIL -->
+  <section class="screen" data-screen="user-detail">
+    <div class="topbar">
+      <button class="btn ghost back" data-back>Назад</button>
+      <span class="chip on">активен</span>
+    </div>
+    <div class="stack">
+      <div class="glass card" style="text-align:center; padding: 26px 18px">
+        <div class="avatar big-avatar" style="margin: 0 auto 14px">АК</div>
+        <div class="title" style="font-size:24px">Анна К.</div>
+        <div class="muted" style="margin-top:4px">Добавила Вера · до 14 июля 2027</div>
+      </div>
+
+      <div class="glass card">
+        <div class="row">
+          <div class="muted">Трафик</div>
+          <div class="num">12 из 50 ГБ</div>
+        </div>
+        <div class="meter"><i style="width:24%"></i></div>
+        <div class="row" style="margin-top:14px"><span class="muted">Осталось</span><span class="num">38 ГБ</span></div>
+      </div>
+
+      <div class="glass list">
+        <div class="item">
+          <div class="grow"><div class="name">Амстердам</div><div class="sub">Доступ открыт</div></div>
+          <button class="switch" aria-checked="true" aria-label="Амстердам"></button>
+        </div>
+        <div class="item">
+          <div class="grow"><div class="name">Франкфурт</div><div class="sub">Доступ открыт</div></div>
+          <button class="switch" aria-checked="true" aria-label="Франкфурт"></button>
+        </div>
+        <div class="item">
+          <div class="grow"><div class="name">Хельсинки</div><div class="sub">Недоступен, доступ скрыт в подписке</div></div>
+          <button class="switch" aria-checked="false" aria-label="Хельсинки"></button>
+        </div>
+      </div>
+
+      <div class="glass card">
+        <div class="section-title">Подписка</div>
+        <div class="muted" style="margin-bottom:12px">Обновлена 2 часа назад</div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap">
+          <button class="btn">Копировать ссылку</button>
+          <button class="btn ghost">QR-код</button>
+        </div>
+      </div>
+
+      <div class="glass card">
+        <div style="display:flex; gap:8px; flex-wrap:wrap">
+          <button class="btn ghost">Продлить на 30 дней</button>
+          <button class="btn ghost">Сменить лимит</button>
+        </div>
+        <button class="btn ghost block" data-open="confirm-sheet" style="margin-top:10px">Удалить пользователя</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- SERVER DETAIL -->
+  <section class="screen" data-screen="server-detail">
+    <div class="topbar">
+      <button class="btn ghost back" data-back>Назад</button>
+      <span class="status"><span class="dot"></span>в сети</span>
+    </div>
+    <div class="stack">
+      <div class="glass card">
+        <div class="title" style="font-size:24px">Амстердам</div>
+        <div class="muted" style="margin-top:4px">VLESS · Reality · порт 443 · работает 41 день</div>
+      </div>
+      <div class="glass card">
+        <div class="row"><span class="muted">Процессор</span><span class="num">18%</span></div>
+        <div class="meter"><i style="width:18%"></i></div>
+        <div class="row" style="margin-top:16px"><span class="muted">Память</span><span class="num">42%</span></div>
+        <div class="meter"><i style="width:42%"></i></div>
+        <div class="row" style="margin-top:16px"><span class="muted">Диск</span><span class="num">55%</span></div>
+        <div class="meter"><i style="width:55%"></i></div>
+      </div>
+      <div class="glass card">
+        <div class="row"><span class="muted">Пользователей</span><span class="num">21 из 40</span></div>
+        <div class="meter"><i style="width:52%"></i></div>
+      </div>
+      <div style="display:flex; gap:10px; flex-wrap:wrap">
+        <button class="btn">Проверить сейчас</button>
+        <button class="btn ghost" data-go="activity">Журнал</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ACTIVITY -->
+  <section class="screen" data-screen="activity">
+    <div class="topbar">
+      <button class="btn ghost back" data-back>Назад</button>
+    </div>
+    <div class="title" style="margin: 0 4px 16px">Журнал</div>
+    <div class="glass list">
+      <div class="item event"><span class="time">14:02</span><div class="grow"><div class="name" style="font-size:15px">Вера создала пользователя Ивана</div><div class="sub">Лимит 30 ГБ, до 1 сентября</div></div></div>
+      <div class="item event"><span class="time">12:40</span><div class="grow"><div class="name" style="font-size:15px">Владелец сменил лимит Олегу</div><div class="sub">С 20 на 40 ГБ</div></div></div>
+      <div class="item event"><span class="time">09:14</span><div class="grow"><div class="name" style="font-size:15px">Хельсинки не отвечает</div><div class="sub">Система проверит снова через 5 минут</div></div></div>
+      <div class="item event"><span class="time">вчера</span><div class="grow"><div class="name" style="font-size:15px">Дмитрий превысил срок</div><div class="sub">Доступ отключён автоматически</div></div></div>
+    </div>
+  </section>
+
+  <!-- SEARCH -->
+  <section class="screen" data-screen="search">
+    <div class="topbar"><button class="btn ghost back" data-back>Назад</button></div>
+    <div class="title" style="margin: 0 4px 14px">Поиск</div>
+    <div class="glass card" style="margin-bottom:14px">
+      <input id="q" placeholder="Имя, сервер или админ" style="width:100%; height:46px; padding:0 16px; border-radius:16px; border:1px solid var(--edge); background:rgba(255,255,255,.06); color:var(--ink); font:inherit;">
+    </div>
+    <div class="muted" style="margin: 0 4px 10px">Недавние</div>
+    <div class="glass list" id="results">
+      <div class="item tappable" data-go="user-detail" data-find="анна пользователь"><div class="avatar sm">АК</div><div class="grow"><div class="name">Анна К.</div><div class="sub">Пользователь</div></div></div>
+      <div class="item tappable" data-go="server-detail" data-find="амстердам сервер"><div class="avatar sm">АМ</div><div class="grow"><div class="name">Амстердам</div><div class="sub">Сервер</div></div></div>
+      <div class="item tappable" data-go="admin-edit" data-find="вера админ"><div class="avatar sm">ВА</div><div class="grow"><div class="name">Вера</div><div class="sub">Админ</div></div></div>
+    </div>
+  </section>
+
+  <!-- BACKUPS -->
+  <section class="screen" data-screen="backups">
+    <div class="topbar"><button class="btn ghost back" data-back>Назад</button></div>
+    <div class="title" style="margin: 0 4px 6px">Резервные копии</div>
+    <div class="muted" style="margin: 0 4px 16px">Хранятся 14 дней, шифруются ключом из настроек</div>
+    <div class="stack">
+      <div class="glass card"><button class="btn block">Создать копию сейчас</button></div>
+      <div class="glass list">
+        <div class="item"><div class="grow"><div class="name">Сегодня, 03:00</div><div class="sub">2,4 МБ · в S3</div></div><button class="chip" data-open="restore-sheet">Восстановить</button></div>
+        <div class="item"><div class="grow"><div class="name">Вчера, 03:00</div><div class="sub">2,4 МБ · в S3</div></div><button class="chip" data-open="restore-sheet">Восстановить</button></div>
+        <div class="item"><div class="grow"><div class="name">12 июня, 03:00</div><div class="sub">2,3 МБ · на сервере</div></div><button class="chip" data-open="restore-sheet">Восстановить</button></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- REALITY KEY ROTATION -->
+  <section class="screen" data-screen="reality">
+    <div class="topbar"><button class="btn ghost back" data-back>Назад</button></div>
+    <div class="title" style="margin: 0 4px 16px">Ключи Reality</div>
+    <div class="stack">
+      <div class="glass card">
+        <div class="row"><span class="muted">Старый ключ работает ещё</span><span class="num">23 ч</span></div>
+        <div class="meter"><i style="width:96%"></i></div>
+        <div class="muted" style="margin-top:12px; font-size:13px">Подписки обновятся сами, когда клиенты откроют приложение</div>
+      </div>
+      <div class="glass card">
+        <div class="step"><span class="dot"></span><div class="grow"><div class="name" style="font-size:15px">Создать новый ключ</div><div class="sub">Готово</div></div></div>
+        <div class="step"><span class="dot"></span><div class="grow"><div class="name" style="font-size:15px">Обновить подписки</div><div class="sub">Идёт · 31 из 38</div></div></div>
+        <div class="step"><span class="dot off"></span><div class="grow"><div class="name" style="font-size:15px">Убрать старый ключ</div><div class="sub">Через 24 часа</div></div></div>
+      </div>
+      <div style="display:flex; gap:10px; flex-wrap:wrap">
+        <button class="btn">Завершить сейчас</button>
+        <button class="btn ghost">Отменить переход</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ADMIN LIMITS (owner edits an admin) -->
+  <section class="screen" data-screen="admin-edit">
+    <div class="topbar"><button class="btn ghost back" data-back>Назад</button></div>
+    <div class="title" style="margin: 0 4px 4px">Вера</div>
+    <div class="muted" style="margin: 0 4px 16px">Админ · создан 3 июня</div>
+    <div class="stack">
+      <div class="glass card">
+        <div class="row"><span class="muted">Пользователей</span><span class="num">50</span></div>
+        <input class="range" type="range" min="5" max="100" value="50" aria-label="Пользователей">
+        <div class="range-row"><span>5</span><span>100</span></div>
+        <div class="row" style="margin-top:12px"><span class="muted">Трафик, ГБ</span><span class="num">500</span></div>
+        <input class="range" type="range" min="50" max="2000" step="50" value="500" aria-label="Трафик">
+        <div class="range-row"><span>50</span><span>2000</span></div>
+      </div>
+      <div class="glass card">
+        <div class="section-title">Серверы</div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap">
+          <span class="chip on tog">Амстердам</span><span class="chip on tog">Франкфурт</span><span class="chip tog">Хельсинки</span>
+        </div>
+      </div>
+      <div class="glass list">
+        <div class="item"><div class="grow"><div class="name">Видит всех пользователей</div><div class="sub">Иначе только своих</div></div><button class="switch" aria-checked="false" aria-label="Видит всех"></button></div>
+        <div class="item"><div class="grow"><div class="name">Может удалять</div><div class="sub">Пользователей и подписки</div></div><button class="switch" aria-checked="true" aria-label="Может удалять"></button></div>
+      </div>
+      <button class="btn block">Сохранить лимиты</button>
+      <button class="btn ghost block" data-open="confirm-admin">Удалить админа</button>
+    </div>
+  </section>
+
+</main>
+
+<!-- Tab bar -->
+<nav class="glass tabbar hidden" id="tabbar" role="tablist">
+  <button class="tab" role="tab" data-tab="home" aria-selected="true">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 11l8-6 8 6v8a1 1 0 0 1-1 1h-4v-6h-6v6H5a1 1 0 0 1-1-1z"/></svg>Обзор
+  </button>
+  <button class="tab" role="tab" data-tab="users" aria-selected="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M18 14.5a6.5 6.5 0 0 1 3.5 5.5"/></svg>Люди
+  </button>
+  <button class="tab" role="tab" data-tab="servers" aria-selected="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01"/></svg>Серверы
+  </button>
+  <button class="tab" role="tab" data-tab="admins" aria-selected="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z"/></svg>Доступ
+  </button>
+  <button class="tab" role="tab" data-tab="settings" aria-selected="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>Система
+  </button>
+</nav>
+
+<!-- Sheet: new user -->
+<div class="sheet-wrap" id="user-sheet">
+  <div class="glass sheet">
+    <div class="grabber"></div>
+    <div class="section-title">Новый пользователь</div>
+    <label class="field"><span>Имя</span><input placeholder="Например, Анна"></label>
+    <label class="field"><span>Лимит трафика, ГБ</span><input placeholder="50"></label>
+    <label class="field"><span>Действует до</span><input placeholder="14.07.2027"></label>
+    <div class="row" style="margin: 6px 0 16px"><span>Серверы: все доступные</span><button class="switch" aria-checked="true" aria-label="Все серверы"></button></div>
+    <div style="display:flex; gap:10px">
+      <button class="btn ghost block" data-close>Отмена</button>
+      <button class="btn block" data-close>Создать</button>
+    </div>
+  </div>
+</div>
+
+<!-- Sheet: new server -->
+<div class="sheet-wrap" id="server-sheet">
+  <div class="glass sheet">
+    <div class="grabber"></div>
+    <div class="section-title">Новый сервер</div>
+    <label class="field"><span>Название</span><input placeholder="Например, Амстердам"></label>
+    <label class="field"><span>Адрес сервера</span><input placeholder="203.0.113.10"></label>
+    <label class="field"><span>Максимум пользователей</span><input placeholder="40"></label>
+    <div style="display:flex; gap:10px">
+      <button class="btn ghost block" data-close>Отмена</button>
+      <button class="btn block" data-close>Добавить</button>
+    </div>
+  </div>
+</div>
+
+<!-- Sheet: new admin (owner only) -->
+<div class="sheet-wrap" id="admin-sheet">
+  <div class="glass sheet">
+    <div class="grabber"></div>
+    <div class="section-title">Новый админ</div>
+    <label class="field"><span>Логин</span><input placeholder="vera"></label>
+    <label class="field"><span>Временный пароль</span><input placeholder="Покажем один раз"></label>
+    <label class="field"><span>Максимум пользователей</span><input placeholder="50"></label>
+    <label class="field"><span>Трафик, ГБ</span><input placeholder="500"></label>
+    <div class="muted" style="margin-bottom:14px; font-size:13px">Админ сможет управлять только своими пользователями и выбранными серверами.</div>
+    <div style="display:flex; gap:10px">
+      <button class="btn ghost block" data-close>Отмена</button>
+      <button class="btn block" data-close>Создать админа</button>
+    </div>
+  </div>
+</div>
+
+<div class="sheet-wrap" id="restore-sheet">
+  <div class="glass sheet">
+    <div class="grabber"></div>
+    <div class="section-title">Восстановить из копии?</div>
+    <p class="muted" style="margin-bottom:18px">Текущие данные заменятся копией. Перед этим система сделает свою копию и проверит конфиг Xray.</p>
+    <div style="display:flex; gap:10px">
+      <button class="btn ghost block" data-close>Отмена</button>
+      <button class="btn block" data-close>Восстановить</button>
+    </div>
+  </div>
+</div>
+
+<div class="sheet-wrap" id="confirm-admin">
+  <div class="glass sheet">
+    <div class="grabber"></div>
+    <div class="section-title">Удалить админа Веру?</div>
+    <p class="muted" style="margin-bottom:18px">Её пользователи перейдут владельцу. Отменить нельзя.</p>
+    <div style="display:flex; gap:10px">
+      <button class="btn ghost block" data-close>Оставить</button>
+      <button class="btn block" data-close data-go="admins">Удалить</button>
+    </div>
+  </div>
+</div>
+
+<div class="sheet-wrap" id="confirm-sheet">
+  <div class="glass sheet">
+    <div class="grabber"></div>
+    <div class="section-title">Удалить пользователя?</div>
+    <p class="muted" style="margin-bottom:18px">Анна К. потеряет доступ на всех серверах, а ссылка подписки перестанет работать. Отменить нельзя.</p>
+    <div style="display:flex; gap:10px">
+      <button class="btn ghost block" data-close>Оставить</button>
+      <button class="btn block" data-close data-go="users">Удалить</button>
+    </div>
+  </div>
+</div>
+
+<script>
+  const $ = (s, root = document) => root.querySelector(s);
+  const $$ = (s, root = document) => [...root.querySelectorAll(s)];
+
+  // Sign in: switch screens, no storage.
+  $('#signin').addEventListener('click', () => {
+    $('#login').classList.add('hidden');
+    $('#app').classList.remove('hidden');
+    $('#tabbar').classList.remove('hidden');
+  });
+
+  // Tabs
+  function show(name) {
+    $$('.screen').forEach(s => s.classList.toggle('active', s.dataset.screen === name));
+    $$('.tab').forEach(t => t.setAttribute('aria-selected', t.dataset.tab === name));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+  $$('.tab').forEach(t => t.addEventListener('click', () => show(t.dataset.tab)));
+
+  // Switches
+  $$('.switch').forEach(s => s.addEventListener('click', () => {
+    s.setAttribute('aria-checked', s.getAttribute('aria-checked') !== 'true');
+  }));
+
+  // Sheets
+  $$('[data-open]').forEach(b => b.addEventListener('click', () => $('#' + b.dataset.open).classList.add('open')));
+  $$('[data-close]').forEach(b => b.addEventListener('click', () => b.closest('.sheet-wrap').classList.remove('open')));
+  $$('.sheet-wrap').forEach(w => w.addEventListener('click', e => { if (e.target === w) w.classList.remove('open'); }));
+
+  // Navigation: detail screens remember where they came from
+  let backTo = 'home';
+  function go(name) {
+    backTo = $('.screen.active').dataset.screen;
+    show(name);
+  }
+  $$('[data-go]').forEach(b => b.addEventListener('click', () => go(b.dataset.go)));
+  $$('[data-back]').forEach(b => b.addEventListener('click', () => show(backTo)));
+
+  // Rows that open details
+  let selecting = false;
+  const usersScr = $('[data-screen="users"]');
+  $$('[data-screen="users"] .item').forEach(el => {
+    el.classList.add('tappable');
+    el.insertAdjacentHTML('afterbegin', '<span class="box">✓</span>');
+    el.addEventListener('click', e => {
+      if (e.target.closest('.switch')) return;
+      if (selecting) { el.classList.toggle('selected'); updCount(); return; }
+      go('user-detail');
+    });
+  });
+
+  // Bulk select bar
+  const bulk = document.createElement('div');
+  bulk.className = 'glass bulk';
+  bulk.innerHTML = '<span class="num" id="cnt">Выбрано: 0</span><div style="display:flex; gap:8px"><button class="chip">Отключить</button><button class="chip">Продлить</button><button class="chip" id="cancel-sel">Отмена</button></div>';
+  document.body.appendChild(bulk);
+  function updCount() { $('#cnt').textContent = 'Выбрано: ' + $$('.item.selected', usersScr).length; }
+  function setSelect(on) {
+    selecting = on;
+    usersScr.classList.toggle('select-mode', on);
+    bulk.classList.toggle('show', on);
+    $('#select-toggle').textContent = on ? 'Готово' : 'Выбрать';
+    if (!on) $$('.item.selected', usersScr).forEach(i => i.classList.remove('selected'));
+    updCount();
+  }
+  $('#select-toggle').addEventListener('click', () => setSelect(!selecting));
+  $('#cancel-sel').addEventListener('click', () => setSelect(false));
+
+  // Admin rows open limits (owner row stays read-only)
+  $$('[data-screen="admins"] .item').forEach(el => {
+    if (el.textContent.includes('Владелец')) return;
+    el.classList.add('tappable');
+    el.addEventListener('click', () => go('admin-edit'));
+  });
+
+  // Search filter
+  $('#q').addEventListener('input', e => {
+    const v = e.target.value.trim().toLowerCase();
+    $$('#results .item').forEach(i => { i.style.display = i.dataset.find.includes(v) ? '' : 'none'; });
+  });
+
+  // Toasts on actions
+  function toast(text) {
+    let stack = $('.toast-stack');
+    if (!stack) { stack = document.createElement('div'); stack.className = 'toast-stack'; document.body.appendChild(stack); }
+    const t = document.createElement('div');
+    t.className = 'glass toastx';
+    t.innerHTML = '<span class="check">✓</span><span>' + text + '</span>';
+    stack.appendChild(t);
+    setTimeout(() => t.classList.add('out'), 2000);
+    setTimeout(() => t.remove(), 2400);
+  }
+  $$('button').forEach(b => {
+    if (b.hasAttribute('data-open') || b.hasAttribute('data-go') || b.hasAttribute('data-back') || b.hasAttribute('data-close')) return;
+    if (/Копировать|Сохранить|Создать|Проверить|Продлить|Восстановить|Завершить|Отменить переход/.test(b.textContent)) {
+      b.addEventListener('click', () => toast(b.textContent.trim() + ': готово'));
+    }
+  });
+  // Multi-select server chips in admin limits
+  $$('.tog').forEach(c => c.addEventListener('click', () => c.classList.toggle('on')));
+
+  // Count-up on home stats each time the screen opens
+  function countUp(el) {
+    const end = parseFloat(el.textContent.replace(/\s/g, '')) || 0;
+    const t0 = performance.now();
+    const step = t => {
+      const p = Math.min((t - t0) / 900, 1);
+      el.textContent = Math.round(end * (1 - Math.pow(1 - p, 3)));
+      if (p < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+  const mo = new MutationObserver(ms => ms.forEach(m => {
+    if (m.target.classList.contains('active') && m.target.dataset.screen === 'home') $$('.stat .value', m.target).forEach(countUp);
+  }));
+  $$('.screen').forEach(s => mo.observe(s, { attributes: true, attributeFilter: ['class'] }));
+  $$('[data-screen="servers"] .stack > .card').forEach(el => {
+    el.classList.add('tappable');
+    el.addEventListener('click', e => { if (!e.target.closest('.btn, .chip')) go('server-detail'); });
+  });
+
+  // Reduced motion: remove all decorative movement
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const s = document.createElement('style');
+    s.textContent = '*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}';
+    document.head.appendChild(s);
+  }
+</script>
+</body>
+</html>

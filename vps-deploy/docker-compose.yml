@@ -1,0 +1,39 @@
+services:
+  xray:
+    image: teddysun/xray:24.12.18
+    container_name: xray-core
+    restart: unless-stopped
+    ports:
+      - "443:443/tcp"
+      - "443:443/udp"
+    volumes:
+      - ./xray/config.json:/etc/xray/config.json:ro
+      - xray-logs:/var/log/xray
+    networks:
+      - vpn-net
+
+  panel:
+    build: .
+    container_name: xray-panel
+    restart: unless-stopped
+    env_file:
+      - .env
+    # Bind strictly to localhost — expose only through HTTPS reverse proxy (Caddy/Nginx)
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - panel-data:/app/data
+      - ./xray:/etc/xray
+      - xray-logs:/var/log/xray:ro
+    depends_on:
+      - xray
+    networks:
+      - vpn-net
+
+volumes:
+  panel-data:
+  xray-logs:
+
+networks:
+  vpn-net:
+    driver: bridge

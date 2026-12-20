@@ -1,0 +1,551 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { api, ApiError, setMemorySessionToken, type UserWithMeta } from './api';
+import type {
+  AccessSquad,
+  AdminAccount,
+  AuthStatus,
+  DashboardData,
+  NavSection,
+  ProtocolType,
+  SafeSettings,
+  UserStatus,
+  UserSubscriptionInfo,
+  VpnServer,
+  XrayConfigPreview,
+} from './types';
+import { AuthScreen } from './components/AuthScreen';
+import { Sidebar } from './components/Sidebar';
+import { DashboardView } from './components/DashboardView';
+import { UsersView } from './components/UsersView';
+import { SubscriptionsView } from './components/SubscriptionsView';
+import { ServersView } from './components/ServersView';
+import { AdminsView } from './components/AdminsView';
+import { ConfigView } from './components/ConfigView';
+import { BackupsView } from './components/BackupsView';
+import { LogsView } from './components/LogsView';
+import { SettingsView } from './components/SettingsView';
+import { AuditLogView } from './components/AuditLogView';
+import { VpsDeployView } from './components/VpsDeployView';
+import { SystemHubView } from './components/SystemHubView';
+import { QuickSearchView } from './components/QuickSearchView';
+
+type NoticeItem = { id: number; msg: string; type: 'success' | 'error' };
+
+export default function App() {
+  const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [active, setActive] = useState<NavSection>('dashboard');
+  const [systemSubView, setSystemSubView] = useState<boolean>(false);
+  const [searchOpen, setSearchOpen] = useState<boolean>(false);
+  const [pendingUserId, setPendingUserId] = useState<string | null>(null);
+  const [pendingUserFilter, setPendingUserFilter] = useState<'all' | 'expiring' | UserStatus | undefined>(undefined);
+  const [pendingServerId, setPendingServerId] = useState<string | null>(null);
+  const [pendingAdminId, setPendingAdminId] = useState<string | null>(null);
+
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('liquid-theme') !== 'light';
+    } catch {
+      return true;
+    }
+  });
+
+  const [dashboard, setDashboard] = useState<DashboardData | null>(null);
+  const [users, setUsers] = useState<UserWithMeta[]>([]);
+  const [servers, setServers] = useState<VpnServer[]>([]);
+  const [subscriptions, setSubscriptions] = useState<UserSubscriptionInfo[]>([]);
+  const [admins, setAdmins] = useState<AdminAccount[]>([]);
+  const [squads, setSquads] = useState<AccessSquad[]>([]);
+  const [configPreview, setConfigPreview] = useState<XrayConfigPreview | null>(null);
+  const [selectedConfigServerId, setSelectedConfigServerId] = useState<string>('');
+  const [settings, setSettings] = useState<SafeSettings | null>(null);
+
+  const [loading, setLoading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [notices, setNotices] = useState<NoticeItem[]>([]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', darkMode ? 'dark' : 'light');
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', darkMode ? '#0C0F13' : '#E7ECF1');
+    }
+    try {
+      localStorage.setItem('liquid-theme', darkMode ? 'dark' : 'light');
+    } catch {
+      // ignore storage errors
+    }
+  }, [darkMode]);
+
+  const expiringSoonCount = useMemo(() => {
+    const now = Date.now();
+    return users.filter((u) => {
+      if (!u.expiresAt) return false;
+      const target = Date.parse(`${u.expiresAt}T23:59:59Z`);
+      return !Number.isNaN(target) && target >= now && target - now <= 7 * 86400 * 1000;
+    }).length;
+  }, [users]);
+
+  const notify = useCallback((msg: string, type: 'success' | 'error' = 'success') => {
+    const id = Date.now() + Math.random();
+    setNotices((prev) => [...prev.slice(-2), { id, msg, type }]);
+    setTimeout(() => {
+      setNotices((prev) => prev.filter((n) => n.id !== id));
+    }, 3400);
+  }, []);
+
+  const navigate = useCallback((section: NavSection) => {
+    setSearchOpen(false);
+    if (section === 'settings') {
+      setSystemSubView(false);
+    } else if (['backups', 'config', 'logs', 'audit', 'vps'].includes(section)) {
+      setSystemSubView(true);
+    } else {
+      setSystemSubView(false);
+    }
+    setActive(section);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const openSystemDetail = useCallback((section: NavSection) => {
+    setSearchOpen(false);
+    setSystemSubView(true);
+    setActive(section);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const backToSystemHub = useCallback(() => {
+    setSearchOpen(false);
+    setSystemSubView(false);
+    setActive('settings');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const openUserDetail = useCallback((userId: string) => {
+    setPendingUserId(userId);
+    setPendingUserFilter(undefined);
+    setSearchOpen(false);
+    setSystemSubView(false);
+    setActive('users');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const openExpiringUsers = useCallback(() => {
+    setPendingUserId(null);
+    setPendingUserFilter('expiring');
+    setSearchOpen(false);
+    setSystemSubView(false);
+    setActive('users');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const openServerDetail = useCallback((serverId: string) => {
+    setPendingServerId(serverId);
+    setSearchOpen(false);
+    setSystemSubView(false);
+    setActive('servers');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const openAdminDetail = useCallback((adminId: string) => {
+    setPendingAdminId(adminId);
+    setSearchOpen(false);
+    setSystemSubView(false);
+    setActive('admins');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const refreshAuth = useCallback(async () => {
+    const res = await api.authStatus();
+    setAuth(res);
+    return res;
+  }, []);
+
+  const handleUnauthorized = useCallback(() => {
+    setMemorySessionToken(null);
+    setAuth((prev) =>
+      prev
+        ? { ...prev, authenticated: false }
+        : { needsSetup: false, authenticated: false, envManaged: false, adminUsername: 'admin' }
+    );
+  }, []);
+
+  const refreshCore = useCallback(
+    async (roleOverride?: 'owner' | 'admin') => {
+      setLoading(true);
+      try {
+        const effectiveRole = roleOverride || auth?.role || 'admin';
+        const [dashRes, usersRes, srvRes, subRes, cfgRes, settingsRes, squadsRes, admRes] = await Promise.all([
+          api.dashboard(),
+          api.listUsers(),
+          api.listServers(),
+          api.listSubscriptions(),
+          api.getXrayConfig(selectedConfigServerId || undefined),
+          api.getSettings(),
+          api.listSquads(),
+          effectiveRole === 'owner' ? api.listAdmins() : Promise.resolve({ admins: [] }),
+        ]);
+        setDashboard(dashRes);
+        setUsers(usersRes.users);
+        setServers(srvRes.servers);
+        setSubscriptions(subRes.subscriptions);
+        setConfigPreview(cfgRes);
+        setSettings(settingsRes.settings);
+        setSquads(squadsRes.squads);
+        setAdmins(admRes.admins);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          handleUnauthorized();
+        } else if (err instanceof ApiError && err.code === 'MUST_CHANGE_PASSWORD') {
+          await refreshAuth();
+        } else {
+          notify(err instanceof Error ? err.message : 'Не удалось обновить данные панели.', 'error');
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [auth?.role, handleUnauthorized, notify, refreshAuth, selectedConfigServerId]
+  );
+
+  useEffect(() => {
+    refreshAuth().catch(() =>
+      setAuth({ needsSetup: false, authenticated: false, envManaged: false, adminUsername: 'admin' })
+    );
+  }, [refreshAuth]);
+
+  useEffect(() => {
+    if (auth?.authenticated && !auth.mustChangePassword) {
+      void refreshCore(auth.role);
+    }
+  }, [auth?.authenticated, auth?.mustChangePassword, auth?.role, refreshCore]);
+
+  useEffect(() => {
+    if (!auth?.authenticated || auth.mustChangePassword || active !== 'dashboard' || searchOpen) return;
+    const timer = setInterval(() => {
+      api
+        .dashboard()
+        .then(setDashboard)
+        .catch((err) => {
+          if (err instanceof ApiError && err.status === 401) handleUnauthorized();
+        });
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [auth?.authenticated, auth?.mustChangePassword, active, searchOpen, handleUnauthorized]);
+
+  useEffect(() => {
+    if (!auth?.authenticated || auth.mustChangePassword) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [auth?.authenticated, auth?.mustChangePassword]);
+
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } finally {
+      setDashboard(null);
+      setUsers([]);
+      setServers([]);
+      setSubscriptions([]);
+      setAdmins([]);
+      setSquads([]);
+      setConfigPreview(null);
+      setSettings(null);
+      setActive('dashboard');
+      setSystemSubView(false);
+      setSearchOpen(false);
+      await refreshAuth();
+    }
+  };
+
+  const handleSyncStats = async () => {
+    setSyncing(true);
+    try {
+      const res = await api.syncStats();
+      await refreshCore();
+      if (res.disabledUsers.length > 0) {
+        notify(
+          `Статистика обновлена. Отключены: ${res.disabledUsers.map((u) => u.name).join(', ')}.`,
+          'error'
+        );
+      } else {
+        notify('Статистика трафика обновлена.');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Ошибка обновления статистики.', 'error');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleApplyConfig = async () => {
+    setApplying(true);
+    try {
+      const res = await api.applyXrayConfig(selectedConfigServerId || undefined);
+      await refreshCore();
+      notify(res.message);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Не удалось применить конфиг.', 'error');
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const handleRollbackConfig = async (backupId: string) => {
+    try {
+      await api.rollbackConfig(backupId);
+      await refreshCore();
+      notify(`Конфиг откачен к снимку ${backupId}.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Ошибка отката.', 'error');
+    }
+  };
+
+  const handleSaveSettings = async (payload: Record<string, unknown>) => {
+    try {
+      const res = await api.updateSettings(payload);
+      setSettings(res.settings);
+      await refreshCore();
+      notify('Настройки сохранены.');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Ошибка сохранения настроек.', 'error');
+    }
+  };
+
+  const handleGenerateKeys = async () => {
+    try {
+      const res = await api.generateKeys();
+      setSettings(res.settings);
+      await refreshCore();
+      notify(`Ключи X25519 обновлены (${res.method}).`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Ошибка смены ключей.', 'error');
+    }
+  };
+
+  const clearPendingUser = useCallback(() => {
+    setPendingUserId(null);
+    setPendingUserFilter(undefined);
+  }, []);
+
+  const clearPendingServer = useCallback(() => {
+    setPendingServerId(null);
+  }, []);
+
+  const clearPendingAdmin = useCallback(() => {
+    setPendingAdminId(null);
+  }, []);
+
+  if (!auth) {
+    return (
+      <div className="flex min-h-dvh items-center justify-center p-6">
+        <div className="glass px-6 py-4 text-sm text-[var(--ink-2)]">Загрузка панели…</div>
+      </div>
+    );
+  }
+
+  if (!auth.authenticated || auth.mustChangePassword) {
+    return (
+      <AuthScreen
+        needsSetup={auth.needsSetup}
+        mustChangePassword={Boolean(auth.authenticated && auth.mustChangePassword)}
+        adminUsername={auth.adminUsername}
+        onLogout={auth.authenticated && auth.mustChangePassword ? handleLogout : undefined}
+        onAuthenticated={async () => {
+          const next = await refreshAuth();
+          if (next.authenticated && !next.mustChangePassword) {
+            await refreshCore(next.role);
+          } else if (!next.authenticated) {
+            throw new Error('Не удалось подтвердить сессию. Попробуйте войти ещё раз.');
+          }
+        }}
+      />
+    );
+  }
+
+  const role = auth.role || 'admin';
+  const pendingChanges = Boolean(configPreview?.pendingChanges);
+  const allowedProtocols: ProtocolType[] = auth.limits?.allowedProtocols || ['vless-reality'];
+  const isWide = !searchOpen && ['config', 'logs', 'vps'].includes(active);
+
+  return (
+    <>
+      {notices.length > 0 && (
+        <div className="liquid-toast-stack" role="status" aria-live="polite">
+          {notices.map((n) => (
+            <div key={n.id} className="glass strong liquid-toast">
+              <span className={`liquid-check ${n.type === 'error' ? 'off' : ''}`}>
+                {n.type === 'error' ? '!' : '✓'}
+              </span>
+              <span className="min-w-0 flex-1 text-[13px]">{n.msg}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <main className={`liquid-app ${isWide ? 'wide' : ''}`}>
+        {searchOpen && (
+          <QuickSearchView
+            users={users}
+            servers={servers}
+            admins={admins}
+            role={role}
+            darkMode={darkMode}
+            onToggleTheme={() => setDarkMode((d) => !d)}
+            onNavigate={navigate}
+            onBack={() => setSearchOpen(false)}
+            onPickUser={openUserDetail}
+            onPickServer={openServerDetail}
+            onPickAdmin={openAdminDetail}
+          />
+        )}
+        <>
+            {active === 'dashboard' && (
+              <DashboardView
+                data={dashboard}
+                expiringSoonCount={expiringSoonCount}
+                loading={loading}
+                syncing={syncing}
+                adminUsername={auth.adminUsername}
+                onSyncStats={handleSyncStats}
+                onNavigate={(sec) => {
+                  if (['backups', 'config', 'logs', 'audit', 'vps'].includes(sec)) {
+                    openSystemDetail(sec);
+                  } else {
+                    navigate(sec);
+                  }
+                }}
+                onOpenSearch={() => setSearchOpen(true)}
+                onOpenUser={openUserDetail}
+                onOpenServer={openServerDetail}
+                onOpenExpiringUsers={openExpiringUsers}
+              />
+            )}
+
+            {active === 'users' && (
+              <UsersView
+                users={users}
+                servers={servers}
+                squads={squads}
+                allowedProtocols={allowedProtocols}
+                loading={loading}
+                initialUserId={pendingUserId}
+                initialFilter={pendingUserFilter}
+                onConsumeInitial={clearPendingUser}
+                onOpenSearch={() => setSearchOpen(true)}
+                onRefresh={() => refreshCore()}
+                onNotify={notify}
+              />
+            )}
+
+            {active === 'servers' && (
+              <ServersView
+                servers={servers}
+                role={role}
+                initialServerId={pendingServerId}
+                onConsumeInitial={clearPendingServer}
+                onRefresh={() => refreshCore()}
+                onNotify={notify}
+              />
+            )}
+
+            {active === 'admins' && role === 'owner' && (
+              <AdminsView
+                admins={admins}
+                servers={servers}
+                squads={squads}
+                subscriptions={subscriptions}
+                initialAdminId={pendingAdminId}
+                onConsumeInitial={clearPendingAdmin}
+                onRefresh={() => refreshCore()}
+                onNotify={notify}
+              />
+            )}
+
+            {((active === 'admins' && role !== 'owner') || active === 'subscriptions') && (
+              <SubscriptionsView
+                subscriptions={subscriptions}
+                onRefresh={() => refreshCore()}
+                onNotify={notify}
+                onBack={
+                  active === 'subscriptions'
+                    ? systemSubView
+                      ? backToSystemHub
+                      : () => navigate('dashboard')
+                    : undefined
+                }
+              />
+            )}
+
+            {active === 'settings' && !systemSubView && (
+              <SystemHubView
+                role={role}
+                adminUsername={auth.adminUsername}
+                envManaged={auth.envManaged}
+                pendingChanges={pendingChanges}
+                backupCount={dashboard?.backups?.count}
+                backupRetention={dashboard?.backups?.retention}
+                darkMode={darkMode}
+                onToggleTheme={() => setDarkMode((d) => !d)}
+                onNavigate={openSystemDetail}
+                onNotify={notify}
+                onLogout={handleLogout}
+              />
+            )}
+
+            {active === 'settings' && systemSubView && role === 'owner' && (
+              <SettingsView
+                settings={settings}
+                loading={loading}
+                onSave={handleSaveSettings}
+                onGenerateKeys={handleGenerateKeys}
+                onBack={backToSystemHub}
+              />
+            )}
+
+            {active === 'backups' && role === 'owner' && (
+              <BackupsView
+                onRefreshCore={() => refreshCore()}
+                onNotify={notify}
+                onBack={backToSystemHub}
+              />
+            )}
+
+            {active === 'config' && (
+              <ConfigView
+                preview={configPreview}
+                servers={servers}
+                settings={settings}
+                canEditRouting={role === 'owner'}
+                selectedServerId={selectedConfigServerId}
+                onSelectServer={setSelectedConfigServerId}
+                loading={loading}
+                applying={applying}
+                onApply={handleApplyConfig}
+                onRollback={handleRollbackConfig}
+                onSaveSettings={handleSaveSettings}
+                onNotify={notify}
+                onBack={backToSystemHub}
+              />
+            )}
+
+            {active === 'logs' && <LogsView onNotify={notify} onBack={backToSystemHub} />}
+
+            {active === 'audit' && <AuditLogView onNotify={notify} onBack={backToSystemHub} />}
+
+            {active === 'vps' && role === 'owner' && (
+              <VpsDeployView onNotify={notify} onBack={backToSystemHub} />
+            )}
+        </>
+      </main>
+
+      <Sidebar active={active} onSelect={navigate} />
+    </>
+  );
+}

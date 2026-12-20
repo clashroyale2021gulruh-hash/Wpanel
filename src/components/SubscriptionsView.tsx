@@ -1,0 +1,596 @@
+import { useEffect, useState } from 'react';
+import { Check, Copy, ExternalLink, Search, Smartphone, Trash2 } from 'lucide-react';
+import { api } from '../api';
+import type { UserConfigPayload, UserSubscriptionInfo } from '../types';
+import { detectClientApp, formatRelativeTime, getStatusLabel, buildClientDeepLinks } from '../utils';
+import { ConfirmModal } from './ConfirmModal';
+import { Sheet } from './ui';
+
+interface SubscriptionsViewProps {
+  subscriptions: UserSubscriptionInfo[];
+  onRefresh: () => Promise<void>;
+  onNotify: (msg: string, type?: 'success' | 'error') => void;
+  embedded?: boolean;
+  onBack?: () => void;
+}
+
+type PreviewTab = 'happ' | 'all' | 'vless' | 'vmess' | 'trojan' | 'ss' | 'hysteria2' | 'clash' | 'singbox';
+type SubFilter = 'all' | 'active' | 'device_full' | 'revoked' | 'never';
+
+const SUB_FILTERS: Array<{ id: SubFilter; label: string }> = [
+  { id: 'all', label: 'Все' },
+  { id: 'active', label: 'Активные' },
+  { id: 'device_full', label: 'Лимит устр.' },
+  { id: 'never', label: 'Не открывались' },
+  { id: 'revoked', label: 'Отозваны' },
+];
+
+const DEVICE_LIMIT_PRESETS = [1, 2, 3, 5, 10] as const;
+
+export function SubscriptionsView({
+  subscriptions,
+  onRefresh,
+  onNotify,
+  embedded = false,
+  onBack,
+}: SubscriptionsViewProps) {
+  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState<SubFilter>('all');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [rotateTarget, setRotateTarget] = useState<UserSubscriptionInfo | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<UserSubscriptionInfo | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const [previewPayload, setPreviewPayload] = useState<UserConfigPayload | null>(null);
+  const [previewTab, setPreviewTab] = useState<PreviewTab>('happ');
+  const [showQr, setShowQr] = useState(true);
+  const [devicesUserId, setDevicesUserId] = useState<string | null>(null);
+  const [devicesBusy, setDevicesBusy] = useState(false);
+  const [resetDevicesTarget, setResetDevicesTarget] = useState<UserSubscriptionInfo | null>(null);
+
+  const devicesSub = devicesUserId
+    ? subscriptions.find((s) => s.userId === devicesUserId) || null
+    : null;
+
+  useEffect(() => {
+    if (!previewPayload && !devicesUserId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (previewPayload) setPreviewPayload(null);
+      else if (devicesUserId) setDevicesUserId(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [previewPayload, devicesUserId]);
+
+  const filtered = subscriptions.filter((sub) => {
+    if (filter === 'active' && (sub.revoked || sub.userStatus !== 'active')) return false;
+    if (
+      filter === 'device_full' &&
+      (sub.revoked || !sub.maxDevices || (sub.deviceCount ?? 0) < sub.maxDevices)
+    ) {
+      return false;
+    }
+    if (filter === 'revoked' && !sub.revoked) return false;
+    if (filter === 'never' && sub.fetchCount > 0) return false;
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    const client = detectClientApp(sub.lastUserAgent) || '';
+    return (
+      (sub.userName || '').toLowerCase().includes(q) ||
+      (sub.ownerUsername || '').toLowerCase().includes(q) ||
+      client.toLowerCase().includes(q) ||
+      (sub.lastUserAgent || '').toLowerCase().includes(q) ||
+      sub.tokenPreview.toLowerCase().includes(q)
+    );
+  });
+
+  const copyText = async (id: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedId(id);
+      onNotify('Ссылка скопирована');
+      setTimeout(() => setCopiedId(null), 1800);
+    } catch {
+      onNotify('Не удалось скопировать.', 'error');
+    }
+  };
+
+  const openPreview = async (sub: UserSubscriptionInfo) => {
+    try {
+      const data = await api.getUserConfig(sub.userId);
+      setPreviewTab('happ');
+      setShowQr(true);
+      setPreviewPayload(data);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось загрузить превью.', 'error');
+    }
+  };
+
+  const confirmRotate = async () => {
+    if (!rotateTarget) return;
+    setBusy(true);
+    try {
+      await api.rotateSubscription(rotateTarget.userId);
+      onNotify(`Токен обновлён для ${rotateTarget.userName}. Старая ссылка отключена.`);
+      setRotateTarget(null);
+      await onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Ошибка смены токена.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmRevoke = async () => {
+    if (!revokeTarget) return;
+    setBusy(true);
+    try {
+      await api.revokeSubscription(revokeTarget.userId);
+      onNotify(`Подписка отозвана: ${revokeTarget.userName}.`);
+      setRevokeTarget(null);
+      await onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Ошибка отзыва.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSetSubMaxDevices = async (sub: UserSubscriptionInfo, value: number | null) => {
+    setDevicesBusy(true);
+    try {
+      await api.updateUser(sub.userId, { maxDevices: value });
+      onNotify(
+        value === null
+          ? `${sub.userName}: лимит устройств снят (∞).`
+          : `${sub.userName}: лимит устройств — ${value}.`
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось изменить лимит устройств.', 'error');
+    } finally {
+      setDevicesBusy(false);
+    }
+  };
+
+  const handleRemoveSubDevice = async (sub: UserSubscriptionInfo, deviceId: string) => {
+    setDevicesBusy(true);
+    try {
+      await api.removeUserDevice(sub.userId, deviceId);
+      onNotify('Устройство отвязано.');
+      await onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось отвязать устройство.', 'error');
+    } finally {
+      setDevicesBusy(false);
+    }
+  };
+
+  const confirmResetDevices = async () => {
+    if (!resetDevicesTarget) return;
+    setDevicesBusy(true);
+    try {
+      const res = await api.resetUserDevices(resetDevicesTarget.userId);
+      onNotify(`Сброшено устройств: ${res.clearedCount}.`);
+      setResetDevicesTarget(null);
+      await onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось сбросить устройства.', 'error');
+    } finally {
+      setDevicesBusy(false);
+    }
+  };
+
+  const previewText = previewPayload
+    ? previewTab === 'happ'
+      ? previewPayload.happSubscriptionText
+      : previewTab === 'all'
+        ? previewPayload.allLinks.map((l) => l.link).join('\n\n')
+        : previewTab === 'vmess'
+          ? (previewPayload.vmessLinks || []).map((l) => l.link).join('\n\n')
+          : previewTab === 'trojan'
+            ? (previewPayload.trojanLinks || []).map((l) => l.link).join('\n\n')
+            : previewTab === 'ss'
+            ? previewPayload.ssLinks.map((l) => l.link).join('\n\n')
+            : previewTab === 'hysteria2'
+              ? previewPayload.hy2Links.map((l) => l.link).join('\n\n')
+              : previewTab === 'clash'
+                ? previewPayload.clashYaml
+                : previewTab === 'singbox'
+                  ? previewPayload.singboxJson
+                  : previewPayload.vlessLinks.map((l) => l.link).join('\n\n')
+    : '';
+
+  const getPortalUrl = (subUrl: string) => subUrl.replace('/api/sub/', '/sub/');
+
+  const body = (
+    <div className="glass p-[18px] space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="liquid-section-title">Подписки</div>
+          <p className="liquid-muted mt-0.5 text-[13px]">
+            Одна ссылка на пользователя: Happ, VLESS, VMess, Trojan, SS-2022, Hysteria2, Clash и sing-box.
+          </p>
+        </div>
+        <span className="liquid-chip tabular-nums">{filtered.length} из {subscriptions.length}</span>
+      </div>
+
+      {subscriptions.length > 0 && (
+        <div className="space-y-2.5">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--ink-3)]" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Поиск по имени, админу или клиенту (Happ, v2rayNG…)"
+              className="liquid-input pl-10"
+            />
+          </div>
+          <div className="flex gap-1.5 overflow-x-auto pb-0.5">
+            {SUB_FILTERS.map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setFilter(f.id)}
+                className={`liquid-chip whitespace-nowrap ${filter === f.id ? 'on' : ''}`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {filtered.length === 0 ? (
+        <div className="liquid-muted py-6 text-center text-[13px]">
+          {subscriptions.length === 0 ? 'Подписок пока нет.' : 'Нет подписок по выбранному фильтру.'}
+        </div>
+      ) : (
+        <div className="liquid-list px-0">
+          {filtered.map((sub) => {
+            const clientApp = detectClientApp(sub.lastUserAgent);
+            return (
+              <div key={sub.id} className="liquid-item flex-wrap sm:flex-nowrap">
+                <span
+                  className={`liquid-dot ${!sub.revoked && sub.userStatus === 'active' ? '' : 'off'}`}
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="truncate text-[15px] font-semibold">{sub.userName}</span>
+                    {clientApp && (
+                      <span className="liquid-chip py-0.5 text-[11px]">{clientApp}</span>
+                    )}
+                    <span className="liquid-dim text-[12px]">
+                      {sub.revoked ? 'отозвана' : sub.userStatus ? getStatusLabel(sub.userStatus) : 'активна'}
+                    </span>
+                  </div>
+                  <div className="liquid-muted truncate text-[12px] tabular-nums">
+                    {sub.lastFetchedAt
+                      ? `Обновлена ${formatRelativeTime(sub.lastFetchedAt)}`
+                      : 'Ни разу не открывали'}{' '}
+                    · {sub.serverCount ?? 0} серв. · {sub.fetchCount} запр.
+                    {(sub.maxDevices || (sub.deviceCount ?? 0) > 0) && (
+                      <>
+                        {' · '}
+                        {sub.deviceCount ?? 0}/{sub.maxDevices ?? '∞'} устр.
+                      </>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {!sub.revoked && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => copyText(sub.id, sub.subscriptionUrl)}
+                        className="liquid-chip on"
+                      >
+                        {copiedId === sub.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                        {copiedId === sub.id ? 'Готово' : 'Копировать'}
+                      </button>
+                      <a
+                        href={getPortalUrl(sub.subscriptionUrl)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="liquid-chip"
+                        title="Открыть портал клиента"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setDevicesUserId(sub.userId)}
+                    className={`liquid-chip tabular-nums ${
+                      sub.maxDevices && (sub.deviceCount ?? 0) >= sub.maxDevices ? 'on' : ''
+                    }`}
+                  >
+                    <Smartphone className="h-3.5 w-3.5" />
+                    {sub.deviceCount ?? 0}/{sub.maxDevices ?? '∞'}
+                  </button>
+                  <button type="button" onClick={() => openPreview(sub)} className="liquid-chip">
+                    Форматы
+                  </button>
+                  <button type="button" onClick={() => setRotateTarget(sub)} className="liquid-chip">
+                    Токен
+                  </button>
+                  {!sub.revoked && (
+                    <button type="button" onClick={() => setRevokeTarget(sub)} className="liquid-chip">
+                      Отозвать
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <div className={embedded ? '' : 'liquid-screen space-y-3.5'}>
+      {!embedded && (
+        <div className="liquid-topbar">
+          <div className="flex items-center gap-3">
+            {onBack && (
+              <button type="button" onClick={onBack} className="liquid-btn ghost back">
+                Назад
+              </button>
+            )}
+            <div>
+              <div className="liquid-muted">{subscriptions.length} ссылок</div>
+              <h1 className="liquid-title">Подписки</h1>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {body}
+
+      <Sheet
+        open={Boolean(previewPayload)}
+        onClose={() => setPreviewPayload(null)}
+        wide
+        title={previewPayload ? `Подписка · ${previewPayload.name}` : ''}
+        description={
+          previewPayload
+            ? `${previewPayload.vlessLinks.length} VLESS · ${(previewPayload.vmessLinks || []).length} VMess · ${(previewPayload.trojanLinks || []).length} Trojan · ${previewPayload.ssLinks.length} SS-2022 · ${previewPayload.hy2Links.length} Hysteria2`
+            : undefined
+        }
+      >
+        {previewPayload && (
+          <div className="space-y-3">
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowQr((v) => !v)}
+                className={`liquid-chip ${showQr ? 'on' : ''}`}
+              >
+                QR
+              </button>
+            </div>
+
+            {showQr && previewPayload.happQrDataUrl && (
+              <div className="flex flex-col items-center rounded-[18px] border border-[var(--edge-soft)] bg-[var(--field-bg)] p-4">
+                <img
+                  src={previewPayload.happQrDataUrl}
+                  alt={`QR-код подписки ${previewPayload.name}`}
+                  className="h-44 w-44 rounded-[18px] bg-white p-2 shadow-lg"
+                />
+                <div className="liquid-muted mt-2 text-center text-[12px]">
+                  Сканируйте в Happ, v2rayNG, Shadowrocket или Streisand
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <a href={previewPayload.happDeepLink} className="liquid-btn sm block">
+                Открыть в Happ
+              </a>
+              <a href={previewPayload.happRoutingDeepLink} className="liquid-btn ghost sm block">
+                Роутинг Happ
+              </a>
+              <a
+                href={getPortalUrl(previewPayload.subscriptionUrl)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="liquid-btn ghost sm block"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Портал клиента
+              </a>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {buildClientDeepLinks(previewPayload.subscriptionUrl, previewPayload.name).clients.map((c) => (
+                <a key={c.id} href={c.href} className="liquid-chip">
+                  {c.label}
+                </a>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap gap-1.5">
+                {([
+                  ['happ', 'Happ'],
+                  ['all', 'Все'],
+                  ['vless', 'VLESS'],
+                  ['vmess', 'VMess'],
+                  ['trojan', 'Trojan'],
+                  ['ss', 'SS-2022'],
+                  ['hysteria2', 'Hy2'],
+                  ['clash', 'Clash'],
+                  ['singbox', 'sing-box'],
+                ] as const).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setPreviewTab(id)}
+                    className={`liquid-chip ${previewTab === id ? 'on' : ''}`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <button type="button" onClick={() => copyText('preview', previewText)} className="liquid-chip">
+                {copiedId === 'preview' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedId === 'preview' ? 'Скопировано' : 'Копировать'}
+              </button>
+            </div>
+
+            <pre className="liquid-code max-h-64 overflow-auto p-3.5 text-[11px]">
+              {previewText || '# Нет активных узлов для этого формата'}
+            </pre>
+          </div>
+        )}
+      </Sheet>
+
+      <ConfirmModal
+        open={Boolean(rotateTarget)}
+        title={`Сменить токен для «${rotateTarget?.userName || ''}»?`}
+        description="Прежняя ссылка подписки сразу перестанет работать. Выдаётся новая ссылка (отозванные подписки активируются снова)."
+        confirmLabel="Сменить токен"
+        cancelLabel="Отмена"
+        busy={busy}
+        onConfirm={confirmRotate}
+        onCancel={() => setRotateTarget(null)}
+      />
+
+      <ConfirmModal
+        open={Boolean(revokeTarget)}
+        title={`Отозвать подписку «${revokeTarget?.userName || ''}»?`}
+        description="Текущая ссылка перестанет отдавать конфиги до смены токена."
+        confirmLabel="Отозвать"
+        cancelLabel="Оставить"
+        busy={busy}
+        onConfirm={confirmRevoke}
+        onCancel={() => setRevokeTarget(null)}
+      />
+
+      {devicesSub && (() => {
+        const devices = devicesSub.devices || [];
+        const count = devicesSub.deviceCount ?? devices.length;
+        const cap = devicesSub.maxDevices ?? null;
+        const devPct = cap && cap > 0 ? Math.min(100, (count / cap) * 100) : 0;
+        const isFull = cap !== null && count >= cap;
+        return (
+          <Sheet
+            open={true}
+            onClose={() => setDevicesUserId(null)}
+            wide
+            title={`Устройства · ${devicesSub.userName}`}
+            description="Лимит привязан к этой ссылке подписки (HWID или отпечаток)."
+          >
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="liquid-label">Подключено</span>
+                <span className={`liquid-chip tabular-nums ${isFull ? 'on' : ''}`}>
+                  {count} / {cap ?? '∞'}
+                </span>
+              </div>
+
+              {cap !== null && (
+                <div className="liquid-meter">
+                  <i style={{ width: `${Math.max(count > 0 ? 4 : 0, devPct)}%` }} />
+                </div>
+              )}
+
+              <div>
+                <div className="liquid-label mb-2">Лимит для этого кода</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {DEVICE_LIMIT_PRESETS.map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      disabled={devicesBusy}
+                      onClick={() => handleSetSubMaxDevices(devicesSub, n)}
+                      className={`liquid-chip tabular-nums ${cap === n ? 'on' : ''}`}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={devicesBusy}
+                    onClick={() => handleSetSubMaxDevices(devicesSub, null)}
+                    className={`liquid-chip ${cap === null ? 'on' : ''}`}
+                  >
+                    ∞
+                  </button>
+                </div>
+              </div>
+
+              {devices.length === 0 ? (
+                <div className="rounded-[16px] border border-[var(--edge-soft)] bg-[var(--field-bg)] px-3.5 py-4 text-center text-[13px] liquid-muted">
+                  По этой ссылке ещё не подключалось ни одно устройство.
+                </div>
+              ) : (
+                <div className="max-h-64 overflow-auto rounded-[16px] border border-[var(--edge-soft)] bg-[var(--field-bg)] divide-y divide-[var(--edge-soft)]">
+                  {devices.map((dev) => (
+                    <div key={dev.id} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-[14px] font-semibold">{dev.label}</span>
+                          <span className={`liquid-chip py-0.5 text-[10px] ${dev.source === 'hwid' ? 'on' : ''}`}>
+                            {dev.source === 'hwid' ? 'HWID' : 'Отпечаток'}
+                          </span>
+                        </div>
+                        <div className="liquid-dim truncate text-[12px] tabular-nums">
+                          {dev.os} · {dev.ip} · {dev.fetchCount} запр. · {formatRelativeTime(dev.lastSeenAt)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={devicesBusy}
+                        onClick={() => handleRemoveSubDevice(devicesSub, dev.id)}
+                        className="liquid-chip text-[12px]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Отвязать
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex gap-2.5 pt-1">
+                {devices.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={devicesBusy}
+                    onClick={() => setResetDevicesTarget(devicesSub)}
+                    className="liquid-btn ghost block"
+                  >
+                    Сбросить все ({devices.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setDevicesUserId(null)}
+                  className="liquid-btn block"
+                >
+                  Готово
+                </button>
+              </div>
+            </div>
+          </Sheet>
+        );
+      })()}
+
+      <ConfirmModal
+        open={Boolean(resetDevicesTarget)}
+        title={`Сбросить устройства «${resetDevicesTarget?.userName || ''}»?`}
+        description="Все привязанные устройства будут отвязаны от ссылки подписки, и слоты снова станут свободны."
+        confirmLabel="Сбросить все"
+        cancelLabel="Отмена"
+        busy={devicesBusy}
+        onConfirm={confirmResetDevices}
+        onCancel={() => setResetDevicesTarget(null)}
+      />
+    </div>
+  );
+}
+
