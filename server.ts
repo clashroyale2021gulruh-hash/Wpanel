@@ -714,7 +714,8 @@ function startBackgroundScheduler() {
     }
   }, intervalMs);
 }
-startBackgroundScheduler();
+// Long-running timers are skipped on hosted API-only mode (Netlify Server scales to zero)
+if (!process.env.PANEL_API_ONLY) startBackgroundScheduler();
 
 // Scheduled daily encrypted backup (skips immediate boot duplicate if recent backup exists)
 let backupTimer: NodeJS.Timeout | null = null;
@@ -736,7 +737,7 @@ function startBackupScheduler() {
     }
   }, Math.min(intervalMs, 3600 * 1000));
 }
-startBackupScheduler();
+if (!process.env.PANEL_API_ONLY) startBackupScheduler();
 
 // =========================================================================
 // Public Routes (Auth Status, Setup, Login, Subscription Feed)
@@ -3100,7 +3101,7 @@ app.patch('/api/settings', requireOwner, (req: AuthedRequest, res) => {
   }
   saveDb();
 
-  if (updates.statsIntervalSeconds !== undefined) {
+  if (updates.statsIntervalSeconds !== undefined && !process.env.PANEL_API_ONLY) {
     startBackgroundScheduler();
   }
 
@@ -3579,7 +3580,9 @@ app.get('/api/export/python-repo', async (req: AuthedRequest, res) => {
 // =========================================================================
 
 async function startServer() {
-  if (process.env.NODE_ENV === 'production') {
+  if (process.env.PANEL_API_ONLY) {
+    // Frontend is served as static files by the hosting CDN; only the API runs here.
+  } else if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
