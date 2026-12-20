@@ -53,7 +53,7 @@ import {
   type MetricsSource,
 } from './serverProbe.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = path.resolve(process.env.PANEL_DATA_DIR?.trim() || path.join(process.cwd(), 'data'));
 const DB_FILE = path.join(DATA_DIR, 'panel-db.json');
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
 const XRAY_CONFIG_PATH = path.resolve(process.env.XRAY_CONFIG_PATH || path.join(DATA_DIR, 'xray', 'config.json'));
@@ -212,6 +212,24 @@ export interface StoredSession {
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
 const RATE_LIMIT_WINDOW_MS = 1000 * 60 * 15;
 const RATE_LIMIT_MAX_ATTEMPTS = 5;
+
+/**
+ * Optional hook invoked after the DB or sessions file is written to disk.
+ * Used on hosted platforms (e.g. Netlify Server) to mirror state into durable storage.
+ */
+type PersistHook = (file: 'panel-db.json' | 'sessions.json', payload: string) => void;
+let persistHook: PersistHook | null = null;
+export function setPersistHook(hook: PersistHook | null) {
+  persistHook = hook;
+}
+function notifyPersist(file: 'panel-db.json' | 'sessions.json', data: unknown) {
+  if (!persistHook) return;
+  try {
+    persistHook(file, JSON.stringify(data));
+  } catch (err) {
+    console.error('Persist hook failed:', err);
+  }
+}
 
 const failedLoginAttempts = new Map<string, number[]>();
 let sessions: StoredSession[] = [];
@@ -849,11 +867,12 @@ export function loadDb(): DatabaseState {
     dbState = createInitialState();
     saveDb();
     fs.writeFileSync(XRAY_CONFIG_PATH, dbState.appliedConfigJson || '{}', { mode: 0o600 });
-    fs.writeFileSync(
-      path.join(XRAY_BACKUP_DIR, `${dbState.backups[0].id}.json`),
-      dbState.backups[0].configJson,
-      { mode: 0o600 }
-    );
+    const firstBackup = dbState.backups[0];
+    if (firstBackup) {
+      fs.writeFileSync(path.join(XRAY_BACKUP_DIR, `${firstBackup.id}.json`), firstBackup.configJson, {
+        mode: 0o600,
+      });
+    }
   }
   loadSessions();
   return dbState;
@@ -863,6 +882,7 @@ export function saveDb() {
   if (!dbState) return;
   atomicWriteJson(DB_FILE, dbState);
   recordDbFileStat();
+  notifyPersist('panel-db.json', dbState);
 }
 
 /**
@@ -925,6 +945,7 @@ function loadSessions() {
 
 function saveSessions() {
   atomicWriteJson(SESSIONS_FILE, sessions);
+  notifyPersist('sessions.json', sessions);
 }
 
 export function hashPassword(password: string, saltHex?: string): { hash: string; salt: string } {
