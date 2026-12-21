@@ -1,9 +1,10 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Check, Copy, ExternalLink, Plus, QrCode, RefreshCw } from 'lucide-react';
+import { Activity, Check, Copy, Download, ExternalLink, Globe, Link2, PenLine, Plus, QrCode, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api';
-import type { AdminRole, ServerSharePayload, VpnServer } from '../types';
+import type { AdminRole, ExternalSubscriptionSource, ServerSharePayload, VpnServer } from '../types';
 import {
   buildClientDeepLinks,
+  downloadTextFile,
   formatBytes,
   formatRelativeTime,
   getHealthLabel,
@@ -15,6 +16,10 @@ import { Sheet } from './ui';
 interface ServersViewProps {
   servers: VpnServer[];
   role: AdminRole;
+  canImportNodes?: boolean;
+  canSyncServers?: boolean;
+  hideUnreachableInSub?: boolean;
+  onToggleHideUnreachable?: (next: boolean) => Promise<void>;
   initialServerId?: string | null;
   onConsumeInitial?: () => void;
   onRefresh: () => Promise<void>;
@@ -34,12 +39,316 @@ const REALITY_SNI_PRESETS = [
 export function ServersView({
   servers,
   role,
+  canImportNodes,
+  canSyncServers,
+  hideUnreachableInSub = false,
+  onToggleHideUnreachable,
   initialServerId,
   onConsumeInitial,
   onRefresh,
   onNotify,
 }: ServersViewProps) {
   const isOwner = role === 'owner';
+  const allowImport = isOwner || Boolean(canImportNodes);
+  const allowSync = isOwner || Boolean(canSyncServers);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importResultErrors, setImportResultErrors] = useState<Array<{ line: number; input: string; error: string }>>([]);
+
+  const [bulkChecking, setBulkChecking] = useState(false);
+  const [togglingHideDead, setTogglingHideDead] = useState(false);
+  const [deduping, setDeduping] = useState(false);
+  const [exportingUris, setExportingUris] = useState(false);
+  const [syncingAllSources, setSyncingAllSources] = useState(false);
+  const [pruneOpen, setPruneOpen] = useState(false);
+  const [pruning, setPruning] = useState(false);
+  const [serverFilter, setServerFilter] = useState<'all' | 'healthy' | 'unreachable' | 'external'>('all');
+  const [protocolFilter, setProtocolFilter] = useState<string>('all');
+  const [sortByPing, setSortByPing] = useState(false);
+  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [sources, setSources] = useState<ExternalSubscriptionSource[]>([]);
+  const [sourcesLoading, setSourcesLoading] = useState(false);
+  const [sourceBusyId, setSourceBusyId] = useState<string | null>(null);
+  const [newSourceName, setNewSourceName] = useState('');
+  const [newSourceUrl, setNewSourceUrl] = useState('');
+  const [sourceError, setSourceError] = useState<string | null>(null);
+
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [renamePrefix, setRenamePrefix] = useState('');
+  const [renameSuffix, setRenameSuffix] = useState('');
+  const [renameFind, setRenameFind] = useState('');
+  const [renameReplace, setRenameReplace] = useState('');
+  const [renaming, setRenaming] = useState(false);
+
+  const handleBulkRename = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!renamePrefix && !renameSuffix && !renameFind) {
+      onNotify('Укажите префикс, суффикс или текст для замены.', 'error');
+      return;
+    }
+    setRenaming(true);
+    try {
+      const res = await api.bulkRenameServers({
+        scope: 'all_external',
+        prefix: renamePrefix || undefined,
+        suffix: renameSuffix || undefined,
+        find: renameFind || undefined,
+        replace: renameReplace,
+        trimSpaces: true,
+      });
+      setRenameOpen(false);
+      await onRefresh();
+      onNotify(`Переименовано узлов: ${res.updatedCount}.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось переименовать узлы.', 'error');
+    } finally {
+      setRenaming(false);
+    }
+  };
+
+  const previewRenamedName = (original: string) => {
+    let next = original;
+    if (renameFind) next = next.split(renameFind).join(renameReplace);
+    next = next.replace(/\s+/g, ' ').trim();
+    if (renamePrefix) next = `${renamePrefix}${next}`;
+    if (renameSuffix) next = `${next}${renameSuffix}`;
+    return next.replace(/\s+/g, ' ').trim().slice(0, 64) || original;
+  };
+
+  const loadSources = async () => {
+    setSourcesLoading(true);
+    try {
+      const data = await api.listSubSources();
+      setSources(data.sources);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось загрузить источники подписок.', 'error');
+    } finally {
+      setSourcesLoading(false);
+    }
+  };
+
+  const openSourcesSheet = () => {
+    setSourceError(null);
+    setSourcesOpen(true);
+    void loadSources();
+  };
+
+  const handleAddSource = async (e: FormEvent) => {
+    e.preventDefault();
+    setSourceError(null);
+    const nameTrim = newSourceName.trim();
+    const urlTrim = newSourceUrl.trim();
+    if (!nameTrim || !urlTrim) {
+      setSourceError('Введите название и ссылку подписки.');
+      return;
+    }
+    setSourceBusyId('new');
+    try {
+      const res = await api.createSubSource({ name: nameTrim, url: urlTrim, enabled: true });
+      setNewSourceName('');
+      setNewSourceUrl('');
+      await loadSources();
+      await onRefresh();
+      if (res.error) {
+        setSourceError(`Источник добавлен, но синхронизация завершилась ошибкой: ${res.error}`);
+      } else {
+        onNotify(`Добавлено узлов: ${res.createdCount} (дубликатов пропущено: ${res.duplicatesRemoved}).`);
+      }
+    } catch (err) {
+      setSourceError(err instanceof Error ? err.message : 'Не удалось добавить источник.');
+    } finally {
+      setSourceBusyId(null);
+    }
+  };
+
+  const handleSyncSource = async (id: string) => {
+    setSourceBusyId(id);
+    try {
+      const res = await api.syncSubSource(id);
+      await loadSources();
+      await onRefresh();
+      if (res.error) {
+        onNotify(`Ошибка обновления: ${res.error}`, 'error');
+      } else {
+        onNotify(`Обновлено: +${res.createdCount}, изм. ${res.updatedCount}, удал. ${res.removedCount} (дубл.: ${res.duplicatesRemoved}).`);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось обновить источник.', 'error');
+    } finally {
+      setSourceBusyId(null);
+    }
+  };
+
+  const handleToggleSource = async (src: ExternalSubscriptionSource) => {
+    setSourceBusyId(src.id);
+    try {
+      await api.updateSubSource(src.id, { enabled: !src.enabled });
+      await loadSources();
+      await onRefresh();
+      onNotify(!src.enabled ? `Источник «${src.name}» включён.` : `Источник «${src.name}» выключен.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось изменить статус источника.', 'error');
+    } finally {
+      setSourceBusyId(null);
+    }
+  };
+
+  const handleDeleteSource = async (src: ExternalSubscriptionSource) => {
+    setSourceBusyId(src.id);
+    try {
+      const res = await api.deleteSubSource(src.id);
+      await loadSources();
+      await onRefresh();
+      onNotify(`Источник «${src.name}» удалён (узлов снято: ${res.removedNodes}).`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось удалить источник.', 'error');
+    } finally {
+      setSourceBusyId(null);
+    }
+  };
+
+  const handleBulkHealthCheck = async () => {
+    setBulkChecking(true);
+    try {
+      const res = await api.healthCheckAllServers();
+      await onRefresh();
+      onNotify(
+        `Проверено: ${res.checked} · Живых: ${res.healthy} · С перебоями: ${res.degraded} · Недоступных: ${res.unreachable}`,
+        res.unreachable > 0 ? 'error' : 'success'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Ошибка массовой проверки серверов.', 'error');
+    } finally {
+      setBulkChecking(false);
+    }
+  };
+
+  const handleToggleHideDead = async () => {
+    if (!onToggleHideUnreachable) return;
+    setTogglingHideDead(true);
+    try {
+      await onToggleHideUnreachable(!hideUnreachableInSub);
+    } finally {
+      setTogglingHideDead(false);
+    }
+  };
+
+  const handleDeduplicate = async () => {
+    setDeduping(true);
+    try {
+      const res = await api.deduplicateServers();
+      await loadSources();
+      await onRefresh();
+      onNotify(
+        res.removed > 0
+          ? `Удалено дубликатов: ${res.removed}. Осталось внешних узлов: ${res.remaining}.`
+          : 'Дубликатов не найдено.'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Ошибка очистки дубликатов.', 'error');
+    } finally {
+      setDeduping(false);
+    }
+  };
+
+  const handleExportUris = async () => {
+    setExportingUris(true);
+    try {
+      const res = await api.exportServerUris();
+      if (!res.count || !res.text) {
+        onNotify('Нет импортированных URI-узлов для экспорта.', 'error');
+        return;
+      }
+      await navigator.clipboard.writeText(res.text);
+      onNotify(`Скопировано ${res.count} ссылок узлов в буфер обмена.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось экспортировать URI.', 'error');
+    } finally {
+      setExportingUris(false);
+    }
+  };
+
+  const handleSyncAllSources = async () => {
+    setSyncingAllSources(true);
+    try {
+      const res = await api.syncAllSubSources();
+      await loadSources();
+      await onRefresh();
+      onNotify(
+        `Обновлено источников: ${res.synced}/${res.total} (+${res.createdCount}, ~${res.updatedCount}, -${res.removedCount}, дубл.: ${res.duplicatesRemoved})`,
+        res.failed > 0 ? 'error' : 'success'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось обновить источники.', 'error');
+    } finally {
+      setSyncingAllSources(false);
+    }
+  };
+
+  const handleConfirmPruneUnreachable = async () => {
+    setPruning(true);
+    try {
+      const res = await api.pruneUnreachableServers();
+      setPruneOpen(false);
+      await loadSources();
+      await onRefresh();
+      onNotify(
+        res.removed > 0
+          ? `Удалено недоступных узлов: ${res.removed}.`
+          : 'Недоступных внешних узлов не найдено.'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось удалить недоступные узлы.', 'error');
+    } finally {
+      setPruning(false);
+    }
+  };
+
+  const handleDownloadUrisFile = async () => {
+    setExportingUris(true);
+    try {
+      const res = await api.exportServerUris();
+      if (!res.count || !res.text) {
+        onNotify('Нет импортированных URI-узлов для скачивания.', 'error');
+        return;
+      }
+      downloadTextFile(`vpn-nodes-${new Date().toISOString().slice(0, 10)}.txt`, res.text, 'text/plain;charset=utf-8');
+      onNotify(`Скачано узлов: ${res.count}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось скачать URI.', 'error');
+    } finally {
+      setExportingUris(false);
+    }
+  };
+
+  const getServerPrimaryProto = (srv: VpnServer): string => {
+    if (srv.nodeMode === 'external' && srv.externalProtocol) return srv.externalProtocol;
+    return 'vless-reality';
+  };
+
+  const availableProtocols = Array.from(new Set(servers.map(getServerPrimaryProto)));
+
+  const unreachableExternalCount = servers.filter(
+    (s) => s.nodeMode === 'external' && s.healthStatus === 'unreachable'
+  ).length;
+
+  const visibleServers = servers
+    .filter((srv) => {
+      if (serverFilter === 'healthy' && srv.healthStatus !== 'healthy') return false;
+      if (serverFilter === 'unreachable' && srv.healthStatus !== 'unreachable') return false;
+      if (serverFilter === 'external' && srv.nodeMode !== 'external') return false;
+      if (protocolFilter !== 'all' && getServerPrimaryProto(srv) !== protocolFilter) return false;
+      return true;
+    })
+    .slice()
+    .sort((a, b) => {
+      if (!sortByPing) return 0;
+      const pa = typeof a.latencyMs === 'number' && Number.isFinite(a.latencyMs) ? a.latencyMs : Number.POSITIVE_INFINITY;
+      const pb = typeof b.latencyMs === 'number' && Number.isFinite(b.latencyMs) ? b.latencyMs : Number.POSITIVE_INFINITY;
+      return pa - pb;
+    });
   const [detailServerId, setDetailServerId] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<VpnServer | null>(null);
@@ -538,6 +847,9 @@ export function ServersView({
                         <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm</option>
                         <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm</option>
                         <option value="2022-blake3-chacha20-poly1305">2022-blake3-chacha20-poly1305</option>
+                        <option value="aes-256-gcm">aes-256-gcm (классический AEAD)</option>
+                        <option value="aes-128-gcm">aes-128-gcm (классический AEAD)</option>
+                        <option value="chacha20-poly1305">chacha20-poly1305 (классический AEAD)</option>
                       </select>
                     </label>
                   </div>
@@ -1047,6 +1359,332 @@ export function ServersView({
         onConfirm={handleConfirmRotateShare}
         onCancel={() => setRotateShareTarget(null)}
       />
+
+      <Sheet
+        open={importOpen}
+        onClose={() => !importing && setImportOpen(false)}
+        busy={importing}
+        title="Импорт серверов по ссылкам"
+        description="Вставьте одну или несколько ссылок (по одной на строку): ss://, vless://, vmess://, trojan://, hysteria2://, hy2://, tuic://, wireguard://, socks5://, http://, https://"
+      >
+        <form
+          className="space-y-3.5"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            setImportError(null);
+            setImportResultErrors([]);
+            if (!importText.trim()) {
+              setImportError('Вставьте хотя бы одну ссылку узла.');
+              return;
+            }
+            setImporting(true);
+            try {
+              const res = await api.importServers(importText, true);
+              setImportResultErrors(res.errors || []);
+              if (res.created.length > 0) {
+                onNotify(
+                  `Импортировано узлов: ${res.created.length}${res.errors.length ? ` (ошибок: ${res.errors.length})` : ''}.`
+                );
+                await onRefresh();
+                if (res.errors.length === 0) {
+                  setImportText('');
+                  setImportOpen(false);
+                }
+              }
+            } catch (err) {
+              setImportError(err instanceof Error ? err.message : 'Не удалось импортировать ссылки.');
+            } finally {
+              setImporting(false);
+            }
+          }}
+        >
+          <label className="liquid-field">
+            <span>
+              Ссылки узлов (распознано строк:{' '}
+              {importText
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter((l) => l && !l.startsWith('#') && !l.startsWith('//')).length}
+              )
+            </span>
+            <textarea
+              rows={7}
+              value={importText}
+              onChange={(e) => setImportText(e.target.value)}
+              placeholder={`ss://aes-256-gcm:PASS@67.220.67.58:19999#US%20🇺🇸\nvless://uuid@host:443?security=reality&pbk=...#DE\ntrojan://pass@host:443?sni=host#NL\nhy2://pass@host:443#FI\ntuic://uuid:pass@host:443#SE\nwireguard://privkey@host:51820?publickey=...#WG`}
+              className="liquid-input font-mono text-[12px]"
+            />
+          </label>
+          <p className="liquid-dim text-[12px]">
+            Ключи и пароли шифруются на сервере и автоматически включаются в подписки Happ, Clash и sing-box без искажения шифров.
+          </p>
+          {importError && (
+            <div className="glass small px-3.5 py-2.5 text-[12px]">
+              <span className="liquid-dot off mr-2 align-middle" />
+              {importError}
+            </div>
+          )}
+          {importResultErrors.length > 0 && (
+            <div className="glass small max-h-32 space-y-1 overflow-auto px-3.5 py-2.5 text-[12px]">
+              {importResultErrors.map((er, idx) => (
+                <div key={`${er.line}-${idx}`} className="text-[var(--ink-2)]">
+                  Строка {er.line}: {er.error}
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="flex gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => setImportOpen(false)}
+              className="liquid-btn ghost block"
+            >
+              Отмена
+            </button>
+            <button type="submit" disabled={importing} className="liquid-btn block">
+              {importing ? 'Импорт…' : 'Импортировать'}
+            </button>
+          </div>
+        </form>
+      </Sheet>
+
+      <Sheet
+        open={sourcesOpen}
+        onClose={() => !sourceBusyId && setSourcesOpen(false)}
+        busy={Boolean(sourceBusyId)}
+        title="Подписки URL (агрегатор)"
+        description="Внешние URL-подписки автоматически парсятся, очищаются от дубликатов и обновляются в одну кнопку."
+      >
+        <div className="space-y-4">
+          <form onSubmit={handleAddSource} className="space-y-2.5">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <label className="liquid-field">
+                <span>Название</span>
+                <input
+                  required
+                  value={newSourceName}
+                  onChange={(e) => setNewSourceName(e.target.value)}
+                  placeholder="Донор EU"
+                  className="liquid-input"
+                />
+              </label>
+              <label className="liquid-field sm:col-span-2">
+                <span>URL подписки (http/https)</span>
+                <input
+                  required
+                  type="url"
+                  value={newSourceUrl}
+                  onChange={(e) => setNewSourceUrl(e.target.value)}
+                  placeholder="https://provider.example/sub/..."
+                  className="liquid-input font-mono text-[13px]"
+                />
+              </label>
+            </div>
+            {sourceError && (
+              <div className="glass small px-3.5 py-2.5 text-[12px]">
+                <span className="liquid-dot off mr-2 align-middle" />
+                {sourceError}
+              </div>
+            )}
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="submit"
+                disabled={sourceBusyId === 'new'}
+                className="liquid-btn sm flex-1"
+              >
+                {sourceBusyId === 'new' ? 'Загрузка и парсинг…' : 'Добавить и синхронизировать'}
+              </button>
+              {sources.length > 0 && (
+                <button
+                  type="button"
+                  disabled={syncingAllSources}
+                  onClick={() => void handleSyncAllSources()}
+                  className="liquid-btn ghost sm"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncingAllSources ? 'animate-spin' : ''}`} />
+                  Обновить все
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={deduping}
+                onClick={() => void handleDeduplicate()}
+                className="liquid-btn ghost sm"
+              >
+                {deduping ? 'Чистка…' : 'Удалить дубликаты'}
+              </button>
+            </div>
+          </form>
+
+          <div className="space-y-2">
+            {sourcesLoading ? (
+              <div className="liquid-muted py-4 text-center text-[13px]">Загрузка источников…</div>
+            ) : sources.length === 0 ? (
+              <div className="liquid-muted py-4 text-center text-[13px]">
+                Внешних источников подписок пока нет.
+              </div>
+            ) : (
+              sources.map((src) => (
+                <div key={src.id} className="glass small space-y-2 p-3.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="truncate text-[14px] font-semibold">{src.name}</span>
+                        <span className={`liquid-chip ${src.enabled ? 'on' : ''}`}>
+                          {src.nodeCount} узл.
+                        </span>
+                        {src.lastDuplicatesRemoved > 0 && (
+                          <span className="liquid-dim text-[11px]">
+                            дубл. отсеяно: {src.lastDuplicatesRemoved}
+                          </span>
+                        )}
+                      </div>
+                      <div className="liquid-muted truncate font-mono text-[11px]">
+                        {src.urlPreview}
+                      </div>
+                      <div className="liquid-dim text-[11px]">
+                        {src.lastSyncedAt
+                          ? `Синхр.: ${formatRelativeTime(src.lastSyncedAt)}`
+                          : 'Ещё не синхронизирован'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={src.enabled}
+                      aria-label="Включить источник"
+                      disabled={sourceBusyId === src.id}
+                      className="liquid-switch shrink-0"
+                      onClick={() => void handleToggleSource(src)}
+                    />
+                  </div>
+                  {src.lastError && (
+                    <div className="text-[12px] text-rose-400">{src.lastError}</div>
+                  )}
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={sourceBusyId === src.id}
+                      onClick={() => void handleSyncSource(src.id)}
+                      className="liquid-btn ghost sm"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${sourceBusyId === src.id ? 'animate-spin' : ''}`} />
+                      Обновить
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sourceBusyId === src.id}
+                      onClick={() => void handleDeleteSource(src)}
+                      className="liquid-btn ghost sm text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Удалить
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </Sheet>
+
+      <Sheet
+        open={renameOpen}
+        onClose={() => !renaming && setRenameOpen(false)}
+        busy={renaming}
+        title="Массовое переименование узлов"
+        description="Применяется ко всем внешним узлам (добавьте бренд, тег или замените текст)."
+      >
+        <form onSubmit={handleBulkRename} className="space-y-3">
+          <div className="grid grid-cols-2 gap-2">
+            <label className="liquid-field">
+              <span>Префикс в начало</span>
+              <input
+                type="text"
+                maxLength={24}
+                value={renamePrefix}
+                onChange={(e) => setRenamePrefix(e.target.value)}
+                placeholder="Например: [PRO] "
+                className="liquid-input"
+              />
+            </label>
+            <label className="liquid-field">
+              <span>Суффикс в конец</span>
+              <input
+                type="text"
+                maxLength={24}
+                value={renameSuffix}
+                onChange={(e) => setRenameSuffix(e.target.value)}
+                placeholder="Например:  ⚡"
+                className="liquid-input"
+              />
+            </label>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="liquid-field">
+              <span>Найти текст</span>
+              <input
+                type="text"
+                maxLength={48}
+                value={renameFind}
+                onChange={(e) => setRenameFind(e.target.value)}
+                placeholder="@old_tag"
+                className="liquid-input"
+              />
+            </label>
+            <label className="liquid-field">
+              <span>Заменить на</span>
+              <input
+                type="text"
+                maxLength={48}
+                value={renameReplace}
+                onChange={(e) => setRenameReplace(e.target.value)}
+                placeholder="(пусто — удалить)"
+                className="liquid-input"
+              />
+            </label>
+          </div>
+          <div className="glass small p-3 space-y-1.5">
+            <div className="liquid-dim text-[11px] font-semibold uppercase tracking-wide">
+              Предпросмотр ({servers.filter((s) => s.nodeMode === 'external').length} узлов)
+            </div>
+            {servers
+              .filter((s) => s.nodeMode === 'external')
+              .slice(0, 3)
+              .map((s) => (
+                <div key={s.id} className="truncate text-[12px]">
+                  <span className="liquid-dim">{s.name}</span>
+                  <span className="mx-1.5 text-[var(--accent)]">→</span>
+                  <span className="font-semibold">{previewRenamedName(s.name)}</span>
+                </div>
+              ))}
+          </div>
+          <div className="flex gap-2 pt-1">
+            <button
+              type="button"
+              disabled={renaming}
+              onClick={() => setRenameOpen(false)}
+              className="liquid-btn ghost block"
+            >
+              Отмена
+            </button>
+            <button type="submit" disabled={renaming} className="liquid-btn block">
+              {renaming ? 'Применяем…' : 'Переименовать'}
+            </button>
+          </div>
+        </form>
+      </Sheet>
+
+      <ConfirmModal
+        open={pruneOpen}
+        title="Удалить недоступные узлы?"
+        description={`Будут удалены все внешние узлы со статусом «недоступен» (${unreachableExternalCount} шт.). Управляемые VPS-серверы останутся нетронутыми.`}
+        confirmLabel="Удалить недоступные"
+        destructive
+        busy={pruning}
+        onCancel={() => !pruning && setPruneOpen(false)}
+        onConfirm={() => void handleConfirmPruneUnreachable()}
+      />
     </>
   );
 
@@ -1076,16 +1714,30 @@ export function ServersView({
           <h2 className="text-[24px] font-bold tracking-tight">
             {detailServer.name}{' '}
             <span className="liquid-dim font-mono text-[14px] font-normal">{detailServer.country}</span>
+            {detailServer.nodeMode === 'external' && (
+              <span className="liquid-chip on ml-2 align-middle text-[11px]">
+                внешний · {(detailServer.externalProtocol || 'node').toUpperCase()}
+              </span>
+            )}
           </h2>
-          <p className="liquid-muted mt-1 font-mono text-[13px]">
-            VLESS :{detailServer.port} · VMess{' '}
-            {detailServer.vmessEnabled ? `:${detailServer.vmessPort || 10086}` : 'выкл'} · Trojan{' '}
-            {detailServer.trojanEnabled ? `:${detailServer.trojanPort || 8444}` : 'выкл'} · SS-2022{' '}
-            {detailServer.ssEnabled ? `:${detailServer.ssPort}` : 'выкл'} · Hy2{' '}
-            {detailServer.hy2Enabled ? `:${detailServer.hy2Port}` : 'выкл'}
-          </p>
+          {detailServer.nodeMode === 'external' ? (
+            <p className="liquid-muted mt-1 font-mono text-[13px]">
+              {(detailServer.externalProtocol || 'node').toUpperCase()}
+              {detailServer.externalCipher ? ` (${detailServer.externalCipher})` : ''} · {detailServer.address}:{detailServer.port}
+            </p>
+          ) : (
+            <p className="liquid-muted mt-1 font-mono text-[13px]">
+              VLESS :{detailServer.port} · VMess{' '}
+              {detailServer.vmessEnabled ? `:${detailServer.vmessPort || 10086}` : 'выкл'} · Trojan{' '}
+              {detailServer.trojanEnabled ? `:${detailServer.trojanPort || 8444}` : 'выкл'} · SS{' '}
+              {detailServer.ssEnabled ? `:${detailServer.ssPort}` : 'выкл'} · Hy2{' '}
+              {detailServer.hy2Enabled ? `:${detailServer.hy2Port}` : 'выкл'}
+            </p>
+          )}
           <p className="liquid-dim mt-1 font-mono text-[12px]">
-            {detailServer.address} · SNI {detailServer.sni} · проверен {formatRelativeTime(detailServer.lastCheckedAt)}
+            {detailServer.nodeMode === 'external'
+              ? `Проверен ${formatRelativeTime(detailServer.lastCheckedAt)} · ссылка передаётся напрямую в подписку`
+              : `${detailServer.address} · SNI ${detailServer.sni} · проверен ${formatRelativeTime(detailServer.lastCheckedAt)}`}
           </p>
         </div>
 
@@ -1183,42 +1835,50 @@ export function ServersView({
           >
             Проверить сейчас
           </button>
-          <button
-            type="button"
-            disabled={busyId === `sync:${detailServer.id}`}
-            onClick={() => handleSync(detailServer)}
-            className="liquid-btn ghost sm"
-          >
-            Синхронизировать
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setSetupCopied(false);
-              setSetupTarget(detailServer);
-            }}
-            className="liquid-btn ghost sm"
-          >
-            Порты UFW
-          </button>
-          {detailServer.hy2Enabled && (
-            <button
-              type="button"
-              disabled={busyId === `hy2:${detailServer.id}`}
-              onClick={() => openHy2Yaml(detailServer)}
-              className="liquid-btn ghost sm"
-            >
-              Hy2 YAML
-            </button>
+          {detailServer.nodeMode !== 'external' && (
+            <>
+              <button
+                type="button"
+                disabled={busyId === `sync:${detailServer.id}`}
+                onClick={() => handleSync(detailServer)}
+                className="liquid-btn ghost sm"
+              >
+                Синхронизировать
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSetupCopied(false);
+                  setSetupTarget(detailServer);
+                }}
+                className="liquid-btn ghost sm"
+              >
+                Порты UFW
+              </button>
+              {detailServer.hy2Enabled && (
+                <button
+                  type="button"
+                  disabled={busyId === `hy2:${detailServer.id}`}
+                  onClick={() => openHy2Yaml(detailServer)}
+                  className="liquid-btn ghost sm"
+                >
+                  Hy2 YAML
+                </button>
+              )}
+            </>
           )}
           {isOwner && (
             <>
-              <button type="button" onClick={() => setRotateTarget(detailServer)} className="liquid-btn ghost sm">
-                Ключи Reality
-              </button>
-              <button type="button" onClick={() => openEdit(detailServer)} className="liquid-btn ghost sm">
-                Изменить
-              </button>
+              {detailServer.nodeMode !== 'external' && (
+                <>
+                  <button type="button" onClick={() => setRotateTarget(detailServer)} className="liquid-btn ghost sm">
+                    Ключи Reality
+                  </button>
+                  <button type="button" onClick={() => openEdit(detailServer)} className="liquid-btn ghost sm">
+                    Изменить
+                  </button>
+                </>
+              )}
               {!detailServer.isPrimary && (
                 <button type="button" onClick={() => setDeleteTarget(detailServer)} className="liquid-btn ghost sm">
                   Удалить
@@ -1240,30 +1900,197 @@ export function ServersView({
           <div className="liquid-muted">{servers.length} серв.</div>
           <h1 className="liquid-title">Серверы</h1>
         </div>
-        {isOwner && (
-          <button type="button" onClick={openCreate} className="liquid-btn sm">
-            <Plus className="h-4 w-4" />
-            Сервер
-          </button>
-        )}
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {allowSync && servers.length > 0 && (
+            <button
+              type="button"
+              disabled={bulkChecking}
+              onClick={() => void handleBulkHealthCheck()}
+              className="liquid-btn ghost sm"
+            >
+              <Activity className={`h-4 w-4 ${bulkChecking ? 'animate-pulse' : ''}`} />
+              {bulkChecking ? 'Проверка…' : 'Проверить все'}
+            </button>
+          )}
+          {allowImport && (
+            <button
+              type="button"
+              onClick={openSourcesSheet}
+              className="liquid-btn ghost sm"
+            >
+              <Globe className="h-4 w-4" />
+              Подписки URL
+            </button>
+          )}
+          {allowImport && unreachableExternalCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setPruneOpen(true)}
+              className="liquid-btn ghost sm text-rose-400"
+            >
+              <Trash2 className="h-4 w-4" />
+              Удалить мёртвые ({unreachableExternalCount})
+            </button>
+          )}
+          {allowImport && servers.some((s) => s.nodeMode === 'external') && (
+            <>
+              <button
+                type="button"
+                disabled={exportingUris}
+                onClick={() => void handleExportUris()}
+                className="liquid-btn ghost sm"
+              >
+                <Copy className="h-4 w-4" />
+                {exportingUris ? 'Экспорт…' : 'Копировать URI'}
+              </button>
+              <button
+                type="button"
+                disabled={exportingUris}
+                onClick={() => void handleDownloadUrisFile()}
+                className="liquid-btn ghost sm"
+              >
+                <Download className="h-4 w-4" />
+                TXT
+              </button>
+              <button
+                type="button"
+                onClick={() => setRenameOpen(true)}
+                className="liquid-btn ghost sm"
+              >
+                <PenLine className="h-4 w-4" />
+                Теги / имена
+              </button>
+            </>
+          )}
+          {allowImport && (
+            <button
+              type="button"
+              onClick={() => {
+                setImportError(null);
+                setImportResultErrors([]);
+                setImportOpen(true);
+              }}
+              className="liquid-btn ghost sm"
+            >
+              <Link2 className="h-4 w-4" />
+              Импорт URI
+            </button>
+          )}
+          {isOwner && (
+            <button type="button" onClick={openCreate} className="liquid-btn sm">
+              <Plus className="h-4 w-4" />
+              Сервер
+            </button>
+          )}
+        </div>
       </div>
+
+      {isOwner && onToggleHideUnreachable && servers.length > 0 && (
+        <div className="glass small flex items-center justify-between gap-3 px-4 py-3">
+          <div className="min-w-0">
+            <div className="text-[14px] font-semibold">Скрывать недоступные узлы в подписках</div>
+            <div className="liquid-muted text-[12px]">
+              Узлы со статусом «недоступен» после проверки автоматически исключаются из Happ, Clash и sing-box
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={hideUnreachableInSub}
+            aria-label="Скрывать недоступные узлы в подписках"
+            disabled={togglingHideDead}
+            className="liquid-switch shrink-0"
+            onClick={() => void handleToggleHideDead()}
+          />
+        </div>
+      )}
 
       {servers.length === 0 ? (
         <div className="glass p-6 text-center space-y-3">
           <div className="text-[17px] font-semibold">Серверов пока нет</div>
           <p className="liquid-muted mx-auto max-w-md text-[13px]">
-            Добавьте свой реальный VPS (IP или домен, порты VLESS Reality / SS-2022 / Hysteria2) — сразу после этого панель выдаст рабочую ссылку подписки и QR-код сервера.
+            Добавьте свой реальный VPS или импортируйте готовые ссылки (ss://, vless://, vmess://, trojan://, hy2://, tuic://, wireguard://, socks5://, http://) — панель сразу соберёт рабочую подписку для Happ.
           </p>
-          {isOwner && (
-            <button type="button" onClick={openCreate} className="liquid-btn sm">
-              <Plus className="h-4 w-4" />
-              Добавить сервер
-            </button>
-          )}
+          <div className="flex flex-wrap justify-center gap-2">
+            {allowImport && (
+              <button
+                type="button"
+                onClick={() => {
+                  setImportError(null);
+                  setImportResultErrors([]);
+                  setImportOpen(true);
+                }}
+                className="liquid-btn ghost sm"
+              >
+                <Link2 className="h-4 w-4" />
+                Импорт по ссылке
+              </button>
+            )}
+            {isOwner && (
+              <button type="button" onClick={openCreate} className="liquid-btn sm">
+                <Plus className="h-4 w-4" />
+                Добавить сервер
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div className="space-y-3.5">
-          {servers.map((srv) => {
+          {servers.length > 1 && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {([
+                  ['all', 'Все'],
+                  ['healthy', 'Живые'],
+                  ['unreachable', 'Недоступные'],
+                  ['external', 'Внешние'],
+                ] as const).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setServerFilter(key)}
+                    className={`liquid-chip cursor-pointer ${serverFilter === key ? 'on' : ''}`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => setSortByPing((v) => !v)}
+                className={`liquid-chip cursor-pointer ${sortByPing ? 'on' : ''}`}
+              >
+                {sortByPing ? 'По пингу ↑' : 'Сортировать по пингу'}
+              </button>
+            </div>
+          )}
+          {availableProtocols.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setProtocolFilter('all')}
+                className={`liquid-chip cursor-pointer ${protocolFilter === 'all' ? 'on' : ''}`}
+              >
+                Все протоколы
+              </button>
+              {availableProtocols.map((proto) => (
+                <button
+                  key={proto}
+                  type="button"
+                  onClick={() => setProtocolFilter(proto)}
+                  className={`liquid-chip cursor-pointer uppercase ${protocolFilter === proto ? 'on' : ''}`}
+                >
+                  {proto}
+                </button>
+              ))}
+            </div>
+          )}
+          {visibleServers.length === 0 ? (
+            <div className="glass small p-5 text-center text-[13px] liquid-muted">
+              Нет серверов по выбранному фильтру.
+            </div>
+          ) : (
+            visibleServers.map((srv) => {
           const usersPct =
             srv.maxUsers && srv.maxUsers > 0
               ? Math.min(100, ((srv.activeUserCount ?? 0) / srv.maxUsers) * 100)
@@ -1277,17 +2104,31 @@ export function ServersView({
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="truncate text-[18px] font-semibold">{srv.name}</span>
                     <span className="liquid-dim font-mono text-[12px]">{srv.country}</span>
                     {srv.isPrimary && <span className="liquid-chip on py-0.5 text-[11px]">основной</span>}
+                    {srv.nodeMode === 'external' && (
+                      <span className="liquid-chip on py-0.5 text-[11px]">
+                        {(srv.externalProtocol || 'uri').toUpperCase()}
+                      </span>
+                    )}
                   </div>
                   <div className="liquid-muted mt-0.5 text-[13px]">
-                    VLESS · Reality :{srv.port}
-                    {srv.vmessEnabled ? ` · VMess :${srv.vmessPort || 10086}` : ''}
-                    {srv.trojanEnabled ? ` · Trojan :${srv.trojanPort || 8444}` : ''}
-                    {srv.ssEnabled ? ` · SS-2022 :${srv.ssPort}` : ''}
-                    {srv.hy2Enabled ? ` · Hy2 :${srv.hy2Port}` : ''}
+                    {srv.nodeMode === 'external' ? (
+                      <>
+                        Внешний узел · {srv.address}:{srv.port}
+                        {srv.externalCipher ? ` · ${srv.externalCipher}` : ''}
+                      </>
+                    ) : (
+                      <>
+                        VLESS · Reality :{srv.port}
+                        {srv.vmessEnabled ? ` · VMess :${srv.vmessPort || 10086}` : ''}
+                        {srv.trojanEnabled ? ` · Trojan :${srv.trojanPort || 8444}` : ''}
+                        {srv.ssEnabled ? ` · SS :${srv.ssPort}` : ''}
+                        {srv.hy2Enabled ? ` · Hy2 :${srv.hy2Port}` : ''}
+                      </>
+                    )}
                   </div>
                   <div className="liquid-dim mt-1 text-[12px] tabular-nums">
                     {srv.cpuPercent !== null ? `CPU ${srv.cpuPercent.toFixed(0)}%` : 'CPU —'} ·{' '}
@@ -1359,7 +2200,8 @@ export function ServersView({
               </div>
             </div>
           );
-        })}
+        })
+          )}
         </div>
       )}
 

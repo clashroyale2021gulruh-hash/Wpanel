@@ -1,17 +1,17 @@
 {
   "schemaVersion": 4,
   "admin": {
-    "username": "admin",
-    "passwordHash": "685928dc8cb9505050065c19e275576925ab8ea1f2be870c43f00bcf6529b8de940df211a09ae7f61abc898d604c0f7b64f57b4c86833c91fe79e07c5c74f36b",
-    "passwordSalt": "f77beb780254f4ba46547bf849c211ba",
-    "updatedAt": "2026-12-20T08:10:55.491Z"
+    "username": "Emin",
+    "passwordHash": "bf15684fff49a865da91776891639d7071ce8324255e83f0a7f51ef682ccd4b0395281010a75c4d06c95c7b1dbdee423fc157f44fe5a2b92b77eb84d00c29343",
+    "passwordSalt": "4d77bce3975e8bf7740628c205b1c9cb",
+    "updatedAt": "2026-12-21T08:45:27.309Z"
   },
   "admins": [
     {
       "id": "adm-owner",
-      "username": "admin",
-      "passwordHash": "685928dc8cb9505050065c19e275576925ab8ea1f2be870c43f00bcf6529b8de940df211a09ae7f61abc898d604c0f7b64f57b4c86833c91fe79e07c5c74f36b",
-      "passwordSalt": "f77beb780254f4ba46547bf849c211ba",
+      "username": "Emin",
+      "passwordHash": "bf15684fff49a865da91776891639d7071ce8324255e83f0a7f51ef682ccd4b0395281010a75c4d06c95c7b1dbdee423fc157f44fe5a2b92b77eb84d00c29343",
+      "passwordSalt": "4d77bce3975e8bf7740628c205b1c9cb",
       "role": "owner",
       "enabled": true,
       "mustChangePassword": false,
@@ -21,12 +21,28 @@
       "allowedServerIds": [],
       "allowedProtocols": [
         "vless-reality",
+        "vmess",
+        "trojan",
         "shadowsocks",
-        "hysteria2"
+        "hysteria2",
+        "tuic",
+        "wireguard",
+        "socks",
+        "http"
       ],
       "createdAt": "2026-12-20T08:10:10.858Z",
-      "updatedAt": "2026-12-20T08:10:55.491Z",
-      "lastLoginAt": "2026-12-20T09:08:17.761Z"
+      "updatedAt": "2026-12-21T08:45:27.309Z",
+      "lastLoginAt": "2026-12-20T09:08:17.761Z",
+      "permissions": {
+        "canDeleteUsers": true,
+        "canResetTraffic": true,
+        "canManageSubscriptions": true,
+        "canSyncServers": true,
+        "canViewLogs": true,
+        "canViewAudit": true,
+        "canManageSquads": true,
+        "canImportNodes": true
+      }
     }
   ],
   "servers": [],

@@ -8,9 +8,10 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertCircle, Check, CheckCircle2, Copy, Link2, RefreshCw, Search } from 'lucide-react';
+import { AlertCircle, BarChart3, Check, CheckCircle2, Copy, Gift, Link2, RefreshCw, Search, Sparkles } from 'lucide-react';
 import { api } from '../api';
 import type { DashboardData, LinkDiagnosticReport, NavSection } from '../types';
+import { ChangelogV15Sheet } from './ChangelogV15Sheet';
 import { Sheet, Skeleton } from './ui';
 import {
   formatBytes,
@@ -82,12 +83,13 @@ export function DashboardView({
   onOpenServer,
   onOpenExpiringUsers,
 }: DashboardViewProps) {
-  const [usersTab, setUsersTab] = useState<'recent' | 'top'>('recent');
+  const [usersTab, setUsersTab] = useState<'recent' | 'top' | 'expiring'>('recent');
   const [diagOpen, setDiagOpen] = useState(false);
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagError, setDiagError] = useState<string | null>(null);
   const [diagReport, setDiagReport] = useState<LinkDiagnosticReport | null>(null);
   const [diagCopied, setDiagCopied] = useState<string | null>(null);
+  const [v15Open, setV15Open] = useState(false);
   const activeCount = useCountUp(data?.users.active ?? 0);
   const onlineCount = useCountUp(data?.users.onlineNow ?? 0);
   const healthyServers = useCountUp(data?.servers.healthy ?? 0);
@@ -163,6 +165,15 @@ export function DashboardView({
         <div className="flex items-center gap-2">
           <button
             type="button"
+            onClick={() => setV15Open(true)}
+            className="liquid-chip on"
+            title="Что нового в v1.5"
+          >
+            <Sparkles className="mr-1 inline h-3 w-3" />
+            v1.5
+          </button>
+          <button
+            type="button"
             onClick={onOpenSearch}
             className="liquid-btn ghost sm"
             aria-label="Поиск"
@@ -180,6 +191,41 @@ export function DashboardView({
           </button>
         </div>
       </div>
+
+      {/* v1.5 Quick launch row */}
+      <div className="flex gap-2 overflow-x-auto pb-0.5">
+        <button
+          type="button"
+          onClick={() => onNavigate('plans')}
+          className="liquid-chip whitespace-nowrap"
+        >
+          <Gift className="mr-1.5 inline h-3.5 w-3.5" />
+          Тарифы и промокоды
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigate('analytics')}
+          className="liquid-chip whitespace-nowrap"
+        >
+          <BarChart3 className="mr-1.5 inline h-3.5 w-3.5" />
+          Аналитика
+        </button>
+        <button
+          type="button"
+          onClick={() => setV15Open(true)}
+          className="liquid-chip on whitespace-nowrap"
+        >
+          <Sparkles className="mr-1.5 inline h-3.5 w-3.5" />
+          Что нового в v1.5
+        </button>
+      </div>
+
+      <ChangelogV15Sheet
+        open={v15Open}
+        onClose={() => setV15Open(false)}
+        onOpenPlans={() => onNavigate('plans')}
+        onOpenAnalytics={() => onNavigate('analytics')}
+      />
 
       {/* Hero traffic meter card */}
       <div className="glass p-[18px]">
@@ -490,6 +536,13 @@ export function DashboardView({
               >
                 Топ трафика
               </button>
+              <button
+                type="button"
+                onClick={() => setUsersTab('expiring')}
+                className={`liquid-chip ${usersTab === 'expiring' ? 'on' : ''}`}
+              >
+                Истекают{expiringSoonCount > 0 ? ` (${expiringSoonCount})` : ''}
+              </button>
             </div>
             <button type="button" onClick={() => onNavigate('users')} className="liquid-chip">
               Люди
@@ -499,14 +552,28 @@ export function DashboardView({
             const topUsers = [...recentUsers]
               .sort((a, b) => b.uploadBytes + b.downloadBytes - (a.uploadBytes + a.downloadBytes))
               .slice(0, 5);
+            const nowMs = Date.now();
+            const expiringUsers = [...recentUsers]
+              .filter((u) => {
+                if (!u.expiresAt) return false;
+                const endMs = Date.parse(`${u.expiresAt}T23:59:59Z`);
+                return Number.isFinite(endMs) && endMs >= nowMs && endMs - nowMs <= 7 * 86400 * 1000;
+              })
+              .sort((a, b) => Date.parse(`${a.expiresAt}T00:00:00Z`) - Date.parse(`${b.expiresAt}T00:00:00Z`))
+              .slice(0, 5);
             const maxBytes = Math.max(
               1,
               topUsers.length > 0 ? topUsers[0].uploadBytes + topUsers[0].downloadBytes : 1
             );
-            const list = usersTab === 'top' ? topUsers : recentUsers.slice(0, 5);
+            const list =
+              usersTab === 'top'
+                ? topUsers
+                : usersTab === 'expiring'
+                  ? expiringUsers
+                  : recentUsers.slice(0, 5);
             return list.length === 0 ? (
               <div className="liquid-muted py-5 text-center text-[13px]">
-                Клиентов пока нет.
+                {usersTab === 'expiring' ? 'Нет истекающих в ближайшие 7 дней.' : 'Клиентов пока нет.'}
               </div>
             ) : (
               <div className="liquid-list px-0">

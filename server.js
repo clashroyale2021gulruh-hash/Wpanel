@@ -1,8 +1,8 @@
 // server.ts
 import "dotenv/config";
-import crypto6 from "node:crypto";
+import crypto7 from "node:crypto";
 import fs6 from "node:fs";
-import os4 from "node:os";
+import os5 from "node:os";
 import path5 from "node:path";
 import express from "express";
 import QRCode from "qrcode";
@@ -11,6 +11,7 @@ import { z } from "zod";
 // server/store.ts
 import crypto3 from "node:crypto";
 import fs3 from "node:fs";
+import os3 from "node:os";
 import path2 from "node:path";
 
 // server/xrayCore.ts
@@ -176,7 +177,7 @@ function buildVlessLink(user, settings) {
   return `vless://${user.uuid}@${host}:${settings.port}?${params.toString()}#${fragment}`;
 }
 function buildVmessLink(params) {
-  const net2 = params.network === "tcp" ? "tcp" : "ws";
+  const net3 = params.network === "tcp" ? "tcp" : "ws";
   const payload = {
     v: "2",
     ps: params.tag.trim() || "vmess",
@@ -185,17 +186,42 @@ function buildVmessLink(params) {
     id: params.uuid,
     aid: "0",
     scy: params.security || "auto",
-    net: net2,
+    net: net3,
     type: "none",
     host: params.host?.trim() || params.sni?.trim() || "",
-    path: net2 === "ws" ? params.path?.trim() || "/vmess" : "",
+    path: net3 === "ws" ? params.path?.trim() || "/vmess" : "",
     tls: params.tls ? "tls" : "",
     sni: params.tls ? params.sni?.trim() || params.host?.trim() || "" : ""
   };
   return `vmess://${Buffer.from(JSON.stringify(payload), "utf8").toString("base64")}`;
 }
+var ALL_PROTOCOLS = ["vless-reality", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "wireguard", "socks", "http"];
+function defaultAdminPermissions(role) {
+  if (role === "owner") {
+    return {
+      canDeleteUsers: true,
+      canResetTraffic: true,
+      canManageSubscriptions: true,
+      canSyncServers: true,
+      canViewLogs: true,
+      canViewAudit: true,
+      canManageSquads: true,
+      canImportNodes: true
+    };
+  }
+  return {
+    canDeleteUsers: false,
+    canResetTraffic: true,
+    canManageSubscriptions: true,
+    canSyncServers: false,
+    canViewLogs: false,
+    canViewAudit: true,
+    canManageSquads: false,
+    canImportNodes: false
+  };
+}
 function generateShadowsocks2022Key(cipher = "2022-blake3-aes-256-gcm") {
-  const bytes = cipher === "2022-blake3-aes-128-gcm" ? 16 : 32;
+  const bytes = cipher === "2022-blake3-aes-128-gcm" || cipher === "aes-128-gcm" ? 16 : 32;
   return crypto.randomBytes(bytes).toString("base64");
 }
 function generateHysteriaPassword(byteLength = 18) {
@@ -326,29 +352,36 @@ function buildXrayConfig(users, settings, now = /* @__PURE__ */ new Date(), ssOp
       }
     }
   ];
-  if (ssOptions?.enabled && ssOptions.serverKey) {
-    const ssClients = eligibleUsers.filter((u) => Boolean(u.ssPassword)).map((u) => ({
-      password: u.ssPassword,
-      email: u.name,
-      level: 0
-    }));
-    inbounds.push({
-      tag: "shadowsocks-2022",
-      listen: "0.0.0.0",
-      port: ssOptions.port || 8388,
-      protocol: "shadowsocks",
-      settings: {
-        method: ssOptions.cipher || "2022-blake3-aes-256-gcm",
-        password: ssOptions.serverKey,
+  if (ssOptions?.enabled && ssOptions.port > 0) {
+    const cipher = ssOptions.cipher || "2022-blake3-aes-256-gcm";
+    const is2022 = cipher.startsWith("2022-");
+    if (is2022 ? Boolean(ssOptions.serverKey) : true) {
+      const ssClients = eligibleUsers.filter((u) => Boolean(u.ssPassword)).map((u) => ({
+        password: u.ssPassword,
+        email: u.name,
+        level: 0
+      }));
+      const inboundSettings = {
+        method: cipher,
         network: "tcp,udp",
         clients: ssClients
-      },
-      sniffing: {
-        enabled: true,
-        destOverride: ["http", "tls", "quic"],
-        routeOnly: true
+      };
+      if (is2022 && ssOptions.serverKey) {
+        inboundSettings.password = ssOptions.serverKey;
       }
-    });
+      inbounds.push({
+        tag: is2022 ? "shadowsocks-2022" : "shadowsocks",
+        listen: "0.0.0.0",
+        port: ssOptions.port || 8388,
+        protocol: "shadowsocks",
+        settings: inboundSettings,
+        sniffing: {
+          enabled: true,
+          destOverride: ["http", "tls", "quic"],
+          routeOnly: true
+        }
+      });
+    }
   }
   if (vmessOptions?.enabled && vmessOptions.port > 0) {
     const vmessClients = eligibleUsers.map((u) => ({
@@ -803,6 +836,912 @@ function redactSecrets(input) {
   return out;
 }
 
+// server/nodeUriParser.ts
+var VALID_HOST_RE = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?)$/;
+var COUNTRY_CODE_RE = /(?:^|[\s|()[\]{}.,:;/_-])([A-Z]{2})(?:$|[\s|()[\]{}.,:;/_-])/;
+function safeDecodeURIComponent(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+function decodeBase64Flexible(input) {
+  const cleaned = input.trim().replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  const padded = cleaned.length % 4 === 0 ? cleaned : cleaned + "=".repeat(4 - cleaned.length % 4);
+  return Buffer.from(padded, "base64").toString("utf8");
+}
+function isProbablyBase64(value) {
+  if (!value || value.length < 4) return false;
+  return /^[A-Za-z0-9+/=_-]+$/.test(value);
+}
+function encodeBase64Std(value) {
+  return Buffer.from(value, "utf8").toString("base64");
+}
+function encodeBase64Url(value) {
+  return Buffer.from(value, "utf8").toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+function extractCountryFromRemark(remark) {
+  if (!remark) return "UN";
+  const chars = Array.from(remark);
+  for (let i = 0; i < chars.length - 1; i++) {
+    const c1 = chars[i].codePointAt(0);
+    const c2 = chars[i + 1].codePointAt(0);
+    if (c1 !== void 0 && c2 !== void 0 && c1 >= 127462 && c1 <= 127487 && c2 >= 127462 && c2 <= 127487) {
+      const a = String.fromCharCode(65 + (c1 - 127462));
+      const b = String.fromCharCode(65 + (c2 - 127462));
+      return `${a}${b}`;
+    }
+  }
+  const lower = remark.toLowerCase();
+  const map = [
+    ["united states", "US"],
+    ["usa", "US"],
+    ["\u0441\u0448\u0430", "US"],
+    ["\u0430\u043C\u0435\u0440\u0438\u043A", "US"],
+    ["germany", "DE"],
+    ["\u0433\u0435\u0440\u043C\u0430\u043D", "DE"],
+    ["frankfurt", "DE"],
+    ["netherlands", "NL"],
+    ["\u043D\u0438\u0434\u0435\u0440\u043B\u0430\u043D\u0434", "NL"],
+    ["\u0433\u043E\u043B\u043B\u0430\u043D", "NL"],
+    ["amsterdam", "NL"],
+    ["finland", "FI"],
+    ["\u0444\u0438\u043D\u043B\u044F\u043D\u0434", "FI"],
+    ["helsinki", "FI"],
+    ["sweden", "SE"],
+    ["\u0448\u0432\u0435\u0446\u0438", "SE"],
+    ["stockholm", "SE"],
+    ["france", "FR"],
+    ["\u0444\u0440\u0430\u043D\u0446", "FR"],
+    ["paris", "FR"],
+    ["united kingdom", "GB"],
+    ["england", "GB"],
+    ["\u0432\u0435\u043B\u0438\u043A\u043E\u0431\u0440\u0438\u0442", "GB"],
+    ["london", "GB"],
+    ["poland", "PL"],
+    ["\u043F\u043E\u043B\u044C\u0448", "PL"],
+    ["warsaw", "PL"],
+    ["turkey", "TR"],
+    ["\u0442\u0443\u0440\u0446\u0438", "TR"],
+    ["istanbul", "TR"],
+    ["kazakhstan", "KZ"],
+    ["\u043A\u0430\u0437\u0430\u0445\u0441\u0442", "KZ"],
+    ["russia", "RU"],
+    ["\u0440\u043E\u0441\u0441\u0438", "RU"],
+    ["moscow", "RU"],
+    ["japan", "JP"],
+    ["\u044F\u043F\u043E\u043D", "JP"],
+    ["tokyo", "JP"],
+    ["singapore", "SG"],
+    ["\u0441\u0438\u043D\u0433\u0430\u043F\u0443\u0440", "SG"],
+    ["canada", "CA"],
+    ["\u043A\u0430\u043D\u0430\u0434", "CA"],
+    ["switzerland", "CH"],
+    ["\u0448\u0432\u0435\u0439\u0446\u0430\u0440", "CH"],
+    ["austria", "AT"],
+    ["\u0430\u0432\u0441\u0442\u0440\u0438", "AT"],
+    ["estonia", "EE"],
+    ["\u044D\u0441\u0442\u043E\u043D\u0438", "EE"],
+    ["latvia", "LV"],
+    ["\u043B\u0430\u0442\u0432\u0438", "LV"],
+    ["lithuania", "LT"],
+    ["\u043B\u0438\u0442\u0432", "LT"],
+    ["ukraine", "UA"],
+    ["\u0443\u043A\u0440\u0430\u0438\u043D", "UA"],
+    ["spain", "ES"],
+    ["\u0438\u0441\u043F\u0430\u043D", "ES"],
+    ["italy", "IT"],
+    ["\u0438\u0442\u0430\u043B", "IT"],
+    ["hong kong", "HK"],
+    ["\u0433\u043E\u043D\u043A\u043E\u043D\u0433", "HK"],
+    ["korea", "KR"],
+    ["\u043A\u043E\u0440\u0435", "KR"],
+    ["india", "IN"],
+    ["\u0438\u043D\u0434\u0438", "IN"],
+    ["brazil", "BR"],
+    ["\u0431\u0440\u0430\u0437\u0438\u043B", "BR"],
+    ["australia", "AU"],
+    ["\u0430\u0432\u0441\u0442\u0440\u0430\u043B", "AU"],
+    ["uae", "AE"],
+    ["dubai", "AE"],
+    ["\u043E\u0430\u044D", "AE"],
+    ["ireland", "IE"],
+    ["\u0438\u0440\u043B\u0430\u043D\u0434", "IE"],
+    ["norway", "NO"],
+    ["\u043D\u043E\u0440\u0432\u0435\u0433", "NO"],
+    ["denmark", "DK"],
+    ["\u0434\u0430\u043D\u0438", "DK"],
+    ["czech", "CZ"],
+    ["\u0447\u0435\u0445\u0438", "CZ"],
+    ["romania", "RO"],
+    ["\u0440\u0443\u043C\u044B\u043D", "RO"],
+    ["bulgaria", "BG"],
+    ["\u0431\u043E\u043B\u0433\u0430\u0440", "BG"],
+    ["moldova", "MD"],
+    ["\u043C\u043E\u043B\u0434\u043E\u0432", "MD"],
+    ["georgia", "GE"],
+    ["\u0433\u0440\u0443\u0437\u0438", "GE"],
+    ["armenia", "AM"],
+    ["\u0430\u0440\u043C\u0435\u043D\u0438", "AM"],
+    ["israel", "IL"],
+    ["\u0438\u0437\u0440\u0430\u0438\u043B", "IL"]
+  ];
+  for (const [needle, code] of map) {
+    if (lower.includes(needle)) return code;
+  }
+  const ignored = /* @__PURE__ */ new Set(["SS", "WS", "GR", "PC", "IP", "V2", "V4", "V5", "V6", "WG", "H2", "TX", "RX", "OK", "ON", "ID", "NO"]);
+  const match = remark.match(COUNTRY_CODE_RE);
+  if (match && match[1] && !ignored.has(match[1])) {
+    return match[1];
+  }
+  return "UN";
+}
+function splitFragment(input) {
+  const idx = input.indexOf("#");
+  if (idx === -1) return { body: input, fragment: "" };
+  return {
+    body: input.slice(0, idx),
+    fragment: safeDecodeURIComponent(input.slice(idx + 1)).trim()
+  };
+}
+function splitQuery(input) {
+  const idx = input.indexOf("?");
+  if (idx === -1) return { body: input, params: {} };
+  const params = {};
+  const qs = input.slice(idx + 1);
+  for (const part of qs.split("&")) {
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    if (eq === -1) {
+      params[safeDecodeURIComponent(part)] = "";
+    } else {
+      params[safeDecodeURIComponent(part.slice(0, eq))] = safeDecodeURIComponent(part.slice(eq + 1));
+    }
+  }
+  return { body: input.slice(0, idx), params };
+}
+function parseHostPort(hostPort, defaultPort) {
+  const trimmed = hostPort.trim().replace(/\/+$/, "");
+  if (!trimmed) return null;
+  let host = "";
+  let portStr = "";
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx === -1) return null;
+    host = trimmed.slice(1, closeIdx);
+    const rest = trimmed.slice(closeIdx + 1);
+    if (rest.startsWith(":")) {
+      portStr = rest.slice(1);
+    } else if (rest.length > 0) {
+      return null;
+    }
+  } else {
+    const lastColon = trimmed.lastIndexOf(":");
+    if (lastColon === -1) {
+      host = trimmed;
+    } else {
+      host = trimmed.slice(0, lastColon);
+      portStr = trimmed.slice(lastColon + 1);
+    }
+  }
+  host = host.trim();
+  if (!host || !VALID_HOST_RE.test(host) && !host.includes(":")) return null;
+  let port = defaultPort ?? 0;
+  if (portStr) {
+    if (!/^\d+$/.test(portStr)) return null;
+    port = Number(portStr);
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port };
+}
+function formatHostForUri2(host) {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+}
+var KNOWN_SS_CIPHERS = /* @__PURE__ */ new Set([
+  "aes-128-gcm",
+  "aes-192-gcm",
+  "aes-256-gcm",
+  "chacha20-ietf-poly1305",
+  "chacha20-poly1305",
+  "xchacha20-ietf-poly1305",
+  "2022-blake3-aes-128-gcm",
+  "2022-blake3-aes-256-gcm",
+  "2022-blake3-chacha20-poly1305",
+  "aes-128-cfb",
+  "aes-192-cfb",
+  "aes-256-cfb",
+  "aes-128-ctr",
+  "aes-192-ctr",
+  "aes-256-ctr",
+  "rc4-md5",
+  "none"
+]);
+function normalizeSsCipher(cipher) {
+  const c = cipher.trim().toLowerCase();
+  if (c === "chacha20-poly1305") return "chacha20-ietf-poly1305";
+  return c;
+}
+function parseShadowsocksUri(raw) {
+  const { body: withoutHash, fragment } = splitFragment(raw.slice("ss://".length));
+  const { body, params } = splitQuery(withoutHash);
+  let userinfo = "";
+  let hostPort = "";
+  const atIdx = body.lastIndexOf("@");
+  if (atIdx !== -1) {
+    userinfo = body.slice(0, atIdx);
+    hostPort = body.slice(atIdx + 1);
+  } else {
+    if (!isProbablyBase64(body)) {
+      return { error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u0430\u044F \u0441\u0441\u044B\u043B\u043A\u0430 ss://: \u043E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442 @host:port" };
+    }
+    const decoded = decodeBase64Flexible(body);
+    const decodedAt = decoded.lastIndexOf("@");
+    if (decodedAt === -1) {
+      return { error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u0430\u044F \u0441\u0441\u044B\u043B\u043A\u0430 ss:// (legacy base64)" };
+    }
+    userinfo = decoded.slice(0, decodedAt);
+    hostPort = decoded.slice(decodedAt + 1);
+  }
+  const cleanHostPort = hostPort.replace(/\/+$/, "");
+  const hp = parseHostPort(cleanHostPort);
+  if (!hp) {
+    return { error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u0430\u0434\u0440\u0435\u0441 \u0438\u043B\u0438 \u043F\u043E\u0440\u0442 \u0432 \u0441\u0441\u044B\u043B\u043A\u0435 ss://" };
+  }
+  let cipher = "";
+  let password = "";
+  const rawUserinfo = safeDecodeURIComponent(userinfo);
+  const directColon = rawUserinfo.indexOf(":");
+  if (directColon !== -1 && KNOWN_SS_CIPHERS.has(rawUserinfo.slice(0, directColon).trim().toLowerCase())) {
+    cipher = rawUserinfo.slice(0, directColon).trim().toLowerCase();
+    password = rawUserinfo.slice(directColon + 1);
+  } else if (isProbablyBase64(userinfo)) {
+    const decodedUser = decodeBase64Flexible(userinfo);
+    const decodedColon = decodedUser.indexOf(":");
+    if (decodedColon !== -1) {
+      cipher = decodedUser.slice(0, decodedColon).trim().toLowerCase();
+      password = decodedUser.slice(decodedColon + 1);
+    }
+  }
+  if (!cipher && directColon !== -1) {
+    cipher = rawUserinfo.slice(0, directColon).trim().toLowerCase();
+    password = rawUserinfo.slice(directColon + 1);
+  }
+  if (!cipher || !password) {
+    return { error: "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0438\u0437\u0432\u043B\u0435\u0447\u044C \u0448\u0438\u0444\u0440 \u0438 \u043F\u0430\u0440\u043E\u043B\u044C \u0438\u0437 \u0441\u0441\u044B\u043B\u043A\u0438 ss://" };
+  }
+  const name = fragment || `SS ${hp.host}:${hp.port}`;
+  const countryCode = extractCountryFromRemark(name);
+  return {
+    raw,
+    scheme: "ss",
+    protocol: "shadowsocks",
+    name,
+    countryCode,
+    host: hp.host,
+    port: hp.port,
+    cipher,
+    password,
+    plugin: params.plugin || void 0,
+    params: Object.keys(params).length ? params : void 0
+  };
+}
+function parseVlessUri(raw) {
+  const { body: withoutHash, fragment } = splitFragment(raw.slice("vless://".length));
+  const { body, params } = splitQuery(withoutHash);
+  const atIdx = body.lastIndexOf("@");
+  if (atIdx === -1) return { error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u0430\u044F \u0441\u0441\u044B\u043B\u043A\u0430 vless://: \u043E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442 @host:port" };
+  const uuid = safeDecodeURIComponent(body.slice(0, atIdx)).trim();
+  const hp = parseHostPort(body.slice(atIdx + 1));
+  if (!uuid) return { error: "\u041E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442 UUID \u0432 \u0441\u0441\u044B\u043B\u043A\u0435 vless://" };
+  if (!hp) return { error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u0430\u0434\u0440\u0435\u0441 \u0438\u043B\u0438 \u043F\u043E\u0440\u0442 \u0432 \u0441\u0441\u044B\u043B\u043A\u0435 vless://" };
+  const security = (params.security || "none").toLowerCase();
+  const network = (params.type || "tcp").toLowerCase();
+  const name = fragment || `VLESS ${hp.host}:${hp.port}`;
+  return {
+    raw,
+    scheme: "vless",
+    protocol: "vless-reality",
+    name,
+    countryCode: extractCountryFromRemark(name),
+    host: hp.host,
+    port: hp.port,
+    uuid,
+    security,
+    network,
+    sni: params.sni || params.servername || void 0,
+    hostHeader: params.host || void 0,
+    path: params.path || void 0,
+    serviceName: params.serviceName || void 0,
+    publicKey: params.pbk || void 0,
+    shortId: params.sid || void 0,
+    fingerprint: params.fp || void 0,
+    flow: params.flow || void 0,
+    alpn: params.alpn || void 0,
+    allowInsecure: params.allowInsecure === "1" || params.allowInsecure === "true" || params.insecure === "1",
+    params: Object.keys(params).length ? params : void 0
+  };
+}
+function parseVmessUri(raw) {
+  const b64 = raw.slice("vmess://".length).trim();
+  if (!b64) return { error: "\u041F\u0443\u0441\u0442\u0430\u044F \u0441\u0441\u044B\u043B\u043A\u0430 vmess://" };
+  let obj;
+  try {
+    obj = JSON.parse(decodeBase64Flexible(b64));
+  } catch {
+    return { error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 JSON \u0432 \u0441\u0441\u044B\u043B\u043A\u0435 vmess://" };
+  }
+  const host = String(obj.add || "").trim();
+  const port = Number(obj.port);
+  const uuid = String(obj.id || "").trim();
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || !uuid) {
+    return { error: "\u0412 \u0441\u0441\u044B\u043B\u043A\u0435 vmess:// \u043E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u044E\u0442 \u043E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u044B\u0435 \u043F\u043E\u043B\u044F add/port/id" };
+  }
+  const name = String(obj.ps || `VMess ${host}:${port}`).trim();
+  const tls = String(obj.tls || "").toLowerCase() === "tls";
+  return {
+    raw,
+    scheme: "vmess",
+    protocol: "vmess",
+    name,
+    countryCode: extractCountryFromRemark(name),
+    host,
+    port,
+    uuid,
+    cipher: String(obj.scy || "auto"),
+    aid: Number(obj.aid || 0) || 0,
+    network: String(obj.net || "tcp").toLowerCase(),
+    tls,
+    security: tls ? "tls" : "none",
+    sni: String(obj.sni || "") || void 0,
+    hostHeader: String(obj.host || "") || void 0,
+    path: String(obj.path || "") || void 0,
+    fingerprint: String(obj.fp || "") || void 0,
+    alpn: String(obj.alpn || "") || void 0,
+    vmessJson: obj
+  };
+}
+function parseTrojanUri(raw) {
+  const { body: withoutHash, fragment } = splitFragment(raw.slice("trojan://".length));
+  const { body, params } = splitQuery(withoutHash);
+  const atIdx = body.lastIndexOf("@");
+  if (atIdx === -1) return { error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u0430\u044F \u0441\u0441\u044B\u043B\u043A\u0430 trojan://" };
+  const password = safeDecodeURIComponent(body.slice(0, atIdx));
+  const hp = parseHostPort(body.slice(atIdx + 1), 443);
+  if (!password || !hp) return { error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u043F\u0430\u0440\u043E\u043B\u044C, \u0430\u0434\u0440\u0435\u0441 \u0438\u043B\u0438 \u043F\u043E\u0440\u0442 \u0432 \u0441\u0441\u044B\u043B\u043A\u0435 trojan://" };
+  const name = fragment || `Trojan ${hp.host}:${hp.port}`;
+  return {
+    raw,
+    scheme: "trojan",
+    protocol: "trojan",
+    name,
+    countryCode: extractCountryFromRemark(name),
+    host: hp.host,
+    port: hp.port,
+    password,
+    security: (params.security || "tls").toLowerCase(),
+    network: (params.type || "tcp").toLowerCase(),
+    sni: params.sni || params.peer || hp.host,
+    hostHeader: params.host || void 0,
+    path: params.path || void 0,
+    serviceName: params.serviceName || void 0,
+    fingerprint: params.fp || void 0,
+    alpn: params.alpn || void 0,
+    allowInsecure: params.allowInsecure === "1" || params.allowInsecure === "true" || params.insecure === "1",
+    params: Object.keys(params).length ? params : void 0
+  };
+}
+function parseHysteria2Uri(raw, schemePrefix) {
+  const { body: withoutHash, fragment } = splitFragment(raw.slice(schemePrefix.length));
+  const { body, params } = splitQuery(withoutHash);
+  const atIdx = body.lastIndexOf("@");
+  if (atIdx === -1) return { error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u0430\u044F \u0441\u0441\u044B\u043B\u043A\u0430 hysteria2://" };
+  const password = safeDecodeURIComponent(body.slice(0, atIdx));
+  const hp = parseHostPort(body.slice(atIdx + 1), 443);
+  if (!password || !hp) return { error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u043F\u0430\u0440\u043E\u043B\u044C, \u0430\u0434\u0440\u0435\u0441 \u0438\u043B\u0438 \u043F\u043E\u0440\u0442 \u0432 \u0441\u0441\u044B\u043B\u043A\u0435 hysteria2://" };
+  const name = fragment || `Hysteria2 ${hp.host}:${hp.port}`;
+  return {
+    raw,
+    scheme: "hysteria2",
+    protocol: "hysteria2",
+    name,
+    countryCode: extractCountryFromRemark(name),
+    host: hp.host,
+    port: hp.port,
+    password,
+    sni: params.sni || hp.host,
+    alpn: params.alpn || void 0,
+    obfs: params.obfs || void 0,
+    obfsPassword: params["obfs-password"] || void 0,
+    allowInsecure: params.insecure === "1" || params.insecure === "true" || params.allowInsecure === "1",
+    params: Object.keys(params).length ? params : void 0
+  };
+}
+function parseTuicUri(raw) {
+  const { body: withoutHash, fragment } = splitFragment(raw.slice("tuic://".length));
+  const { body, params } = splitQuery(withoutHash);
+  const atIdx = body.lastIndexOf("@");
+  if (atIdx === -1) return { error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u0430\u044F \u0441\u0441\u044B\u043B\u043A\u0430 tuic://" };
+  const auth = safeDecodeURIComponent(body.slice(0, atIdx));
+  const colonIdx = auth.indexOf(":");
+  const uuid = (colonIdx === -1 ? auth : auth.slice(0, colonIdx)).trim();
+  const password = colonIdx === -1 ? "" : auth.slice(colonIdx + 1);
+  const hp = parseHostPort(body.slice(atIdx + 1), 443);
+  if (!uuid || !hp) return { error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 UUID, \u0430\u0434\u0440\u0435\u0441 \u0438\u043B\u0438 \u043F\u043E\u0440\u0442 \u0432 \u0441\u0441\u044B\u043B\u043A\u0435 tuic://" };
+  const name = fragment || `TUIC ${hp.host}:${hp.port}`;
+  return {
+    raw,
+    scheme: "tuic",
+    protocol: "tuic",
+    name,
+    countryCode: extractCountryFromRemark(name),
+    host: hp.host,
+    port: hp.port,
+    uuid,
+    password,
+    sni: params.sni || hp.host,
+    alpn: params.alpn || "h3",
+    congestionControl: params.congestion_control || "bbr",
+    udpRelayMode: params.udp_relay_mode || "native",
+    allowInsecure: params.allow_insecure === "1" || params.allowInsecure === "1" || params.insecure === "1",
+    params: Object.keys(params).length ? params : void 0
+  };
+}
+function parseWireguardUri(raw, prefix) {
+  const { body: withoutHash, fragment } = splitFragment(raw.slice(prefix.length));
+  const { body, params } = splitQuery(withoutHash);
+  const atIdx = body.lastIndexOf("@");
+  if (atIdx === -1) return { error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u0430\u044F \u0441\u0441\u044B\u043B\u043A\u0430 wireguard://" };
+  const privateKey = safeDecodeURIComponent(body.slice(0, atIdx)).trim();
+  const hp = parseHostPort(body.slice(atIdx + 1), 51820);
+  if (!privateKey || !hp) return { error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u043A\u043B\u044E\u0447, \u0430\u0434\u0440\u0435\u0441 \u0438\u043B\u0438 \u043F\u043E\u0440\u0442 \u0432 \u0441\u0441\u044B\u043B\u043A\u0435 wireguard://" };
+  const name = fragment || `WireGuard ${hp.host}:${hp.port}`;
+  return {
+    raw,
+    scheme: "wireguard",
+    protocol: "wireguard",
+    name,
+    countryCode: extractCountryFromRemark(name),
+    host: hp.host,
+    port: hp.port,
+    password: privateKey,
+    publicKey: params.publickey || params.publicKey || void 0,
+    presharedKey: params.presharedkey || params.presharedKey || void 0,
+    address: params.address || "10.66.66.2/32",
+    dns: params.dns || "1.1.1.1",
+    mtu: params.mtu ? Number(params.mtu) || 1280 : 1280,
+    reserved: params.reserved || void 0,
+    params: Object.keys(params).length ? params : void 0
+  };
+}
+function parseProxyUri(raw, scheme, prefix, defaultPort, tls) {
+  const { body: withoutHash, fragment } = splitFragment(raw.slice(prefix.length));
+  const { body, params } = splitQuery(withoutHash);
+  let username = "";
+  let password = "";
+  let hostPort = body;
+  const atIdx = body.lastIndexOf("@");
+  if (atIdx !== -1) {
+    const authRaw = body.slice(0, atIdx);
+    hostPort = body.slice(atIdx + 1);
+    const decodedAuth = safeDecodeURIComponent(authRaw);
+    if (decodedAuth.includes(":")) {
+      const ci = decodedAuth.indexOf(":");
+      username = decodedAuth.slice(0, ci);
+      password = decodedAuth.slice(ci + 1);
+    } else if (isProbablyBase64(authRaw)) {
+      const b64Auth = decodeBase64Flexible(authRaw);
+      const ci = b64Auth.indexOf(":");
+      if (ci !== -1) {
+        username = b64Auth.slice(0, ci);
+        password = b64Auth.slice(ci + 1);
+      } else {
+        username = decodedAuth;
+      }
+    } else {
+      username = decodedAuth;
+    }
+  }
+  const hp = parseHostPort(hostPort, defaultPort);
+  if (!hp) return { error: `\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u0430\u0434\u0440\u0435\u0441 \u0438\u043B\u0438 \u043F\u043E\u0440\u0442 \u0432 \u0441\u0441\u044B\u043B\u043A\u0435 ${prefix}` };
+  const label = scheme === "socks" ? "SOCKS5" : tls ? "HTTPS" : "HTTP";
+  const name = fragment || `${label} ${hp.host}:${hp.port}`;
+  return {
+    raw,
+    scheme,
+    protocol: scheme,
+    name,
+    countryCode: extractCountryFromRemark(name),
+    host: hp.host,
+    port: hp.port,
+    username: username || void 0,
+    password: password || void 0,
+    tls,
+    security: tls ? "tls" : "none",
+    params: Object.keys(params).length ? params : void 0
+  };
+}
+function parseNodeUri(input) {
+  const raw = input.trim();
+  if (!raw) return { error: "\u041F\u0443\u0441\u0442\u0430\u044F \u0441\u0442\u0440\u043E\u043A\u0430" };
+  const lower = raw.toLowerCase();
+  if (lower.startsWith("javascript:") || lower.startsWith("data:") || lower.startsWith("file:")) {
+    return { error: "\u041D\u0435\u0434\u043E\u043F\u0443\u0441\u0442\u0438\u043C\u0430\u044F \u0441\u0445\u0435\u043C\u0430 \u0441\u0441\u044B\u043B\u043A\u0438" };
+  }
+  if (lower.startsWith("ss://")) return parseShadowsocksUri(raw);
+  if (lower.startsWith("vless://")) return parseVlessUri(raw);
+  if (lower.startsWith("vmess://")) return parseVmessUri(raw);
+  if (lower.startsWith("trojan://")) return parseTrojanUri(raw);
+  if (lower.startsWith("hysteria2://")) return parseHysteria2Uri(raw, "hysteria2://");
+  if (lower.startsWith("hy2://")) return parseHysteria2Uri(raw, "hy2://");
+  if (lower.startsWith("tuic://")) return parseTuicUri(raw);
+  if (lower.startsWith("wireguard://")) return parseWireguardUri(raw, "wireguard://");
+  if (lower.startsWith("wg://")) return parseWireguardUri(raw, "wg://");
+  if (lower.startsWith("socks5://")) return parseProxyUri(raw, "socks", "socks5://", 1080, false);
+  if (lower.startsWith("socks://")) return parseProxyUri(raw, "socks", "socks://", 1080, false);
+  if (lower.startsWith("https://")) return parseProxyUri(raw, "http", "https://", 443, true);
+  if (lower.startsWith("http://")) return parseProxyUri(raw, "http", "http://", 8080, false);
+  return {
+    error: "\u041D\u0435\u043F\u043E\u0434\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u0435\u043C\u044B\u0439 \u043F\u0440\u043E\u0442\u043E\u043A\u043E\u043B. \u041F\u043E\u0434\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u044E\u0442\u0441\u044F: ss://, vless://, vmess://, trojan://, hysteria2://, hy2://, tuic://, wireguard://, socks5://, http://, https://"
+  };
+}
+function parseManyNodeUris(text) {
+  const parsed = [];
+  const errors = [];
+  const lines = String(text || "").split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) continue;
+    const result = parseNodeUri(trimmed);
+    if ("error" in result) {
+      errors.push({ line: i + 1, input: trimmed.slice(0, 80), error: result.error });
+    } else {
+      parsed.push(result);
+    }
+  }
+  return { parsed, errors };
+}
+function formatExternalNodeUri(node, tagOverride) {
+  const tag = (tagOverride || node.name || `${node.protocol} ${node.host}:${node.port}`).trim();
+  const encTag = encodeURIComponent(tag);
+  if (node.scheme === "ss") {
+    const cipher = node.cipher || "aes-256-gcm";
+    const password = node.password || "";
+    const userinfo = encodeBase64Url(`${cipher}:${password}`);
+    const query = node.plugin ? `/?plugin=${encodeURIComponent(node.plugin)}` : "";
+    return `ss://${userinfo}@${formatHostForUri2(node.host)}:${node.port}${query}#${encTag}`;
+  }
+  if (node.scheme === "vmess") {
+    const base2 = node.vmessJson ? { ...node.vmessJson, ps: tag } : {
+      v: "2",
+      ps: tag,
+      add: node.host,
+      port: String(node.port),
+      id: node.uuid || "",
+      aid: String(node.aid || 0),
+      scy: node.cipher || "auto",
+      net: node.network || "tcp",
+      type: "none",
+      host: node.hostHeader || "",
+      path: node.path || "",
+      tls: node.tls ? "tls" : "",
+      sni: node.sni || ""
+    };
+    return `vmess://${encodeBase64Std(JSON.stringify(base2))}`;
+  }
+  const hashIdx = node.raw.indexOf("#");
+  const base = hashIdx === -1 ? node.raw : node.raw.slice(0, hashIdx);
+  return `${base}#${encTag}`;
+}
+function parsedNodeToClashProxy(node, nameOverride) {
+  const name = (nameOverride || node.name || `${node.protocol}-${node.host}`).trim();
+  if (node.scheme === "ss") {
+    const proxy2 = {
+      name,
+      type: "ss",
+      server: node.host,
+      port: node.port,
+      cipher: normalizeSsCipher(node.cipher || "aes-256-gcm"),
+      password: node.password || "",
+      udp: true
+    };
+    return proxy2;
+  }
+  if (node.scheme === "vless") {
+    const proxy2 = {
+      name,
+      type: "vless",
+      server: node.host,
+      port: node.port,
+      uuid: node.uuid || "",
+      udp: true,
+      tls: node.security === "tls" || node.security === "reality",
+      network: node.network || "tcp"
+    };
+    if (node.flow) proxy2.flow = node.flow;
+    if (node.sni) proxy2.servername = node.sni;
+    if (node.fingerprint) proxy2["client-fingerprint"] = node.fingerprint;
+    if (node.allowInsecure) proxy2["skip-cert-verify"] = true;
+    if (node.security === "reality" && node.publicKey) {
+      proxy2["reality-opts"] = {
+        "public-key": node.publicKey,
+        "short-id": node.shortId || ""
+      };
+    }
+    if (node.network === "ws") {
+      proxy2["ws-opts"] = {
+        path: node.path || "/",
+        ...node.hostHeader ? { headers: { Host: node.hostHeader } } : {}
+      };
+    }
+    if (node.network === "grpc" && node.serviceName) {
+      proxy2["grpc-opts"] = { "grpc-service-name": node.serviceName };
+    }
+    return proxy2;
+  }
+  if (node.scheme === "vmess") {
+    const proxy2 = {
+      name,
+      type: "vmess",
+      server: node.host,
+      port: node.port,
+      uuid: node.uuid || "",
+      alterId: node.aid || 0,
+      cipher: node.cipher || "auto",
+      udp: true,
+      tls: Boolean(node.tls),
+      network: node.network || "tcp"
+    };
+    if (node.sni) proxy2.servername = node.sni;
+    if (node.network === "ws") {
+      proxy2["ws-opts"] = {
+        path: node.path || "/",
+        ...node.hostHeader ? { headers: { Host: node.hostHeader } } : {}
+      };
+    }
+    return proxy2;
+  }
+  if (node.scheme === "trojan") {
+    const proxy2 = {
+      name,
+      type: "trojan",
+      server: node.host,
+      port: node.port,
+      password: node.password || "",
+      sni: node.sni || node.host,
+      udp: true,
+      "skip-cert-verify": Boolean(node.allowInsecure)
+    };
+    if (node.network && node.network !== "tcp") proxy2.network = node.network;
+    if (node.alpn) proxy2.alpn = node.alpn.split(",").map((s) => s.trim()).filter(Boolean);
+    return proxy2;
+  }
+  if (node.scheme === "hysteria2") {
+    const proxy2 = {
+      name,
+      type: "hysteria2",
+      server: node.host,
+      port: node.port,
+      password: node.password || "",
+      sni: node.sni || node.host,
+      "skip-cert-verify": Boolean(node.allowInsecure)
+    };
+    if (node.obfs) proxy2.obfs = node.obfs;
+    if (node.obfsPassword) proxy2["obfs-password"] = node.obfsPassword;
+    return proxy2;
+  }
+  if (node.scheme === "tuic") {
+    return {
+      name,
+      type: "tuic",
+      server: node.host,
+      port: node.port,
+      uuid: node.uuid || "",
+      password: node.password || "",
+      sni: node.sni || node.host,
+      "congestion-controller": node.congestionControl || "bbr",
+      "udp-relay-mode": node.udpRelayMode || "native",
+      "skip-cert-verify": Boolean(node.allowInsecure),
+      alpn: (node.alpn || "h3").split(",").map((s) => s.trim()).filter(Boolean)
+    };
+  }
+  if (node.scheme === "wireguard") {
+    const addr = (node.address || "10.66.66.2/32").split(",")[0].trim();
+    const proxy2 = {
+      name,
+      type: "wireguard",
+      server: node.host,
+      port: node.port,
+      ip: addr.split("/")[0],
+      "private-key": node.password || "",
+      "public-key": node.publicKey || "",
+      udp: true,
+      mtu: node.mtu || 1280
+    };
+    if (node.presharedKey) proxy2["preshared-key"] = node.presharedKey;
+    return proxy2;
+  }
+  if (node.scheme === "socks") {
+    const proxy2 = {
+      name,
+      type: "socks5",
+      server: node.host,
+      port: node.port,
+      udp: true
+    };
+    if (node.username) proxy2.username = node.username;
+    if (node.password) proxy2.password = node.password;
+    return proxy2;
+  }
+  const proxy = {
+    name,
+    type: "http",
+    server: node.host,
+    port: node.port,
+    tls: Boolean(node.tls)
+  };
+  if (node.username) proxy.username = node.username;
+  if (node.password) proxy.password = node.password;
+  return proxy;
+}
+function parsedNodeToSingboxOutbound(node, tagOverride) {
+  const tag = (tagOverride || node.name || `${node.protocol}-${node.host}`).trim();
+  if (node.scheme === "ss") {
+    return {
+      type: "shadowsocks",
+      tag,
+      server: node.host,
+      server_port: node.port,
+      method: normalizeSsCipher(node.cipher || "aes-256-gcm"),
+      password: node.password || ""
+    };
+  }
+  if (node.scheme === "vless") {
+    const out2 = {
+      type: "vless",
+      tag,
+      server: node.host,
+      server_port: node.port,
+      uuid: node.uuid || ""
+    };
+    if (node.flow) out2.flow = node.flow;
+    if (node.security === "tls" || node.security === "reality") {
+      const tls = {
+        enabled: true,
+        server_name: node.sni || node.host,
+        insecure: Boolean(node.allowInsecure)
+      };
+      if (node.fingerprint) tls.utls = { enabled: true, fingerprint: node.fingerprint };
+      if (node.security === "reality" && node.publicKey) {
+        tls.reality = {
+          enabled: true,
+          public_key: node.publicKey,
+          short_id: node.shortId || ""
+        };
+      }
+      out2.tls = tls;
+    }
+    if (node.network === "ws") {
+      out2.transport = {
+        type: "ws",
+        path: node.path || "/",
+        ...node.hostHeader ? { headers: { Host: node.hostHeader } } : {}
+      };
+    } else if (node.network === "grpc" && node.serviceName) {
+      out2.transport = { type: "grpc", service_name: node.serviceName };
+    }
+    return out2;
+  }
+  if (node.scheme === "vmess") {
+    const out2 = {
+      type: "vmess",
+      tag,
+      server: node.host,
+      server_port: node.port,
+      uuid: node.uuid || "",
+      security: node.cipher || "auto",
+      alter_id: node.aid || 0
+    };
+    if (node.tls) {
+      out2.tls = { enabled: true, server_name: node.sni || node.host };
+    }
+    if (node.network === "ws") {
+      out2.transport = {
+        type: "ws",
+        path: node.path || "/",
+        ...node.hostHeader ? { headers: { Host: node.hostHeader } } : {}
+      };
+    }
+    return out2;
+  }
+  if (node.scheme === "trojan") {
+    return {
+      type: "trojan",
+      tag,
+      server: node.host,
+      server_port: node.port,
+      password: node.password || "",
+      tls: {
+        enabled: true,
+        server_name: node.sni || node.host,
+        insecure: Boolean(node.allowInsecure)
+      }
+    };
+  }
+  if (node.scheme === "hysteria2") {
+    const out2 = {
+      type: "hysteria2",
+      tag,
+      server: node.host,
+      server_port: node.port,
+      password: node.password || "",
+      tls: {
+        enabled: true,
+        server_name: node.sni || node.host,
+        insecure: Boolean(node.allowInsecure)
+      }
+    };
+    if (node.obfs) {
+      out2.obfs = { type: node.obfs, password: node.obfsPassword || "" };
+    }
+    return out2;
+  }
+  if (node.scheme === "tuic") {
+    return {
+      type: "tuic",
+      tag,
+      server: node.host,
+      server_port: node.port,
+      uuid: node.uuid || "",
+      password: node.password || "",
+      congestion_control: node.congestionControl || "bbr",
+      udp_relay_mode: node.udpRelayMode || "native",
+      tls: {
+        enabled: true,
+        server_name: node.sni || node.host,
+        insecure: Boolean(node.allowInsecure),
+        alpn: (node.alpn || "h3").split(",").map((s) => s.trim()).filter(Boolean)
+      }
+    };
+  }
+  if (node.scheme === "wireguard") {
+    const out2 = {
+      type: "wireguard",
+      tag,
+      server: node.host,
+      server_port: node.port,
+      local_address: (node.address || "10.66.66.2/32").split(",").map((s) => s.trim()).filter(Boolean),
+      private_key: node.password || "",
+      peer_public_key: node.publicKey || "",
+      mtu: node.mtu || 1280
+    };
+    if (node.presharedKey) out2.pre_shared_key = node.presharedKey;
+    return out2;
+  }
+  if (node.scheme === "socks") {
+    const out2 = {
+      type: "socks",
+      tag,
+      server: node.host,
+      server_port: node.port,
+      version: "5"
+    };
+    if (node.username) out2.username = node.username;
+    if (node.password) out2.password = node.password;
+    return out2;
+  }
+  const out = {
+    type: "http",
+    tag,
+    server: node.host,
+    server_port: node.port
+  };
+  if (node.username) out.username = node.username;
+  if (node.password) out.password = node.password;
+  if (node.tls) out.tls = { enabled: true, server_name: node.sni || node.host };
+  return out;
+}
+
 // server/serverProbe.ts
 import fs2 from "node:fs";
 import net from "node:net";
@@ -1037,7 +1976,17 @@ async function probeRemoteAgent(endpointUrl, bearerToken, timeoutMs = 3500) {
 }
 
 // server/store.ts
-var DATA_DIR = path2.resolve(process.cwd(), "data");
+var IS_SERVERLESS = process.env.NETLIFY === "true" || process.env.SERVERLESS === "true" || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+function resolveDataDir(env = process.env) {
+  const custom = env.DATA_DIR?.trim();
+  if (custom) return path2.resolve(custom);
+  const serverless = env.NETLIFY === "true" || env.SERVERLESS === "true" || Boolean(env.AWS_LAMBDA_FUNCTION_NAME);
+  if (serverless) {
+    return path2.join(os3.tmpdir(), "vpn-panel-data");
+  }
+  return path2.resolve(process.cwd(), "data");
+}
+var DATA_DIR = resolveDataDir();
 var DB_FILE = path2.join(DATA_DIR, "panel-db.json");
 var SESSIONS_FILE = path2.join(DATA_DIR, "sessions.json");
 var XRAY_CONFIG_PATH = path2.resolve(process.env.XRAY_CONFIG_PATH || path2.join(DATA_DIR, "xray", "config.json"));
@@ -1157,6 +2106,18 @@ function serverToTrojanOptions(srv) {
   };
 }
 function serverToSubTarget(srv) {
+  let externalNode;
+  if (srv.nodeMode === "external" && srv.externalUriEncrypted) {
+    try {
+      const rawUri = decryptSecret(srv.externalUriEncrypted);
+      const parsed = parseNodeUri(rawUri);
+      if (!("error" in parsed)) {
+        externalNode = parsed;
+      }
+    } catch {
+      externalNode = void 0;
+    }
+  }
   return {
     id: srv.id,
     name: srv.name,
@@ -1169,6 +2130,8 @@ function serverToSubTarget(srv) {
     networkType: srv.networkType,
     publicKey: srv.publicKey,
     shortIds: srv.shortIds,
+    nodeMode: srv.nodeMode || "managed",
+    externalNode,
     ssEnabled: Boolean(srv.ssEnabled),
     ssPort: srv.ssPort || 8388,
     ssCipher: srv.ssCipher || "2022-blake3-aes-256-gcm",
@@ -1219,6 +2182,7 @@ function createInitialState() {
     subAnnounceText: "",
     happRoutingPreset: "balanced-ru",
     happEnableFragment: true,
+    hideUnreachableInSub: false,
     subRemarkTemplate: "",
     routing: defaultRoutingSettings(),
     warp: defaultWarpSettings()
@@ -1232,10 +2196,11 @@ function createInitialState() {
     enabled: true,
     mustChangePassword: false,
     canManageAllUsers: true,
+    permissions: defaultAdminPermissions("owner"),
     maxUsers: null,
     maxTotalTrafficGb: null,
     allowedServerIds: [],
-    allowedProtocols: ["vless-reality", "vmess", "trojan", "shadowsocks", "hysteria2"],
+    allowedProtocols: [...ALL_PROTOCOLS],
     createdAt: nowIso,
     updatedAt: nowIso,
     lastLoginAt: null
@@ -1250,7 +2215,10 @@ function createInitialState() {
     },
     admins: [ownerAdmin],
     servers: [],
+    subSources: [],
     squads: [],
+    plans: [],
+    invites: [],
     settings,
     users: [],
     userServerTraffic: {},
@@ -1296,16 +2264,35 @@ function migrateLegacyDb(state) {
         enabled: true,
         mustChangePassword: false,
         canManageAllUsers: true,
+        permissions: defaultAdminPermissions("owner"),
         maxUsers: null,
         maxTotalTrafficGb: null,
         allowedServerIds: [],
-        allowedProtocols: ["vless-reality", "vmess", "trojan", "shadowsocks", "hysteria2"],
+        allowedProtocols: [...ALL_PROTOCOLS],
         createdAt: state.admin?.updatedAt || nowIso,
         updatedAt: nowIso,
         lastLoginAt: null
       }
     ];
     dirty = true;
+  }
+  for (const adm of state.admins) {
+    if (!adm.permissions) {
+      adm.permissions = defaultAdminPermissions(adm.role);
+      dirty = true;
+    } else {
+      const defaults = defaultAdminPermissions(adm.role);
+      for (const key of Object.keys(defaults)) {
+        if (typeof adm.permissions[key] !== "boolean") {
+          adm.permissions[key] = defaults[key];
+          dirty = true;
+        }
+      }
+    }
+    if (adm.role === "owner" && adm.allowedProtocols.length < ALL_PROTOCOLS.length) {
+      adm.allowedProtocols = [...ALL_PROTOCOLS];
+      dirty = true;
+    }
   }
   const owner = state.admins.find((a) => a.role === "owner") || state.admins[0];
   if (!Array.isArray(state.servers)) {
@@ -1488,6 +2475,10 @@ function migrateLegacyDb(state) {
     state.settings.happEnableFragment = true;
     dirty = true;
   }
+  if (state.settings.hideUnreachableInSub === void 0) {
+    state.settings.hideUnreachableInSub = false;
+    dirty = true;
+  }
   if (state.settings.subRemarkTemplate === void 0) {
     state.settings.subRemarkTemplate = "";
     dirty = true;
@@ -1500,8 +2491,20 @@ function migrateLegacyDb(state) {
     state.settings.warp = defaultWarpSettings();
     dirty = true;
   }
+  if (!Array.isArray(state.subSources)) {
+    state.subSources = [];
+    dirty = true;
+  }
   if (!Array.isArray(state.squads)) {
     state.squads = [];
+    dirty = true;
+  }
+  if (!Array.isArray(state.plans)) {
+    state.plans = [];
+    dirty = true;
+  }
+  if (!Array.isArray(state.invites)) {
+    state.invites = [];
     dirty = true;
   }
   const primaryServer = state.servers.find((s) => s.isPrimary) || state.servers[0];
@@ -1603,8 +2606,8 @@ function migrateLegacyDb(state) {
     state.fullBackups = [];
     dirty = true;
   }
-  if (state.schemaVersion !== 4) {
-    state.schemaVersion = 4;
+  if (state.schemaVersion !== 5) {
+    state.schemaVersion = 5;
     dirty = true;
   }
   return dirty;
@@ -1649,11 +2652,13 @@ function loadDb() {
     dbState = createInitialState();
     saveDb();
     fs3.writeFileSync(XRAY_CONFIG_PATH, dbState.appliedConfigJson || "{}", { mode: 384 });
-    fs3.writeFileSync(
-      path2.join(XRAY_BACKUP_DIR, `${dbState.backups[0].id}.json`),
-      dbState.backups[0].configJson,
-      { mode: 384 }
-    );
+    if (dbState.backups.length > 0 && dbState.backups[0]) {
+      fs3.writeFileSync(
+        path2.join(XRAY_BACKUP_DIR, `${dbState.backups[0].id}.json`),
+        dbState.backups[0].configJson,
+        { mode: 384 }
+      );
+    }
   }
   loadSessions();
   return dbState;
@@ -1767,6 +2772,11 @@ function toSafeAdmin(admin) {
   const db = loadDb();
   const owned = db.users.filter((u) => u.ownerAdminId === admin.id);
   const totalTrafficBytes = owned.reduce((acc, u) => acc + u.uploadBytes + u.downloadBytes, 0);
+  const basePerms = defaultAdminPermissions(admin.role);
+  const perms = admin.role === "owner" ? basePerms : {
+    ...basePerms,
+    ...admin.permissions || {}
+  };
   return {
     id: admin.id,
     username: admin.username,
@@ -1774,11 +2784,12 @@ function toSafeAdmin(admin) {
     enabled: admin.enabled,
     mustChangePassword: admin.mustChangePassword,
     canManageAllUsers: admin.role === "owner" ? true : admin.canManageAllUsers,
+    permissions: perms,
     limits: {
       maxUsers: admin.role === "owner" ? null : admin.maxUsers,
       maxTotalTrafficGb: admin.role === "owner" ? null : admin.maxTotalTrafficGb,
       allowedServerIds: admin.role === "owner" ? db.servers.map((s) => s.id) : admin.allowedServerIds,
-      allowedProtocols: admin.role === "owner" ? ["vless-reality", "vmess", "trojan", "shadowsocks", "hysteria2"] : admin.allowedProtocols
+      allowedProtocols: admin.role === "owner" ? [...ALL_PROTOCOLS] : admin.allowedProtocols
     },
     createdAt: admin.createdAt,
     updatedAt: admin.updatedAt,
@@ -1868,6 +2879,10 @@ function toSafeServer(srv, baseUrl = "") {
     lastCheckedAt: srv.lastCheckedAt,
     lastSyncedAt: srv.lastSyncedAt,
     activeUserCount,
+    nodeMode: srv.nodeMode || "managed",
+    externalProtocol: srv.externalProtocol ?? null,
+    externalCipher: srv.externalCipher ?? null,
+    sourceSubId: srv.sourceSubId ?? null,
     ssEnabled: Boolean(srv.ssEnabled),
     ssPort: srv.ssPort || 8388,
     ssCipher: srv.ssCipher || "2022-blake3-aes-256-gcm",
@@ -2047,6 +3062,43 @@ function revokeAllSessionsForAdmin(adminId, exceptToken) {
   sessions = sessions.filter((s) => s.adminId !== adminId || exceptHash !== null && s.tokenHash === exceptHash);
   saveSessions();
 }
+function listSessionsForAdmin(adminId, currentToken) {
+  const now = Date.now();
+  const currentHash = currentToken ? sha256Hex(currentToken) : null;
+  return sessions.filter((s) => s.adminId === adminId && s.expiresAt > now).sort((a, b) => b.createdAt - a.createdAt).map((s) => ({
+    id: s.tokenHash.slice(0, 12),
+    ip: s.ip || "unknown",
+    createdAt: new Date(s.createdAt).toISOString(),
+    expiresAt: new Date(s.expiresAt).toISOString(),
+    current: currentHash !== null && s.tokenHash === currentHash
+  }));
+}
+function revokeSessionById(adminId, sessionId) {
+  if (!sessionId || sessionId.length < 8) return false;
+  const before = sessions.length;
+  sessions = sessions.filter(
+    (s) => !(s.adminId === adminId && s.tokenHash.slice(0, 12) === sessionId)
+  );
+  if (sessions.length !== before) {
+    saveSessions();
+    return true;
+  }
+  return false;
+}
+function toSafeSubSource(src) {
+  return {
+    id: src.id,
+    name: src.name,
+    urlPreview: src.urlPreview,
+    enabled: src.enabled,
+    nodeCount: src.nodeCount,
+    lastDuplicatesRemoved: src.lastDuplicatesRemoved || 0,
+    lastError: src.lastError ?? null,
+    lastSyncedAt: src.lastSyncedAt ?? null,
+    createdAt: src.createdAt,
+    updatedAt: src.updatedAt
+  };
+}
 function addAudit(entry) {
   const db = loadDb();
   db.audits.unshift({
@@ -2091,6 +3143,36 @@ function writeAppliedConfigFile(configJson) {
 async function runServerHealthCheck(server) {
   const db = loadDb();
   const now = /* @__PURE__ */ new Date();
+  if (server.nodeMode === "external") {
+    server.configValid = Boolean(server.externalUriEncrypted);
+    server.lastCheckedAt = now.toISOString();
+    if (!server.enabled) {
+      server.xrayRunning = false;
+      server.healthStatus = "unreachable";
+      server.latencyMs = null;
+      server.lastProbeError = "\u0423\u0437\u0435\u043B \u0432\u044B\u043A\u043B\u044E\u0447\u0435\u043D \u0430\u0434\u043C\u0438\u043D\u0438\u0441\u0442\u0440\u0430\u0442\u043E\u0440\u043E\u043C";
+    } else {
+      const tcp = await probeTcpPort(server.address, server.port);
+      server.cpuPercent = null;
+      server.ramPercent = null;
+      server.diskPercent = null;
+      server.latencyMs = tcp.latencyMs;
+      if (tcp.reachable) {
+        server.metricsSource = "tcp_only";
+        server.xrayRunning = true;
+        server.lastProbeError = null;
+        server.healthStatus = server.configValid ? "healthy" : "degraded";
+      } else {
+        server.metricsSource = "unavailable";
+        server.xrayRunning = false;
+        server.lastProbeError = tcp.error || "\u041F\u043E\u0440\u0442 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D";
+        server.healthStatus = "unreachable";
+      }
+    }
+    server.updatedAt = now.toISOString();
+    saveDb();
+    return server;
+  }
   const eligibleUsers = db.users.filter(
     (u) => u.allowedServerIds.includes(server.id) && isUserEligibleForConfig(u, now)
   );
@@ -2195,6 +3277,23 @@ function syncConfigForServer(server, actor, actorAdminId, actorRole, ip) {
   const db = loadDb();
   const now = /* @__PURE__ */ new Date();
   const nowIso = now.toISOString();
+  if (server.nodeMode === "external") {
+    const valid = Boolean(server.externalUriEncrypted);
+    server.configValid = valid;
+    server.lastSyncedAt = nowIso;
+    server.updatedAt = nowIso;
+    saveDb();
+    return {
+      ok: valid,
+      error: valid ? void 0 : "\u041E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442 \u0441\u0441\u044B\u043B\u043A\u0430 \u0432\u043D\u0435\u0448\u043D\u0435\u0433\u043E \u0443\u0437\u043B\u0430",
+      validation: {
+        valid,
+        mode: "schema",
+        output: valid ? "\u0412\u043D\u0435\u0448\u043D\u0438\u0439 \u0443\u0437\u0435\u043B \u0433\u043E\u0442\u043E\u0432 \u0438 \u043F\u0435\u0440\u0435\u0434\u0430\u0451\u0442\u0441\u044F \u0432 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0443 \u0431\u0435\u0437 \u0433\u0435\u043D\u0435\u0440\u0430\u0446\u0438\u0438 Xray-\u043A\u043E\u043D\u0444\u0438\u0433\u0430." : "\u0421\u0441\u044B\u043B\u043A\u0430 \u0432\u043D\u0435\u0448\u043D\u0435\u0433\u043E \u0443\u0437\u043B\u0430 \u043F\u043E\u0432\u0440\u0435\u0436\u0434\u0435\u043D\u0430 \u0438\u043B\u0438 \u043E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442.",
+        errors: valid ? [] : ["Missing externalUriEncrypted"]
+      }
+    };
+  }
   const eligibleUsers = db.users.filter(
     (u) => u.allowedServerIds.includes(server.id) && isUserEligibleForConfig(u, now)
   );
@@ -2381,6 +3480,52 @@ function applyScheduledTrafficResets(now = /* @__PURE__ */ new Date(), ip = "127
   }
   return resetNames;
 }
+var INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+function generateInviteCode(prefix = "VPN") {
+  const cleanPrefix = prefix.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8) || "VPN";
+  const pick = (len) => {
+    const bytes = crypto3.randomBytes(len);
+    let out = "";
+    for (let i = 0; i < len; i++) {
+      out += INVITE_ALPHABET[bytes[i] % INVITE_ALPHABET.length];
+    }
+    return out;
+  };
+  return `${cleanPrefix}-${pick(4)}-${pick(4)}`;
+}
+function isInviteRedeemable(invite, now = /* @__PURE__ */ new Date()) {
+  if (!invite.enabled) return { ok: false, reason: "disabled" };
+  if (invite.usedCount >= invite.maxUses) return { ok: false, reason: "exhausted" };
+  if (invite.expiresAt) {
+    const expMs = Date.parse(invite.expiresAt.length === 10 ? `${invite.expiresAt}T23:59:59Z` : invite.expiresAt);
+    if (!Number.isNaN(expMs) && expMs < now.getTime()) {
+      return { ok: false, reason: "expired" };
+    }
+  }
+  return { ok: true };
+}
+function applyRenameTransform(original, opts) {
+  let next = String(original || "");
+  if (opts.find) {
+    next = next.split(opts.find).join(opts.replace ?? "");
+  }
+  if (opts.trimSpaces !== false) {
+    next = next.replace(/\s+/g, " ").trim();
+  }
+  if (opts.prefix) {
+    next = `${opts.prefix}${next}`;
+  }
+  if (opts.suffix) {
+    next = `${next}${opts.suffix}`;
+  }
+  if (opts.trimSpaces !== false) {
+    next = next.replace(/\s+/g, " ").trim();
+  }
+  if (!next) {
+    next = String(original || "Node").trim().slice(0, 64) || "Node";
+  }
+  return next.slice(0, 64);
+}
 
 // server/deviceLimit.ts
 import crypto4 from "node:crypto";
@@ -2418,16 +3563,16 @@ function resolveDeviceIdentity(req) {
   const rawHwid = cleanText(req.hwidHeader, 128) || cleanText(req.deviceIdHeader, 128) || cleanText(req.queryDeviceId, 128);
   const userAgent = cleanText(req.userAgent, 180) || "Unknown client";
   const ip = cleanText(req.ip, 64) || "0.0.0.0";
-  const os5 = detectOs(userAgent, cleanText(req.deviceOsHeader, 32));
+  const os6 = detectOs(userAgent, cleanText(req.deviceOsHeader, 32));
   const model = cleanText(req.deviceModelHeader, 48);
   const clientName = detectClientName(userAgent);
-  const label = model ? `${clientName} \xB7 ${model}` : os5 !== "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u043E" ? `${clientName} \xB7 ${os5}` : clientName;
+  const label = model ? `${clientName} \xB7 ${model}` : os6 !== "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u043E" ? `${clientName} \xB7 ${os6}` : clientName;
   if (rawHwid) {
     const hash2 = crypto4.createHash("sha256").update(`hwid:${rawHwid}`).digest("hex").slice(0, 16);
-    return { id: `h_${hash2}`, label, os: os5, userAgent, ip, source: "hwid" };
+    return { id: `h_${hash2}`, label, os: os6, userAgent, ip, source: "hwid" };
   }
   const hash = crypto4.createHash("sha256").update(`fp:${ip}|${userAgent.toLowerCase()}`).digest("hex").slice(0, 16);
-  return { id: `f_${hash}`, label, os: os5, userAgent, ip, source: "fingerprint" };
+  return { id: `f_${hash}`, label, os: os6, userAgent, ip, source: "fingerprint" };
 }
 function registerSubscriptionDevice(devices, identity, maxDevices, nowIso = (/* @__PURE__ */ new Date()).toISOString()) {
   const normalizedLimit = typeof maxDevices === "number" && Number.isFinite(maxDevices) && maxDevices > 0 ? Math.floor(maxDevices) : null;
@@ -2484,11 +3629,13 @@ function registerSubscriptionDevice(devices, identity, maxDevices, nowIso = (/* 
 // server/backups.ts
 import crypto5 from "node:crypto";
 import fs4 from "node:fs";
-import os3 from "node:os";
+import os4 from "node:os";
 import path3 from "node:path";
 import { execFileSync as execFileSync2 } from "node:child_process";
 function getBackupConfig() {
-  const dir = path3.resolve(process.env.BACKUP_DIR?.trim() || path3.join(process.cwd(), "data", "backups"));
+  const isServerless = process.env.NETLIFY === "true" || process.env.SERVERLESS === "true" || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+  const baseDataDir = process.env.DATA_DIR?.trim() || (isServerless ? path3.join(os4.tmpdir(), "vpn-panel-data") : path3.join(process.cwd(), "data"));
+  const dir = path3.resolve(process.env.BACKUP_DIR?.trim() || path3.join(baseDataDir, "backups"));
   const retentionRaw = Number(process.env.BACKUP_RETENTION_COUNT || 14);
   const retentionCount = Number.isFinite(retentionRaw) && retentionRaw >= 1 ? Math.floor(retentionRaw) : 14;
   const scheduleRaw = Number(process.env.BACKUP_SCHEDULE_HOURS || 24);
@@ -2704,7 +3851,7 @@ function uploadViaSftp(filePath, fileName) {
   if (!host || !user || !keyPath) {
     return { status: "local_only", error: null };
   }
-  const batchFile = path3.join(os3.tmpdir(), `xray-sftp-${crypto5.randomBytes(6).toString("hex")}.batch`);
+  const batchFile = path3.join(os4.tmpdir(), `xray-sftp-${crypto5.randomBytes(6).toString("hex")}.batch`);
   try {
     const remotePath = `${remoteDir}/${path3.basename(fileName)}`;
     fs4.writeFileSync(batchFile, `put ${filePath} ${remotePath}
@@ -2740,6 +3887,10 @@ async function uploadBackupToRemoteTarget(filePath, fileName) {
 
 // server/policies.ts
 var GIB2 = 1024 * 1024 * 1024;
+function hasAdminPermission(actor, permission) {
+  if (actor.role === "owner") return true;
+  return Boolean(actor.permissions?.[permission]);
+}
 function canAdminAccessUser(actor, user) {
   if (actor.role === "owner" || actor.canManageAllUsers) return true;
   return user.ownerAdminId === actor.id;
@@ -2869,6 +4020,193 @@ function checkAdminLimitsForUserUpdate(actor, ownedUsers, targetUser, patch, ser
   return { allowed: true };
 }
 
+// server/subAggregator.ts
+import dns from "node:dns/promises";
+import net2 from "node:net";
+import crypto6 from "node:crypto";
+var MAX_RESPONSE_BYTES = 1024 * 1024;
+var FETCH_TIMEOUT_MS = 8e3;
+var MAX_NODES_PER_SOURCE = 250;
+function isPrivateOrReservedIpv4(ip) {
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+function isPrivateOrReservedIp(ip) {
+  const clean = ip.trim().toLowerCase();
+  if (net2.isIPv4(clean)) return isPrivateOrReservedIpv4(clean);
+  if (net2.isIPv6(clean)) {
+    if (clean === "::1" || clean === "::") return true;
+    if (clean.startsWith("fc") || clean.startsWith("fd")) return true;
+    if (clean.startsWith("fe80:")) return true;
+    if (clean.startsWith("::ffff:")) {
+      return isPrivateOrReservedIpv4(clean.slice("::ffff:".length));
+    }
+    return false;
+  }
+  return true;
+}
+async function validateSubscriptionUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 URL \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438." };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: "\u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u044B \u0442\u043E\u043B\u044C\u043A\u043E http:// \u0438 https:// \u0441\u0441\u044B\u043B\u043A\u0438." };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+    return { ok: false, error: "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0430\u0434\u0440\u0435\u0441\u0430 \u0437\u0430\u043F\u0440\u0435\u0449\u0435\u043D\u044B." };
+  }
+  if (net2.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      return { ok: false, error: "\u041F\u0440\u0438\u0432\u0430\u0442\u043D\u044B\u0435 \u0438 \u0441\u0438\u0441\u0442\u0435\u043C\u043D\u044B\u0435 IP-\u0430\u0434\u0440\u0435\u0441\u0430 \u0437\u0430\u043F\u0440\u0435\u0449\u0435\u043D\u044B." };
+    }
+    return { ok: true, url: parsed };
+  }
+  try {
+    const records = await dns.lookup(host, { all: true });
+    if (!records.length) {
+      return { ok: false, error: "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0440\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u044C \u0434\u043E\u043C\u0435\u043D \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438." };
+    }
+    for (const rec of records) {
+      if (isPrivateOrReservedIp(rec.address)) {
+        return { ok: false, error: "\u0414\u043E\u043C\u0435\u043D \u0443\u043A\u0430\u0437\u044B\u0432\u0430\u0435\u0442 \u043D\u0430 \u043F\u0440\u0438\u0432\u0430\u0442\u043D\u044B\u0439 \u0438\u043B\u0438 \u0437\u0430\u043F\u0440\u0435\u0449\u0451\u043D\u043D\u044B\u0439 IP-\u0430\u0434\u0440\u0435\u0441." };
+      }
+    }
+  } catch {
+    return { ok: false, error: "\u0414\u043E\u043C\u0435\u043D \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D (\u043E\u0448\u0438\u0431\u043A\u0430 DNS)." };
+  }
+  return { ok: true, url: parsed };
+}
+function decodeSubscriptionBody(rawBody) {
+  const trimmed = rawBody.trim();
+  if (!trimmed) return "";
+  if (/(?:^|\n)\s*(?:ss|vless|vmess|trojan|hysteria2|hy2|tuic|wireguard|wg|socks5?|https?):\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  const compact = trimmed.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  if (/^[A-Za-z0-9+/=]+$/.test(compact) && compact.length >= 16) {
+    const padded = compact.length % 4 === 0 ? compact : compact + "=".repeat(4 - compact.length % 4);
+    const decoded = Buffer.from(padded, "base64").toString("utf8").trim();
+    if (/(?:ss|vless|vmess|trojan|hysteria2|hy2|tuic|wireguard|wg|socks5?|https?):\/\//i.test(decoded)) {
+      return decoded;
+    }
+  }
+  return trimmed;
+}
+function computeNodeFingerprint(node) {
+  const cred = node.uuid || node.password || node.username || "";
+  const payload = `${node.protocol}|${node.host.toLowerCase()}|${node.port}|${node.cipher || ""}|${cred}`;
+  return crypto6.createHash("sha256").update(payload).digest("hex").slice(0, 20);
+}
+function deduplicateNodes(nodes) {
+  const seen = /* @__PURE__ */ new Set();
+  const unique = [];
+  let duplicatesRemoved = 0;
+  for (const node of nodes) {
+    const fp = computeNodeFingerprint(node);
+    if (seen.has(fp)) {
+      duplicatesRemoved++;
+      continue;
+    }
+    seen.add(fp);
+    unique.push(node);
+    if (unique.length >= MAX_NODES_PER_SOURCE) break;
+  }
+  return { unique, duplicatesRemoved };
+}
+async function fetchAndParseSubscriptionUrl(rawUrl) {
+  const check = await validateSubscriptionUrl(rawUrl);
+  if (!check.ok) {
+    return { nodes: [], totalLines: 0, duplicatesRemoved: 0, parseErrors: 0, error: check.error };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  try {
+    let currentUrl = check.url.toString();
+    let res = null;
+    for (let hop = 0; hop <= 3; hop++) {
+      res = await fetch(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "User-Agent": "Happ/1.0 (VPN Panel Aggregator)",
+          Accept: "text/plain,*/*"
+        }
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get("location");
+        if (!loc || hop === 3) {
+          return { nodes: [], totalLines: 0, duplicatesRemoved: 0, parseErrors: 0, error: "\u0421\u043B\u0438\u0448\u043A\u043E\u043C \u043C\u043D\u043E\u0433\u043E \u043F\u0435\u0440\u0435\u043D\u0430\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u0438\u0439 \u043F\u0440\u0438 \u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0435 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438." };
+        }
+        const nextUrl = new URL(loc, currentUrl).toString();
+        const hopCheck = await validateSubscriptionUrl(nextUrl);
+        if (!hopCheck.ok) {
+          return { nodes: [], totalLines: 0, duplicatesRemoved: 0, parseErrors: 0, error: hopCheck.error };
+        }
+        currentUrl = hopCheck.url.toString();
+        continue;
+      }
+      break;
+    }
+    if (!res || !res.ok) {
+      return {
+        nodes: [],
+        totalLines: 0,
+        duplicatesRemoved: 0,
+        parseErrors: 0,
+        error: `\u0421\u0435\u0440\u0432\u0435\u0440 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 \u0432\u0435\u0440\u043D\u0443\u043B HTTP ${res?.status ?? "\u043E\u0448\u0438\u0431\u043A\u0430"}.`
+      };
+    }
+    const lenHeader = Number(res.headers.get("content-length") || "0");
+    if (lenHeader > MAX_RESPONSE_BYTES) {
+      return { nodes: [], totalLines: 0, duplicatesRemoved: 0, parseErrors: 0, error: "\u0424\u0430\u0439\u043B \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 \u0441\u043B\u0438\u0448\u043A\u043E\u043C \u0431\u043E\u043B\u044C\u0448\u043E\u0439 (\u043C\u0430\u043A\u0441. 1 \u041C\u0411)." };
+    }
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > MAX_RESPONSE_BYTES) {
+      return { nodes: [], totalLines: 0, duplicatesRemoved: 0, parseErrors: 0, error: "\u0424\u0430\u0439\u043B \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 \u0441\u043B\u0438\u0448\u043A\u043E\u043C \u0431\u043E\u043B\u044C\u0448\u043E\u0439 (\u043C\u0430\u043A\u0441. 1 \u041C\u0411)." };
+    }
+    const rawBody = Buffer.from(buf).toString("utf8");
+    const decodedText = decodeSubscriptionBody(rawBody);
+    const lines = decodedText.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith("#") && !l.trim().startsWith("//"));
+    const { parsed, errors } = parseManyNodeUris(decodedText);
+    const { unique, duplicatesRemoved } = deduplicateNodes(parsed);
+    if (unique.length === 0) {
+      return {
+        nodes: [],
+        totalLines: lines.length,
+        duplicatesRemoved,
+        parseErrors: errors.length,
+        error: "\u041F\u043E \u0441\u0441\u044B\u043B\u043A\u0435 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E \u043D\u0438 \u043E\u0434\u043D\u043E\u0433\u043E \u043F\u043E\u0434\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u0435\u043C\u043E\u0433\u043E \u0443\u0437\u043B\u0430."
+      };
+    }
+    return {
+      nodes: unique,
+      totalLines: lines.length,
+      duplicatesRemoved,
+      parseErrors: errors.length
+    };
+  } catch (err) {
+    const msg = err instanceof Error && err.name === "AbortError" ? "\u0422\u0430\u0439\u043C\u0430\u0443\u0442 \u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0438 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 (8 \u0441\u0435\u043A)." : err instanceof Error ? err.message : "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044C \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0443.";
+    return { nodes: [], totalLines: 0, duplicatesRemoved: 0, parseErrors: 0, error: msg };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // server/subscriptions.ts
 function countryToFlag(code) {
   const cc = (code || "").trim().toUpperCase();
@@ -2907,8 +4245,36 @@ function formatRemarkTemplate(template, ctx) {
 function buildServerTag(user, srv, suffix = "", remarkTemplate) {
   return formatRemarkTemplate(remarkTemplate, { user, srv, proto: suffix });
 }
+function externalProtoLabel(srv) {
+  const proto = srv.externalNode?.protocol || "shadowsocks";
+  switch (proto) {
+    case "vless-reality":
+      return "VLESS";
+    case "vmess":
+      return "VMess";
+    case "trojan":
+      return "Trojan";
+    case "shadowsocks":
+      return srv.externalNode?.cipher?.startsWith("2022-") ? "SS-2022" : "SS";
+    case "hysteria2":
+      return "Hy2";
+    case "tuic":
+      return "TUIC";
+    case "wireguard":
+      return "WG";
+    case "socks":
+      return "SOCKS5";
+    case "http":
+      return "HTTP";
+    default:
+      return String(proto).toUpperCase();
+  }
+}
+function isExternalServer(srv) {
+  return srv.nodeMode === "external" && Boolean(srv.externalNode);
+}
 function buildUserVlessLinks(user, servers, remarkTemplate) {
-  return servers.map((srv) => ({
+  return servers.filter((srv) => !isExternalServer(srv)).map((srv) => ({
     serverId: srv.id,
     serverName: srv.name,
     country: srv.country,
@@ -2928,87 +4294,177 @@ function buildUserVlessLinks(user, servers, remarkTemplate) {
   }));
 }
 function buildUserShadowsocksLinks(user, servers, remarkTemplate) {
-  if (!user.ssPassword) return [];
-  return servers.filter((srv) => srv.ssEnabled && srv.ssPort > 0).map((srv) => ({
-    serverId: srv.id,
-    serverName: srv.name,
-    country: srv.country,
-    protocol: "shadowsocks",
-    link: buildShadowsocksLink({
-      tag: buildServerTag(user, srv, "SS-2022", remarkTemplate),
-      serverAddress: srv.address,
-      port: srv.ssPort,
-      cipher: srv.ssCipher || "2022-blake3-aes-256-gcm",
-      serverKey: srv.ssServerKey || "",
-      userKey: user.ssPassword
-    })
-  }));
+  const out = [];
+  for (const srv of servers) {
+    if (isExternalServer(srv)) {
+      if (srv.externalNode?.protocol === "shadowsocks") {
+        out.push({
+          serverId: srv.id,
+          serverName: srv.name,
+          country: srv.country,
+          protocol: "shadowsocks",
+          link: formatExternalNodeUri(
+            srv.externalNode,
+            remarkTemplate ? buildServerTag(user, srv, externalProtoLabel(srv), remarkTemplate) : srv.name
+          )
+        });
+      }
+      continue;
+    }
+    if (!user.ssPassword || !srv.ssEnabled || srv.ssPort <= 0) continue;
+    const cipher = srv.ssCipher || "2022-blake3-aes-256-gcm";
+    out.push({
+      serverId: srv.id,
+      serverName: srv.name,
+      country: srv.country,
+      protocol: "shadowsocks",
+      link: buildShadowsocksLink({
+        tag: buildServerTag(user, srv, cipher.startsWith("2022-") ? "SS-2022" : "SS", remarkTemplate),
+        serverAddress: srv.address,
+        port: srv.ssPort,
+        cipher,
+        serverKey: srv.ssServerKey || "",
+        userKey: user.ssPassword
+      })
+    });
+  }
+  return out;
 }
 function buildUserHysteria2Links(user, servers, remarkTemplate) {
-  if (!user.hy2Password) return [];
-  return servers.filter((srv) => srv.hy2Enabled && srv.hy2Port > 0).map((srv) => ({
-    serverId: srv.id,
-    serverName: srv.name,
-    country: srv.country,
-    protocol: "hysteria2",
-    link: buildHysteria2Link({
-      tag: buildServerTag(user, srv, "Hy2", remarkTemplate),
-      serverAddress: srv.address,
-      port: srv.hy2Port,
-      password: `${user.name}:${user.hy2Password}`,
-      sni: srv.hy2Sni || srv.sni,
-      insecure: srv.hy2Insecure,
-      obfsPassword: srv.hy2ObfsPassword || void 0
-    })
-  }));
+  const out = [];
+  for (const srv of servers) {
+    if (isExternalServer(srv)) {
+      if (srv.externalNode?.protocol === "hysteria2") {
+        out.push({
+          serverId: srv.id,
+          serverName: srv.name,
+          country: srv.country,
+          protocol: "hysteria2",
+          link: formatExternalNodeUri(
+            srv.externalNode,
+            remarkTemplate ? buildServerTag(user, srv, "Hy2", remarkTemplate) : srv.name
+          )
+        });
+      }
+      continue;
+    }
+    if (!user.hy2Password || !srv.hy2Enabled || srv.hy2Port <= 0) continue;
+    out.push({
+      serverId: srv.id,
+      serverName: srv.name,
+      country: srv.country,
+      protocol: "hysteria2",
+      link: buildHysteria2Link({
+        tag: buildServerTag(user, srv, "Hy2", remarkTemplate),
+        serverAddress: srv.address,
+        port: srv.hy2Port,
+        password: `${user.name}:${user.hy2Password}`,
+        sni: srv.hy2Sni || srv.sni,
+        insecure: srv.hy2Insecure,
+        obfsPassword: srv.hy2ObfsPassword || void 0
+      })
+    });
+  }
+  return out;
 }
 function buildUserVmessLinks(user, servers, remarkTemplate) {
-  return servers.filter((srv) => Boolean(srv.vmessEnabled) && (srv.vmessPort || 0) > 0).map((srv) => ({
-    serverId: srv.id,
-    serverName: srv.name,
-    country: srv.country,
-    protocol: "vmess",
-    link: buildVmessLink({
-      tag: buildServerTag(user, srv, "VMess", remarkTemplate),
-      serverAddress: srv.address,
-      port: srv.vmessPort || 10086,
-      uuid: user.uuid,
-      security: srv.vmessSecurity || "auto",
-      network: srv.vmessNetwork || "ws",
-      path: srv.vmessPath || "/vmess",
-      host: srv.vmessHost || srv.sni,
-      tls: Boolean(srv.vmessTls),
-      sni: srv.vmessHost || srv.sni
-    })
-  }));
+  const out = [];
+  for (const srv of servers) {
+    if (isExternalServer(srv)) {
+      if (srv.externalNode?.protocol === "vmess") {
+        out.push({
+          serverId: srv.id,
+          serverName: srv.name,
+          country: srv.country,
+          protocol: "vmess",
+          link: formatExternalNodeUri(
+            srv.externalNode,
+            remarkTemplate ? buildServerTag(user, srv, "VMess", remarkTemplate) : srv.name
+          )
+        });
+      }
+      continue;
+    }
+    if (!srv.vmessEnabled || (srv.vmessPort || 0) <= 0) continue;
+    out.push({
+      serverId: srv.id,
+      serverName: srv.name,
+      country: srv.country,
+      protocol: "vmess",
+      link: buildVmessLink({
+        tag: buildServerTag(user, srv, "VMess", remarkTemplate),
+        serverAddress: srv.address,
+        port: srv.vmessPort || 10086,
+        uuid: user.uuid,
+        security: srv.vmessSecurity || "auto",
+        network: srv.vmessNetwork || "ws",
+        path: srv.vmessPath || "/vmess",
+        host: srv.vmessHost || srv.sni,
+        tls: Boolean(srv.vmessTls),
+        sni: srv.vmessHost || srv.sni
+      })
+    });
+  }
+  return out;
 }
 function buildUserTrojanLinks(user, servers, remarkTemplate) {
-  if (!user.trojanPassword) return [];
-  return servers.filter((srv) => Boolean(srv.trojanEnabled) && (srv.trojanPort || 0) > 0).map((srv) => ({
-    serverId: srv.id,
-    serverName: srv.name,
-    country: srv.country,
-    protocol: "trojan",
-    link: buildTrojanLink({
-      tag: buildServerTag(user, srv, "Trojan", remarkTemplate),
-      serverAddress: srv.address,
-      port: srv.trojanPort || 8444,
-      password: user.trojanPassword || "",
-      sni: srv.trojanSni || srv.sni,
-      allowInsecure: Boolean(srv.trojanAllowInsecure)
-    })
-  }));
+  const out = [];
+  for (const srv of servers) {
+    if (isExternalServer(srv)) {
+      if (srv.externalNode?.protocol === "trojan") {
+        out.push({
+          serverId: srv.id,
+          serverName: srv.name,
+          country: srv.country,
+          protocol: "trojan",
+          link: formatExternalNodeUri(
+            srv.externalNode,
+            remarkTemplate ? buildServerTag(user, srv, "Trojan", remarkTemplate) : srv.name
+          )
+        });
+      }
+      continue;
+    }
+    if (!user.trojanPassword || !srv.trojanEnabled || (srv.trojanPort || 0) <= 0) continue;
+    out.push({
+      serverId: srv.id,
+      serverName: srv.name,
+      country: srv.country,
+      protocol: "trojan",
+      link: buildTrojanLink({
+        tag: buildServerTag(user, srv, "Trojan", remarkTemplate),
+        serverAddress: srv.address,
+        port: srv.trojanPort || 8444,
+        password: user.trojanPassword || "",
+        sni: srv.trojanSni || srv.sni,
+        allowInsecure: Boolean(srv.trojanAllowInsecure)
+      })
+    });
+  }
+  return out;
 }
 function buildAllProtocolLinks(user, servers, remarkTemplate) {
-  const vless = buildUserVlessLinks(user, servers, remarkTemplate).map((item) => ({
+  const managed = servers.filter((s) => !isExternalServer(s));
+  const external = servers.filter((s) => isExternalServer(s));
+  const vless = buildUserVlessLinks(user, managed, remarkTemplate).map((item) => ({
     ...item,
     protocol: "vless-reality"
   }));
-  const vmess = buildUserVmessLinks(user, servers, remarkTemplate);
-  const trojan = buildUserTrojanLinks(user, servers, remarkTemplate);
-  const ss = buildUserShadowsocksLinks(user, servers, remarkTemplate);
-  const hy2 = buildUserHysteria2Links(user, servers, remarkTemplate);
-  return [...vless, ...vmess, ...trojan, ...ss, ...hy2];
+  const vmess = buildUserVmessLinks(user, managed, remarkTemplate);
+  const trojan = buildUserTrojanLinks(user, managed, remarkTemplate);
+  const ss = buildUserShadowsocksLinks(user, managed, remarkTemplate);
+  const hy2 = buildUserHysteria2Links(user, managed, remarkTemplate);
+  const extItems = external.map((srv) => ({
+    serverId: srv.id,
+    serverName: srv.name,
+    country: srv.country,
+    protocol: srv.externalNode.protocol,
+    link: formatExternalNodeUri(
+      srv.externalNode,
+      remarkTemplate ? buildServerTag(user, srv, externalProtoLabel(srv), remarkTemplate) : srv.name
+    )
+  }));
+  return [...vless, ...vmess, ...trojan, ...ss, ...hy2, ...extItems];
 }
 function buildLinesBase64(lines) {
   return Buffer.from(lines.join("\n") + (lines.length ? "\n" : ""), "utf8").toString("base64");
@@ -3124,6 +4580,33 @@ function buildClashYaml(user, servers, remarkTemplate) {
   const proxyNames = [];
   const proxyEntries = [];
   for (const srv of servers) {
+    if (isExternalServer(srv)) {
+      const extName = remarkTemplate ? buildServerTag(user, srv, externalProtoLabel(srv), remarkTemplate) : srv.name;
+      const obj = parsedNodeToClashProxy(srv.externalNode, extName);
+      proxyNames.push(extName);
+      const lines = [];
+      for (const [k, v] of Object.entries(obj)) {
+        if (v === void 0) continue;
+        const prefix = lines.length === 0 ? "  - " : "    ";
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          lines.push(`${prefix}${k}:`);
+          for (const [sk, sv] of Object.entries(v)) {
+            if (sv && typeof sv === "object" && !Array.isArray(sv)) {
+              lines.push(`      ${sk}:`);
+              for (const [tk, tv] of Object.entries(sv)) {
+                lines.push(`        ${tk}: ${typeof tv === "string" ? yamlStr(tv) : String(tv)}`);
+              }
+            } else {
+              lines.push(`      ${sk}: ${typeof sv === "string" ? yamlStr(sv) : JSON.stringify(sv)}`);
+            }
+          }
+        } else {
+          lines.push(`${prefix}${k}: ${typeof v === "string" ? yamlStr(v) : JSON.stringify(v)}`);
+        }
+      }
+      proxyEntries.push(lines.join("\n"));
+      continue;
+    }
     const vlessName = buildServerTag(user, srv, "VLESS", remarkTemplate);
     proxyNames.push(vlessName);
     const vlessLines = [
@@ -3147,7 +4630,7 @@ function buildClashYaml(user, servers, remarkTemplate) {
     proxyEntries.push(vlessLines.join("\n"));
     if (srv.vmessEnabled && (srv.vmessPort || 0) > 0) {
       const vmessName = buildServerTag(user, srv, "VMess", remarkTemplate);
-      const net2 = srv.vmessNetwork === "tcp" ? "tcp" : "ws";
+      const net3 = srv.vmessNetwork === "tcp" ? "tcp" : "ws";
       proxyNames.push(vmessName);
       const vmLines = [
         `  - name: ${yamlStr(vmessName)}`,
@@ -3159,12 +4642,12 @@ function buildClashYaml(user, servers, remarkTemplate) {
         `    cipher: ${yamlStr(srv.vmessSecurity || "auto")}`,
         `    udp: true`,
         `    tls: ${srv.vmessTls ? "true" : "false"}`,
-        `    network: ${yamlStr(net2)}`
+        `    network: ${yamlStr(net3)}`
       ];
       if (srv.vmessTls && (srv.vmessHost || srv.sni)) {
         vmLines.push(`    servername: ${yamlStr(srv.vmessHost || srv.sni)}`);
       }
-      if (net2 === "ws") {
+      if (net3 === "ws") {
         vmLines.push(`    ws-opts:`);
         vmLines.push(`      path: ${yamlStr(srv.vmessPath || "/vmess")}`);
         if (srv.vmessHost || srv.sni) {
@@ -3261,6 +4744,12 @@ function buildSingboxJson(user, servers, remarkTemplate) {
   const tags = [];
   const outbounds = [];
   for (const srv of servers) {
+    if (isExternalServer(srv)) {
+      const extTag = remarkTemplate ? buildServerTag(user, srv, externalProtoLabel(srv), remarkTemplate) : srv.name;
+      tags.push(extTag);
+      outbounds.push(parsedNodeToSingboxOutbound(srv.externalNode, extTag));
+      continue;
+    }
     const vlessTag = buildServerTag(user, srv, "VLESS", remarkTemplate);
     tags.push(vlessTag);
     const vlessOut = {
@@ -3289,7 +4778,7 @@ function buildSingboxJson(user, servers, remarkTemplate) {
     outbounds.push(vlessOut);
     if (srv.vmessEnabled && (srv.vmessPort || 0) > 0) {
       const vmessTag = buildServerTag(user, srv, "VMess", remarkTemplate);
-      const net2 = srv.vmessNetwork === "tcp" ? "tcp" : "ws";
+      const net3 = srv.vmessNetwork === "tcp" ? "tcp" : "ws";
       tags.push(vmessTag);
       const vmOut = {
         type: "vmess",
@@ -3306,7 +4795,7 @@ function buildSingboxJson(user, servers, remarkTemplate) {
           server_name: srv.vmessHost || srv.sni
         };
       }
-      if (net2 === "ws") {
+      if (net3 === "ws") {
         const transport = {
           type: "ws",
           path: srv.vmessPath || "/vmess"
@@ -3415,7 +4904,30 @@ function renderPublicSubPage(data) {
   const streisandDeep = `streisand://import/${data.subscriptionUrl}`;
   const isActive = !data.onHold && data.status === "active";
   const statusLabel = data.onHold ? `\u043E\u0436\u0438\u0434\u0430\u0435\u0442 \u0430\u043A\u0442\u0438\u0432\u0430\u0446\u0438\u0438${data.onHoldDays ? ` (${data.onHoldDays} \u0434\u043D.)` : ""}` : data.status === "active" ? "\u0430\u043A\u0442\u0438\u0432\u0435\u043D" : data.status === "over_limit" ? "\u043B\u0438\u043C\u0438\u0442 \u0438\u0441\u0447\u0435\u0440\u043F\u0430\u043D" : data.status === "expired" ? "\u0441\u0440\u043E\u043A \u0438\u0441\u0442\u0451\u043A" : "\u043E\u0442\u043A\u043B\u044E\u0447\u0451\u043D";
-  const protoLabel = (p) => p === "vless-reality" ? "VLESS Reality" : p === "vmess" ? "VMess" : p === "trojan" ? "Trojan" : p === "shadowsocks" ? "Shadowsocks 2022" : "Hysteria2";
+  const protoLabel = (p) => {
+    switch (p) {
+      case "vless-reality":
+        return "VLESS Reality";
+      case "vmess":
+        return "VMess";
+      case "trojan":
+        return "Trojan";
+      case "shadowsocks":
+        return "Shadowsocks";
+      case "hysteria2":
+        return "Hysteria2";
+      case "tuic":
+        return "TUIC v5";
+      case "wireguard":
+        return "WireGuard";
+      case "socks":
+        return "SOCKS5";
+      case "http":
+        return "HTTP/HTTPS";
+      default:
+        return p.toUpperCase();
+    }
+  };
   const safeLinkAttr = (href) => {
     const allowed = /^(https?:|happ:|v2rayng:|clash:|sing-box:|shadowrocket:|streisand:)/i;
     return allowed.test(href) ? escapeHtml(href) : "#";
@@ -3799,6 +5311,298 @@ function renderPublicSubPage(data) {
 </html>`;
 }
 
+// server/redeemPage.ts
+function escapeHtml2(raw) {
+  return String(raw).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function safeHref(url) {
+  if (!url) return "#";
+  return /^(https?:|happ:)/i.test(url.trim()) ? escapeHtml2(url.trim()) : "#";
+}
+function renderRedeemPage(data) {
+  const title = data.brandTitle?.trim() || "Xray Reality VPN";
+  const safeCode = escapeHtml2(data.code);
+  const safeTitle = escapeHtml2(title);
+  const plan = data.planSummary;
+  const limitText = plan ? plan.trafficLimitGb ? `${plan.trafficLimitGb} \u0413\u0411` : "\u0411\u0435\u0437\u043B\u0438\u043C\u0438\u0442" : "";
+  const durationText = plan ? plan.durationDays ? `${plan.durationDays} \u0434\u043D.` : "\u0411\u0435\u0441\u0441\u0440\u043E\u0447\u043D\u043E" : "";
+  const devicesText = plan ? plan.maxDevices ? `\u0434\u043E ${plan.maxDevices} \u0443\u0441\u0442\u0440.` : "\u0411\u0435\u0437 \u043B\u0438\u043C\u0438\u0442\u0430" : "";
+  return `<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#0C0F13" />
+  <title>${safeTitle} \u2014 \u0410\u043A\u0442\u0438\u0432\u0430\u0446\u0438\u044F \u043A\u043E\u0434\u0430</title>
+  <style>
+    :root {
+      --accent: #5EE6C1;
+      --accent-ink: #04221A;
+      --ink: #EEF2F6;
+      --ink-2: rgba(238, 242, 246, .64);
+      --ink-3: rgba(238, 242, 246, .38);
+      --bg: #0C0F13;
+      --glass: rgba(255, 255, 255, .08);
+      --glass-strong: rgba(255, 255, 255, .14);
+      --edge: rgba(255, 255, 255, .18);
+      --shine: rgba(255, 255, 255, .28);
+      --orb: rgba(94, 230, 193, .22);
+      --shadow: 0 20px 50px rgba(0, 0, 0, .45);
+      --danger: #ff7b7b;
+    }
+    html[data-theme="light"] {
+      --ink: #0E1419;
+      --ink-2: rgba(14, 20, 25, .64);
+      --ink-3: rgba(14, 20, 25, .42);
+      --bg: #E7ECF1;
+      --glass: rgba(255, 255, 255, .60);
+      --glass-strong: rgba(255, 255, 255, .82);
+      --edge: rgba(255, 255, 255, .85);
+      --shine: rgba(255, 255, 255, .95);
+      --orb: rgba(94, 230, 193, .42);
+      --shadow: 0 18px 40px rgba(40, 60, 80, .14);
+      --danger: #c62828;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      min-height: 100dvh;
+      padding: 24px 16px 48px;
+      display: grid;
+      place-items: center;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+    body::before, body::after {
+      content: ""; position: fixed; width: 420px; height: 420px; border-radius: 50%;
+      filter: blur(72px); z-index: -1; pointer-events: none; background: var(--orb);
+    }
+    body::before { top: -150px; left: -120px; }
+    body::after { bottom: -170px; right: -120px; opacity: .75; }
+    .wrap { width: 100%; max-width: 480px; display: grid; gap: 14px; }
+    .glass {
+      background: var(--glass);
+      -webkit-backdrop-filter: blur(28px) saturate(180%);
+      backdrop-filter: blur(28px) saturate(180%);
+      border: 1px solid var(--edge);
+      border-radius: 28px;
+      box-shadow: inset 0 1px 0 var(--shine), inset 0 -1px 0 rgba(255,255,255,.06), var(--shadow);
+      padding: 22px;
+      position: relative;
+      overflow: hidden;
+    }
+    .glass::before {
+      content: ""; position: absolute; inset: 0 0 auto 0; height: 46%;
+      background: linear-gradient(180deg, var(--shine), transparent);
+      opacity: .14; pointer-events: none;
+    }
+    .glass > * { position: relative; z-index: 1; }
+    .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+    .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .logo {
+      width: 44px; height: 44px; border-radius: 15px; display: grid; place-items: center; flex: none;
+      background: var(--accent); color: var(--accent-ink); font-weight: 800; font-size: 20px;
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 20px rgba(94,230,193,.28);
+    }
+    h1 { font-size: 20px; font-weight: 700; letter-spacing: -.02em; }
+    .sub { font-size: 13px; color: var(--ink-2); margin-top: 2px; line-height: 1.45; }
+    .chip {
+      display: inline-flex; align-items: center; border: 1px solid var(--edge);
+      font-size: 12px; padding: 6px 12px; border-radius: 99px; background: var(--glass-strong);
+      color: var(--ink-2); cursor: pointer; font-family: inherit;
+    }
+    .code-box {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 17px; font-weight: 700; letter-spacing: .06em; text-align: center;
+      padding: 13px 16px; border-radius: 16px; border: 1px solid var(--edge);
+      background: var(--glass-strong); margin-bottom: 16px; color: var(--accent);
+    }
+    html[data-theme="light"] .code-box { color: #0b6e55; }
+    .specs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 16px; }
+    .spec {
+      border: 1px solid var(--edge); border-radius: 16px; padding: 11px 10px;
+      background: rgba(255,255,255,.05); text-align: center;
+    }
+    .spec-label { font-size: 11px; color: var(--ink-2); }
+    .spec-val { font-size: 14px; font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; }
+    label { display: grid; gap: 7px; font-size: 13px; color: var(--ink-2); margin-bottom: 14px; }
+    input[type="text"] {
+      width: 100%; height: 46px; padding: 0 14px; border-radius: 15px;
+      border: 1px solid var(--edge); background: rgba(255,255,255,.06); color: var(--ink);
+      font-size: 15px; font-family: inherit; outline: none;
+    }
+    html[data-theme="light"] input[type="text"] { background: rgba(255,255,255,.72); }
+    input[type="text"]:focus { border-color: var(--accent); }
+    .btn {
+      width: 100%; height: 48px; border-radius: 16px; border: 1px solid transparent;
+      background: var(--accent); color: var(--accent-ink); font-size: 15px; font-weight: 700;
+      cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+      text-decoration: none; font-family: inherit;
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 24px rgba(94,230,193,.28);
+      transition: transform .15s ease, opacity .15s ease;
+    }
+    .btn:active { transform: scale(.98); }
+    .btn:disabled { opacity: .6; cursor: wait; }
+    .btn.ghost {
+      background: var(--glass-strong); color: var(--ink); border-color: var(--edge); box-shadow: none;
+    }
+    .err {
+      padding: 13px 15px; border-radius: 16px; font-size: 13px; line-height: 1.45;
+      border: 1px solid rgba(255,123,123,.38); background: rgba(255,123,123,.12); color: var(--danger);
+      margin-bottom: 12px;
+    }
+    .hidden { display: none !important; }
+    .qr-wrap { display: grid; justify-items: center; gap: 12px; margin: 14px 0 16px; }
+    .qr-wrap img { width: 176px; height: 176px; border-radius: 22px; background: #fff; padding: 10px; box-shadow: 0 10px 26px rgba(0,0,0,.22); }
+    .copy-row { display: flex; gap: 8px; margin-bottom: 12px; }
+    .copy-row input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; height: 42px; }
+    .copy-row button { flex: none; padding: 0 14px; border-radius: 14px; border: 1px solid var(--edge); background: var(--glass-strong); color: var(--ink); font-weight: 600; cursor: pointer; }
+    .foot { text-align: center; font-size: 12px; color: var(--ink-2); }
+    .foot a { color: var(--accent); text-decoration: none; font-weight: 600; }
+    .btn-stack { display: grid; gap: 8px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="glass">
+      <div class="head">
+        <div class="brand">
+          <div class="logo">V</div>
+          <div>
+            <h1>${safeTitle}</h1>
+            <div class="sub">\u0410\u043A\u0442\u0438\u0432\u0430\u0446\u0438\u044F \u0434\u043E\u0441\u0442\u0443\u043F\u0430 \u043F\u043E \u043A\u043E\u0434\u0443</div>
+          </div>
+        </div>
+        <button type="button" class="chip" id="theme-btn" onclick="toggleTheme()">\u0421\u0432\u0435\u0442\u043B\u0430\u044F</button>
+      </div>
+
+      <div class="code-box">${safeCode}</div>
+
+      ${data.error || !plan ? `<div class="err">${escapeHtml2(data.error || "\u041A\u043E\u0434 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D \u0438\u043B\u0438 \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0435 \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0442\u0435\u043B\u0435\u043D.")}</div>
+             <div class="sub" style="text-align:center">\u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043F\u0440\u0430\u0432\u0438\u043B\u044C\u043D\u043E\u0441\u0442\u044C \u043A\u043E\u0434\u0430 \u0438\u043B\u0438 \u043E\u0431\u0440\u0430\u0442\u0438\u0442\u0435\u0441\u044C \u043A \u0430\u0434\u043C\u0438\u043D\u0438\u0441\u0442\u0440\u0430\u0442\u043E\u0440\u0443.</div>` : `<div id="form-state">
+              <div style="font-size:15px;font-weight:700;margin-bottom:4px">${escapeHtml2(plan.planName)}</div>
+              <div class="sub" style="margin-bottom:14px">
+                ${plan.onHold ? "\u0421\u0440\u043E\u043A \u043D\u0430\u0447\u043D\u0451\u0442 \u043E\u0442\u0441\u0447\u0438\u0442\u044B\u0432\u0430\u0442\u044C\u0441\u044F \u043F\u0440\u0438 \u043F\u0435\u0440\u0432\u043E\u043C \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0438." : "\u041F\u043E\u0434\u043F\u0438\u0441\u043A\u0430 \u0430\u043A\u0442\u0438\u0432\u0438\u0440\u0443\u0435\u0442\u0441\u044F \u0441\u0440\u0430\u0437\u0443 \u043F\u043E\u0441\u043B\u0435 \u0441\u043E\u0437\u0434\u0430\u043D\u0438\u044F."}
+                \u041E\u0441\u0442\u0430\u043B\u043E\u0441\u044C \u0430\u043A\u0442\u0438\u0432\u0430\u0446\u0438\u0439: <strong>${escapeHtml2(String(plan.remainingUses))}</strong>.
+              </div>
+              <div class="specs">
+                <div class="spec"><div class="spec-label">\u0422\u0440\u0430\u0444\u0438\u043A</div><div class="spec-val">${escapeHtml2(limitText)}</div></div>
+                <div class="spec"><div class="spec-label">\u0421\u0440\u043E\u043A</div><div class="spec-val">${escapeHtml2(durationText)}</div></div>
+                <div class="spec"><div class="spec-label">\u0423\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430</div><div class="spec-val">${escapeHtml2(devicesText)}</div></div>
+              </div>
+              <div id="form-err" class="err hidden"></div>
+              <form id="redeem-form">
+                <label>
+                  <span>\u0412\u0430\u0448\u0435 \u0438\u043C\u044F \u0438\u043B\u0438 \u043D\u0438\u043A (\u043D\u0435\u043E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u043E)</span>
+                  <input type="text" id="client-name" name="userName" maxlength="40" placeholder="\u041D\u0430\u043F\u0440\u0438\u043C\u0435\u0440, alex-iphone" autocomplete="nickname" />
+                </label>
+                <button type="submit" class="btn" id="submit-btn">\u0410\u043A\u0442\u0438\u0432\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0438 \u043F\u043E\u043B\u0443\u0447\u0438\u0442\u044C VPN</button>
+              </form>
+            </div>
+
+            <div id="success-state" class="hidden">
+              <div style="font-size:16px;font-weight:700;text-align:center">\u0414\u043E\u0441\u0442\u0443\u043F \u0433\u043E\u0442\u043E\u0432</div>
+              <div class="sub" id="ok-user" style="text-align:center;margin-top:4px"></div>
+              <div class="qr-wrap">
+                <img id="ok-qr" alt="QR \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438" />
+              </div>
+              <div class="copy-row">
+                <input type="text" id="ok-url" readonly />
+                <button type="button" id="copy-btn" onclick="copySub()">\u041A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C</button>
+              </div>
+              <div class="btn-stack">
+                <a class="btn" id="ok-happ" href="#">\u041E\u0442\u043A\u0440\u044B\u0442\u044C \u0432 Happ</a>
+                <a class="btn ghost" id="ok-portal" href="#">\u041E\u0442\u043A\u0440\u044B\u0442\u044C \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0443 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438</a>
+              </div>
+            </div>`}
+    </div>
+
+    <div class="foot">
+      ${data.supportUrl ? `\u041D\u0443\u0436\u043D\u0430 \u043F\u043E\u043C\u043E\u0449\u044C? <a href="${safeHref(data.supportUrl)}" target="_blank" rel="noopener noreferrer">\u041F\u043E\u0434\u0434\u0435\u0440\u0436\u043A\u0430</a>` : "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u0435 \u0441\u0441\u044B\u043B\u043A\u0443 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 \u2014 \u043F\u043E\u0432\u0442\u043E\u0440\u043D\u043E \u043A\u043E\u0434 \u043C\u043E\u0436\u0435\u0442 \u043D\u0435 \u043F\u043E\u043D\u0430\u0434\u043E\u0431\u0438\u0442\u044C\u0441\u044F."}
+    </div>
+  </div>
+
+  <script>
+    function applyTheme(t) {
+      document.documentElement.setAttribute('data-theme', t);
+      var btn = document.getElementById('theme-btn');
+      if (btn) btn.textContent = t === 'light' ? '\u0422\u0451\u043C\u043D\u0430\u044F' : '\u0421\u0432\u0435\u0442\u043B\u0430\u044F';
+    }
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem('sub-theme'); } catch (e) {}
+      if (!saved) saved = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+      applyTheme(saved);
+    })();
+    function toggleTheme() {
+      var next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+      applyTheme(next);
+      try { localStorage.setItem('sub-theme', next); } catch (e) {}
+    }
+    function copySub() {
+      var input = document.getElementById('ok-url');
+      var btn = document.getElementById('copy-btn');
+      if (!input) return;
+      input.select();
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(input.value).catch(function () {});
+      } else {
+        document.execCommand('copy');
+      }
+      if (btn) {
+        btn.textContent = '\u0413\u043E\u0442\u043E\u0432\u043E';
+        setTimeout(function () { btn.textContent = '\u041A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C'; }, 1500);
+      }
+    }
+    var form = document.getElementById('redeem-form');
+    if (form) {
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var btn = document.getElementById('submit-btn');
+        var err = document.getElementById('form-err');
+        var nameInput = document.getElementById('client-name');
+        if (err) { err.classList.add('hidden'); err.textContent = ''; }
+        if (btn) { btn.disabled = true; btn.textContent = '\u0410\u043A\u0442\u0438\u0432\u0438\u0440\u0443\u0435\u043C\u2026'; }
+        fetch('/api/redeem/' + encodeURIComponent(${JSON.stringify(data.code)}), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XrayPanel' },
+          body: JSON.stringify({ userName: nameInput ? nameInput.value : '' })
+        }).then(function (r) {
+          return r.json().then(function (j) { return { ok: r.ok, data: j }; });
+        }).then(function (res) {
+          if (!res.ok || !res.data || !res.data.ok) {
+            throw new Error((res.data && res.data.error) || '\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0430\u043A\u0442\u0438\u0432\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u043A\u043E\u0434.');
+          }
+          var d = res.data;
+          document.getElementById('form-state').classList.add('hidden');
+          document.getElementById('success-state').classList.remove('hidden');
+          document.getElementById('ok-user').textContent = '\u041F\u0440\u043E\u0444\u0438\u043B\u044C: ' + (d.userName || '');
+          document.getElementById('ok-qr').src = d.qrDataUrl || '';
+          document.getElementById('ok-url').value = d.subscriptionUrl || '';
+          var happ = document.getElementById('ok-happ');
+          if (happ && typeof d.happDeepLink === 'string' && /^happ:/i.test(d.happDeepLink)) {
+            happ.href = d.happDeepLink;
+          }
+          var portal = document.getElementById('ok-portal');
+          if (portal && typeof d.subPageUrl === 'string' && /^https?:/i.test(d.subPageUrl)) {
+            portal.href = d.subPageUrl;
+          }
+        }).catch(function (ex) {
+          if (err) {
+            err.textContent = (ex && ex.message) || '\u041E\u0448\u0438\u0431\u043A\u0430 \u0430\u043A\u0442\u0438\u0432\u0430\u0446\u0438\u0438.';
+            err.classList.remove('hidden');
+          }
+          if (btn) { btn.disabled = false; btn.textContent = '\u0410\u043A\u0442\u0438\u0432\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0438 \u043F\u043E\u043B\u0443\u0447\u0438\u0442\u044C VPN'; }
+        });
+      });
+    }
+  </script>
+</body>
+</html>`;
+}
+
 // server/vpsBundle.ts
 import fs5 from "node:fs";
 import path4 from "node:path";
@@ -3846,9 +5650,19 @@ function listVpsBundleFiles() {
 // server.ts
 var PORT = Number(process.env.PORT || 3e3);
 var SESSION_COOKIE_NAME = "xray_panel_session";
+var IS_SERVERLESS2 = process.env.NETLIFY === "true" || process.env.SERVERLESS === "true" || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
 var app = express();
 app.set("trust proxy", 1);
 app.set("etag", false);
+app.use((req, _res, next) => {
+  const fnPrefix = "/.netlify/functions/api";
+  if (req.url === fnPrefix) {
+    req.url = "/";
+  } else if (req.url.startsWith(`${fnPrefix}/`)) {
+    req.url = req.url.slice(fnPrefix.length);
+  }
+  next();
+});
 app.use(express.json({ limit: "1mb" }));
 app.use((_req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -4083,8 +5897,28 @@ var changePasswordSchema = z.object({
   currentPassword: z.string().min(1).max(128).optional(),
   newPassword: z.string().min(8, "New password must be at least 8 characters").max(128)
 });
-var protocolEnum = z.enum(["vless-reality", "vmess", "trojan", "shadowsocks", "hysteria2"]);
+var protocolEnum = z.enum([
+  "vless-reality",
+  "vmess",
+  "trojan",
+  "shadowsocks",
+  "hysteria2",
+  "tuic",
+  "wireguard",
+  "socks",
+  "http"
+]);
 var resetStrategyEnum = z.enum(["no_reset", "day", "week", "month"]);
+var adminPermissionsSchema = z.object({
+  canDeleteUsers: z.boolean().optional(),
+  canResetTraffic: z.boolean().optional(),
+  canManageSubscriptions: z.boolean().optional(),
+  canSyncServers: z.boolean().optional(),
+  canViewLogs: z.boolean().optional(),
+  canViewAudit: z.boolean().optional(),
+  canManageSquads: z.boolean().optional(),
+  canImportNodes: z.boolean().optional()
+});
 var createAdminSchema = z.object({
   username: z.string().trim().min(2).max(32).regex(/^[a-zA-Z0-9._-]+$/),
   role: z.enum(["owner", "admin"]).optional(),
@@ -4093,6 +5927,7 @@ var createAdminSchema = z.object({
   enabled: z.boolean().optional(),
   mustChangePassword: z.boolean().optional(),
   canManageAllUsers: z.boolean().optional(),
+  permissions: adminPermissionsSchema.optional(),
   maxUsers: z.union([z.number().int().min(0).max(1e5), z.null()]).optional(),
   maxTotalTrafficGb: z.union([z.number().positive().max(1e6), z.null()]).optional(),
   allowedServerIds: z.array(z.string().min(1)).optional(),
@@ -4102,6 +5937,7 @@ var updateAdminSchema = z.object({
   enabled: z.boolean().optional(),
   mustChangePassword: z.boolean().optional(),
   canManageAllUsers: z.boolean().optional(),
+  permissions: adminPermissionsSchema.optional(),
   password: z.string().min(8).max(128).optional(),
   generatePassword: z.boolean().optional(),
   maxUsers: z.union([z.number().int().min(0).max(1e5), z.null()]).optional(),
@@ -4128,7 +5964,14 @@ var createServerSchema = z.object({
   enabled: z.boolean().optional(),
   ssEnabled: z.boolean().optional(),
   ssPort: z.number().int().min(1).max(65535).optional(),
-  ssCipher: z.enum(["2022-blake3-aes-256-gcm", "2022-blake3-aes-128-gcm", "2022-blake3-chacha20-poly1305"]).optional(),
+  ssCipher: z.enum([
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-chacha20-poly1305",
+    "aes-256-gcm",
+    "aes-128-gcm",
+    "chacha20-poly1305"
+  ]).optional(),
   hy2Enabled: z.boolean().optional(),
   hy2Port: z.number().int().min(1).max(65535).optional(),
   hy2Sni: z.string().trim().min(1).max(255).optional(),
@@ -4182,7 +6025,7 @@ var updateUserSchema = z.object({
 });
 var bulkUserSchema = z.object({
   userIds: z.array(z.string().min(1)).min(1).max(200),
-  action: z.enum(["disable", "enable", "extend_expiry", "reset_traffic"]),
+  action: z.enum(["disable", "enable", "extend_expiry", "reset_traffic", "delete"]),
   days: z.number().int().min(1).max(3650).optional()
 });
 var updateSettingsSchema = z.object({
@@ -4206,6 +6049,7 @@ var updateSettingsSchema = z.object({
   subAnnounceText: z.string().max(240).optional(),
   happRoutingPreset: z.enum(["balanced-ru", "global-proxy", "privacy-strict"]).optional(),
   happEnableFragment: z.boolean().optional(),
+  hideUnreachableInSub: z.boolean().optional(),
   subRemarkTemplate: z.string().max(120).optional(),
   routing: z.object({
     blockBitTorrent: z.boolean(),
@@ -4237,7 +6081,7 @@ var squadSchema = z.object({
   name: z.string().trim().min(2).max(64),
   description: z.string().trim().max(240).optional(),
   serverIds: z.array(z.string().min(1)).max(100),
-  protocols: z.array(protocolEnum).min(1).max(5),
+  protocols: z.array(protocolEnum).min(1).max(9),
   defaultTrafficLimitGb: z.union([z.number().positive().max(1e5), z.null()]).optional(),
   defaultMaxDevices: z.union([z.number().int().min(1).max(100), z.null()]).optional(),
   defaultResetStrategy: resetStrategyEnum.optional(),
@@ -4334,7 +6178,9 @@ function startBackgroundScheduler() {
     }
   }, intervalMs);
 }
-startBackgroundScheduler();
+if (!IS_SERVERLESS2) {
+  startBackgroundScheduler();
+}
 var backupTimer = null;
 function startBackupScheduler() {
   if (backupTimer) clearInterval(backupTimer);
@@ -4354,7 +6200,16 @@ function startBackupScheduler() {
     }
   }, Math.min(intervalMs, 3600 * 1e3));
 }
-startBackupScheduler();
+if (!IS_SERVERLESS2) {
+  startBackupScheduler();
+}
+app.get("/api/health", (_req, res) => {
+  res.json({
+    ok: true,
+    runtime: IS_SERVERLESS2 ? "serverless" : "node",
+    timestamp: (/* @__PURE__ */ new Date()).toISOString()
+  });
+});
 app.get("/api/auth/status", (req, res) => {
   const token = getSessionTokenFromRequest(req);
   const session = verifySession(token);
@@ -4373,6 +6228,7 @@ app.get("/api/auth/status", (req, res) => {
     role: safe?.role,
     mustChangePassword,
     canManageAllUsers: safe?.canManageAllUsers || false,
+    permissions: safe?.permissions,
     limits: safe?.limits,
     encryptionEnvConfigured: isEncryptionEnvConfigured()
   });
@@ -4550,7 +6406,7 @@ function findUserBySubToken(token) {
   return db.users.find((u) => {
     const a = Buffer.from(u.subToken);
     const b = Buffer.from(token);
-    return a.length === b.length && crypto6.timingSafeEqual(a, b);
+    return a.length === b.length && crypto7.timingSafeEqual(a, b);
   });
 }
 function findServerByShareToken(token) {
@@ -4560,7 +6416,7 @@ function findServerByShareToken(token) {
     if (!s.shareToken) return false;
     const a = Buffer.from(s.shareToken);
     const b = Buffer.from(token);
-    return a.length === b.length && crypto6.timingSafeEqual(a, b);
+    return a.length === b.length && crypto7.timingSafeEqual(a, b);
   });
 }
 function buildHappMetaForServer(srv, baseUrl) {
@@ -4596,7 +6452,7 @@ async function buildServerSharePayload(srv, baseUrl) {
   const ssLinks = buildUserShadowsocksLinks(shareClient, [target], tpl);
   const hy2Links = buildUserHysteria2Links(shareClient, [target], tpl);
   const allLinks = buildAllProtocolLinks(shareClient, [target], tpl);
-  const primaryLink = vlessLinks[0]?.link || vmessLinks[0]?.link || trojanLinks[0]?.link || ssLinks[0]?.link || hy2Links[0]?.link || subscriptionUrl;
+  const primaryLink = vlessLinks[0]?.link || vmessLinks[0]?.link || trojanLinks[0]?.link || ssLinks[0]?.link || hy2Links[0]?.link || allLinks[0]?.link || subscriptionUrl;
   const [qrDataUrl, nodeQrDataUrl] = await Promise.all([
     QRCode.toDataURL(subscriptionUrl, {
       width: 280,
@@ -4736,6 +6592,13 @@ app.get("/api/sub/server/:token", (req, res) => {
     res.send(buildLinesBase64(buildUserVlessLinks(shareClient, [target], tpl).map((x) => x.link)));
     return;
   }
+  if (fmt === "tuic" || fmt === "wireguard" || fmt === "wg" || fmt === "socks" || fmt === "socks5" || fmt === "http") {
+    const normalized = fmt === "wg" ? "wireguard" : fmt === "socks5" ? "socks" : fmt;
+    const filtered = buildAllProtocolLinks(shareClient, [target], tpl).filter((x) => x.protocol === normalized).map((x) => x.link);
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(buildLinesBase64(filtered));
+    return;
+  }
   res.setHeader("Content-Type", "text/plain; charset=utf-8");
   res.send(buildLinesBase64(buildAllProtocolLinks(shareClient, [target], tpl).map((x) => x.link)));
 });
@@ -4751,7 +6614,8 @@ app.get("/sub/:token", async (req, res) => {
     return;
   }
   const db = loadDb();
-  const allowedServers = db.servers.filter((s) => s.enabled && user.allowedServerIds.includes(s.id)).map(serverToSubTarget);
+  const hideDead = Boolean(db.settings.hideUnreachableInSub);
+  const allowedServers = db.servers.filter((s) => s.enabled && user.allowedServerIds.includes(s.id) && (!hideDead || s.healthStatus !== "unreachable")).map(serverToSubTarget);
   const baseUrl = resolvePublicBaseUrl(req);
   const subscriptionUrl = `${baseUrl}/api/sub/${user.subToken}`;
   const happMeta = buildHappMetaForUser(user, baseUrl);
@@ -4802,7 +6666,8 @@ app.get("/api/sub/:token", (req, res) => {
     return;
   }
   const db = loadDb();
-  const allowedServers = db.servers.filter((s) => s.enabled && user.allowedServerIds.includes(s.id)).map(serverToSubTarget);
+  const hideDead = Boolean(db.settings.hideUnreachableInSub);
+  const allowedServers = db.servers.filter((s) => s.enabled && user.allowedServerIds.includes(s.id) && (!hideDead || s.healthStatus !== "unreachable")).map(serverToSubTarget);
   if (allowedServers.length === 0) {
     res.status(404).type("text/plain").send("No active servers assigned to this subscription");
     return;
@@ -4900,17 +6765,261 @@ app.get("/api/sub/:token", (req, res) => {
     res.send(buildLinesBase64(buildUserVlessLinks(user, allowedServers, tpl).map((x) => x.link)));
     return;
   }
+  if (fmt === "tuic" || fmt === "wireguard" || fmt === "wg" || fmt === "socks" || fmt === "socks5" || fmt === "http") {
+    const normalized = fmt === "wg" ? "wireguard" : fmt === "socks5" ? "socks" : fmt;
+    const filtered = buildAllProtocolLinks(user, allowedServers, tpl).filter((x) => x.protocol === normalized).map((x) => x.link);
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(buildLinesBase64(filtered));
+    return;
+  }
   res.setHeader("Content-Type", "text/plain; charset=utf-8");
   res.send(buildLinesBase64(buildAllProtocolLinks(user, allowedServers, tpl).map((x) => x.link)));
 });
+var redeemAttempts = /* @__PURE__ */ new Map();
+var REDEEM_WINDOW_MS = 1e3 * 60 * 15;
+var REDEEM_MAX_ATTEMPTS = 25;
+function checkRedeemRateLimit(ip) {
+  const now = Date.now();
+  const list = (redeemAttempts.get(ip) || []).filter((ts) => now - ts < REDEEM_WINDOW_MS);
+  redeemAttempts.set(ip, list);
+  return list.length < REDEEM_MAX_ATTEMPTS;
+}
+function recordRedeemAttempt(ip) {
+  const now = Date.now();
+  const list = (redeemAttempts.get(ip) || []).filter((ts) => now - ts < REDEEM_WINDOW_MS);
+  list.push(now);
+  redeemAttempts.set(ip, list);
+}
+function inviteFailureMessage(reason) {
+  switch (reason) {
+    case "disabled":
+      return "\u042D\u0442\u043E\u0442 \u043A\u043E\u0434 \u043E\u0442\u043A\u043B\u044E\u0447\u0451\u043D \u0430\u0434\u043C\u0438\u043D\u0438\u0441\u0442\u0440\u0430\u0442\u043E\u0440\u043E\u043C.";
+    case "exhausted":
+      return "\u041B\u0438\u043C\u0438\u0442 \u0430\u043A\u0442\u0438\u0432\u0430\u0446\u0438\u0439 \u0434\u043B\u044F \u044D\u0442\u043E\u0433\u043E \u043A\u043E\u0434\u0430 \u0443\u0436\u0435 \u0438\u0441\u0447\u0435\u0440\u043F\u0430\u043D.";
+    case "expired":
+      return "\u0421\u0440\u043E\u043A \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u044F \u044D\u0442\u043E\u0433\u043E \u043A\u043E\u0434\u0430 \u0438\u0441\u0442\u0451\u043A.";
+    default:
+      return "\u041A\u043E\u0434 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043F\u0440\u0430\u0432\u0438\u043B\u044C\u043D\u043E\u0441\u0442\u044C \u0432\u0432\u043E\u0434\u0430.";
+  }
+}
+app.get("/redeem/:code", (req, res) => {
+  const rawCode = String(req.params.code || "").trim().toUpperCase().slice(0, 48);
+  const db = loadDb();
+  const invites = db.invites || [];
+  const invite = invites.find((i) => i.code.toUpperCase() === rawCode);
+  const brandTitle = db.settings.subProfileTitle || "Xray Reality VPN";
+  const supportUrl = db.settings.subSupportUrl || "";
+  if (!invite) {
+    res.status(404).type("html").send(
+      renderRedeemPage({
+        brandTitle,
+        code: rawCode || "\u2014",
+        error: inviteFailureMessage("not_found"),
+        supportUrl
+      })
+    );
+    return;
+  }
+  const check = isInviteRedeemable(invite);
+  if (!check.ok) {
+    res.status(410).type("html").send(
+      renderRedeemPage({
+        brandTitle,
+        code: invite.code,
+        error: inviteFailureMessage(check.reason),
+        supportUrl
+      })
+    );
+    return;
+  }
+  res.type("html").send(
+    renderRedeemPage({
+      brandTitle,
+      code: invite.code,
+      supportUrl,
+      planSummary: {
+        planName: invite.planName,
+        trafficLimitGb: invite.trafficLimitGb,
+        durationDays: invite.durationDays,
+        maxDevices: invite.maxDevices,
+        onHold: invite.onHold,
+        remainingUses: Math.max(0, invite.maxUses - invite.usedCount),
+        expiresAt: invite.expiresAt,
+        protocol: invite.protocol
+      }
+    })
+  );
+});
+app.get("/api/redeem/:code", (req, res) => {
+  const rawCode = String(req.params.code || "").trim().toUpperCase().slice(0, 48);
+  const db = loadDb();
+  const invite = (db.invites || []).find((i) => i.code.toUpperCase() === rawCode);
+  if (!invite) {
+    res.status(404).json({ valid: false, code: rawCode, reason: inviteFailureMessage("not_found") });
+    return;
+  }
+  const check = isInviteRedeemable(invite);
+  if (!check.ok) {
+    res.status(410).json({ valid: false, code: invite.code, reason: inviteFailureMessage(check.reason) });
+    return;
+  }
+  res.json({
+    valid: true,
+    code: invite.code,
+    planName: invite.planName,
+    trafficLimitGb: invite.trafficLimitGb,
+    durationDays: invite.durationDays,
+    maxDevices: invite.maxDevices,
+    onHold: invite.onHold,
+    protocol: invite.protocol,
+    remainingUses: Math.max(0, invite.maxUses - invite.usedCount),
+    expiresAt: invite.expiresAt
+  });
+});
+app.post("/api/redeem/:code", async (req, res) => {
+  const ip = getClientIp(req);
+  if (!checkRedeemRateLimit(ip)) {
+    res.status(429).json({ ok: false, error: "\u0421\u043B\u0438\u0448\u043A\u043E\u043C \u043C\u043D\u043E\u0433\u043E \u043F\u043E\u043F\u044B\u0442\u043E\u043A. \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 \u0447\u0435\u0440\u0435\u0437 \u043D\u0435\u0441\u043A\u043E\u043B\u044C\u043A\u043E \u043C\u0438\u043D\u0443\u0442." });
+    return;
+  }
+  recordRedeemAttempt(ip);
+  const rawCode = String(req.params.code || "").trim().toUpperCase().slice(0, 48);
+  const db = loadDb();
+  const invite = (db.invites || []).find((i) => i.code.toUpperCase() === rawCode);
+  if (!invite) {
+    res.status(404).json({ ok: false, error: inviteFailureMessage("not_found") });
+    return;
+  }
+  const check = isInviteRedeemable(invite);
+  if (!check.ok) {
+    res.status(410).json({ ok: false, error: inviteFailureMessage(check.reason) });
+    return;
+  }
+  const bodyParsed = z.object({ userName: z.string().max(40).optional() }).safeParse(req.body || {});
+  const cleanedName = bodyParsed.success ? (bodyParsed.data.userName || "").replace(/[^\p{L}\p{N}._\- ]/gu, "").trim().slice(0, 32) : "";
+  const suffix = crypto7.randomBytes(2).toString("hex");
+  const userName = cleanedName ? `${cleanedName}` : `guest-${suffix}`;
+  const finalName = db.users.some((u) => u.name.toLowerCase() === userName.toLowerCase()) ? `${userName}-${suffix}`.slice(0, 36) : userName;
+  const owner = getOwnerAdmin();
+  const assignedServerIds = invite.serverIds && invite.serverIds.length > 0 ? invite.serverIds.filter((id) => db.servers.some((s) => s.id === id)) : db.servers.filter((s) => s.enabled).map((s) => s.id);
+  const now = /* @__PURE__ */ new Date();
+  const nowIso = now.toISOString();
+  const expiresAt = !invite.onHold && invite.durationDays && invite.durationDays > 0 ? new Date(now.getTime() + invite.durationDays * 86400 * 1e3).toISOString().slice(0, 10) : null;
+  const newUser = {
+    id: crypto7.randomUUID(),
+    name: finalName,
+    uuid: crypto7.randomUUID(),
+    subToken: crypto7.randomBytes(18).toString("base64url"),
+    enabled: true,
+    trafficLimitGb: invite.trafficLimitGb,
+    uploadBytes: 0,
+    downloadBytes: 0,
+    expiresAt,
+    notes: `\u0410\u043A\u0442\u0438\u0432\u0438\u0440\u043E\u0432\u0430\u043D\u043E \u043F\u043E \u043A\u043E\u0434\u0443 ${invite.code}${invite.planName ? ` (${invite.planName})` : ""}`,
+    ownerAdminId: owner.id,
+    allowedServerIds: assignedServerIds,
+    protocol: invite.protocol || "vless-reality",
+    ssPassword: generateShadowsocks2022Key("2022-blake3-aes-256-gcm"),
+    hy2Password: generateHysteriaPassword(18),
+    trojanPassword: generateTrojanPassword(20),
+    maxDevices: invite.maxDevices,
+    onHold: Boolean(invite.onHold),
+    onHoldDays: invite.onHold ? invite.durationDays ?? 30 : null,
+    trafficResetStrategy: invite.trafficResetStrategy || "no_reset",
+    lastTrafficResetAt: nowIso,
+    squadIds: [],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    lastSeenAt: null,
+    disabledReason: null
+  };
+  db.users.unshift(newUser);
+  getOrCreateSubscription(newUser);
+  invite.usedCount += 1;
+  invite.redeemedUserIds = Array.isArray(invite.redeemedUserIds) ? [...invite.redeemedUserIds, newUser.id] : [newUser.id];
+  invite.updatedAt = nowIso;
+  saveDb();
+  syncAffectedServers(assignedServerIds, req);
+  addAudit({
+    actor: "invite-portal",
+    actorAdminId: null,
+    actorRole: "anonymous",
+    action: "invite.redeemed",
+    target: newUser.name,
+    objectType: "invite",
+    objectId: invite.id,
+    detail: `Code ${invite.code} redeemed (${invite.usedCount}/${invite.maxUses}) -> user ${newUser.name}`,
+    ip,
+    outcome: "success"
+  });
+  const baseUrl = resolvePublicBaseUrl(req);
+  const subscriptionUrl = `${baseUrl}/api/sub/${newUser.subToken}`;
+  const subPageUrl = `${baseUrl}/sub/${newUser.subToken}`;
+  const happDeepLink = buildHappAddDeepLink(`${subscriptionUrl}?format=happ`);
+  const qrDataUrl = await QRCode.toDataURL(subscriptionUrl, {
+    width: 240,
+    margin: 2,
+    color: { dark: "#0f172a", light: "#f8fafc" },
+    errorCorrectionLevel: "M"
+  });
+  res.status(201).json({
+    ok: true,
+    userName: newUser.name,
+    subscriptionUrl,
+    subPageUrl,
+    happDeepLink,
+    qrDataUrl
+  });
+});
 app.use("/api", (req, res, next) => {
-  if (req.path === "/auth/status" || req.path === "/auth/setup" || req.path === "/auth/login" || req.path === "/auth/logout" || req.path.startsWith("/sub/")) {
+  if (req.path === "/health" || req.path === "/auth/status" || req.path === "/auth/setup" || req.path === "/auth/login" || req.path === "/auth/logout" || req.path.startsWith("/sub/") || req.path.startsWith("/redeem/")) {
     next();
     return;
   }
   requireAuth(req, res, next);
 });
 app.use("/api", verifyCsrfProtection);
+app.get("/api/auth/sessions", (req, res) => {
+  const token = getSessionTokenFromRequest(req);
+  const list = listSessionsForAdmin(req.adminAccount.id, token);
+  res.json({ sessions: list });
+});
+app.post("/api/auth/sessions/revoke-others", (req, res) => {
+  const token = getSessionTokenFromRequest(req);
+  const admin = req.adminAccount;
+  revokeAllSessionsForAdmin(admin.id, token);
+  const list = listSessionsForAdmin(admin.id, token);
+  addAudit({
+    ...auditActor(req),
+    action: "auth.sessions_revoked_others",
+    target: admin.username,
+    objectType: "admin",
+    objectId: admin.id,
+    detail: "Revoked all other active sessions",
+    outcome: "success"
+  });
+  res.json({ ok: true, sessions: list });
+});
+app.delete("/api/auth/sessions/:id", (req, res) => {
+  const admin = req.adminAccount;
+  const sessionId = String(req.params.id || "").trim();
+  const removed = revokeSessionById(admin.id, sessionId);
+  if (!removed) {
+    res.status(404).json({ error: "\u0421\u0435\u0441\u0441\u0438\u044F \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430 \u0438\u043B\u0438 \u0443\u0436\u0435 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043D\u0430." });
+    return;
+  }
+  addAudit({
+    ...auditActor(req),
+    action: "auth.session_revoked",
+    target: admin.username,
+    objectType: "admin",
+    objectId: admin.id,
+    detail: `Revoked session ${sessionId}`,
+    outcome: "success"
+  });
+  const token = getSessionTokenFromRequest(req);
+  res.json({ ok: true, sessions: listSessionsForAdmin(admin.id, token) });
+});
 app.post("/api/auth/change-password", (req, res) => {
   const parsed = changePasswordSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -5006,8 +7115,8 @@ app.get("/api/dashboard", (req, res) => {
       ramPercent: hostMetrics.ramPercent,
       diskPercent: hostMetrics.diskPercent,
       uptimeSeconds: hostMetrics.uptimeSeconds,
-      hostname: os4.hostname(),
-      platform: `${os4.type()} ${os4.release()}`,
+      hostname: os5.hostname(),
+      platform: `${os5.type()} ${os5.release()}`,
       networkRxBytesPerSec: 0,
       networkTxBytesPerSec: 0,
       metricsSource: "local_host"
@@ -5069,7 +7178,11 @@ app.get("/api/dashboard", (req, res) => {
       vmess: visibleUsers.filter((u) => u.protocol === "vmess").length,
       trojan: visibleUsers.filter((u) => u.protocol === "trojan").length,
       shadowsocks: visibleUsers.filter((u) => u.protocol === "shadowsocks").length,
-      hysteria2: visibleUsers.filter((u) => u.protocol === "hysteria2").length
+      hysteria2: visibleUsers.filter((u) => u.protocol === "hysteria2").length,
+      tuic: visibleUsers.filter((u) => u.protocol === "tuic").length,
+      wireguard: visibleUsers.filter((u) => u.protocol === "wireguard").length,
+      socks: visibleUsers.filter((u) => u.protocol === "socks").length,
+      http: visibleUsers.filter((u) => u.protocol === "http").length
     },
     xray: {
       binaryAvailable: xrayInfo.available,
@@ -5113,15 +7226,40 @@ app.post("/api/admins", requireOwner, (req, res) => {
   const { hash, salt } = hashPassword(plainPassword);
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const allowedServerIds = parsed.data.allowedServerIds === void 0 ? db.servers.map((s) => s.id) : Array.from(new Set(parsed.data.allowedServerIds.filter((id) => db.servers.some((s) => s.id === id))));
+  const role = parsed.data.role || "admin";
+  const basePerms = role === "owner" ? {
+    canDeleteUsers: true,
+    canResetTraffic: true,
+    canManageSubscriptions: true,
+    canSyncServers: true,
+    canViewLogs: true,
+    canViewAudit: true,
+    canManageSquads: true,
+    canImportNodes: true
+  } : {
+    canDeleteUsers: false,
+    canResetTraffic: true,
+    canManageSubscriptions: true,
+    canSyncServers: false,
+    canViewLogs: false,
+    canViewAudit: true,
+    canManageSquads: false,
+    canImportNodes: false
+  };
+  const permissions = {
+    ...basePerms,
+    ...parsed.data.permissions || {}
+  };
   const newAdmin = {
-    id: `adm-${crypto6.randomUUID().slice(0, 8)}`,
+    id: `adm-${crypto7.randomUUID().slice(0, 8)}`,
     username: parsed.data.username,
     passwordHash: hash,
     passwordSalt: salt,
-    role: parsed.data.role || "admin",
+    role,
     enabled: parsed.data.enabled ?? true,
     mustChangePassword: parsed.data.mustChangePassword ?? Boolean(oneTimePassword),
     canManageAllUsers: parsed.data.canManageAllUsers ?? false,
+    permissions,
     maxUsers: parsed.data.maxUsers ?? null,
     maxTotalTrafficGb: parsed.data.maxTotalTrafficGb ?? null,
     allowedServerIds,
@@ -5176,6 +7314,21 @@ app.patch("/api/admins/:id", requireOwner, (req, res) => {
   if (parsed.data.canManageAllUsers !== void 0) {
     target.canManageAllUsers = parsed.data.canManageAllUsers;
     changes.push(`canManageAll=${target.canManageAllUsers}`);
+  }
+  if (parsed.data.permissions !== void 0) {
+    target.permissions = {
+      canDeleteUsers: false,
+      canResetTraffic: true,
+      canManageSubscriptions: true,
+      canSyncServers: false,
+      canViewLogs: false,
+      canViewAudit: true,
+      canManageSquads: false,
+      canImportNodes: false,
+      ...target.permissions || {},
+      ...parsed.data.permissions
+    };
+    changes.push("permissions updated");
   }
   if (parsed.data.maxUsers !== void 0) {
     target.maxUsers = parsed.data.maxUsers;
@@ -5238,6 +7391,26 @@ app.patch("/api/admins/:id", requireOwner, (req, res) => {
   });
   res.json({ admin: toSafeAdmin(target), oneTimePassword });
 });
+app.post("/api/admins/:id/revoke-sessions", requireOwner, (req, res) => {
+  const db = loadDb();
+  const target = db.admins.find((a) => a.id === req.params.id);
+  if (!target) {
+    res.status(404).json({ error: "Admin not found" });
+    return;
+  }
+  const keepCurrent = target.id === req.adminRecord?.id ? getSessionTokenFromRequest(req) : null;
+  revokeAllSessionsForAdmin(target.id, keepCurrent);
+  addAudit({
+    ...auditActor(req),
+    action: "admin.sessions_revoked",
+    target: target.username,
+    objectType: "admin",
+    objectId: target.id,
+    detail: "Owner revoked active sessions for administrator",
+    outcome: "warning"
+  });
+  res.json({ ok: true });
+});
 app.delete("/api/admins/:id", requireOwner, (req, res) => {
   const db = loadDb();
   const idx = db.admins.findIndex((a) => a.id === req.params.id);
@@ -5295,7 +7468,7 @@ app.post("/api/servers", requireOwner, async (req, res) => {
   const sid = parsed.data.shortIds?.[0] ? parsed.data.shortIds : [generateShortId(8)];
   const ssCipher = parsed.data.ssCipher || "2022-blake3-aes-256-gcm";
   const newServer = {
-    id: `srv-${crypto6.randomUUID().slice(0, 8)}`,
+    id: `srv-${crypto7.randomUUID().slice(0, 8)}`,
     name: parsed.data.name,
     address: parsed.data.address,
     country: parsed.data.country.toUpperCase(),
@@ -5350,8 +7523,8 @@ app.post("/api/servers", requireOwner, async (req, res) => {
     trojanSni: parsed.data.trojanSni?.trim() || parsed.data.sni,
     trojanAllowInsecure: parsed.data.trojanAllowInsecure ?? false,
     shareEnabled: true,
-    shareToken: crypto6.randomBytes(18).toString("base64url"),
-    shareUuid: crypto6.randomUUID(),
+    shareToken: crypto7.randomBytes(18).toString("base64url"),
+    shareUuid: crypto7.randomUUID(),
     shareSsPassword: generateShadowsocks2022Key(ssCipher),
     shareHy2Password: generateHysteriaPassword(18),
     shareTrojanPassword: generateTrojanPassword(20),
@@ -5379,6 +7552,60 @@ app.post("/api/servers", requireOwner, async (req, res) => {
   const baseUrl = resolvePublicBaseUrl(req);
   const share = await buildServerSharePayload(newServer, baseUrl);
   res.status(201).json({ server: toSafeServer(newServer, baseUrl), share });
+});
+app.post("/api/servers/import", async (req, res) => {
+  const actorAccount = req.adminAccount;
+  if (!hasAdminPermission(actorAccount, "canImportNodes")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0438\u043C\u043F\u043E\u0440\u0442\u0430 \u0443\u0437\u043B\u043E\u0432 \u043F\u043E \u0441\u0441\u044B\u043B\u043A\u0430\u043C." });
+    return;
+  }
+  const rawText = typeof req.body?.rawText === "string" ? req.body.rawText : "";
+  const enabled = typeof req.body?.enabled === "boolean" ? req.body.enabled : true;
+  if (!rawText.trim()) {
+    res.status(400).json({ error: "\u0412\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u0445\u043E\u0442\u044F \u0431\u044B \u043E\u0434\u043D\u0443 \u0441\u0441\u044B\u043B\u043A\u0443 \u0441\u0435\u0440\u0432\u0435\u0440\u0430 (ss://, vless://, vmess://, trojan://, hy2://, tuic://, wireguard://, socks5://, http://)." });
+    return;
+  }
+  if (rawText.length > 2e5) {
+    res.status(400).json({ error: "\u0421\u043B\u0438\u0448\u043A\u043E\u043C \u0431\u043E\u043B\u044C\u0448\u043E\u0439 \u0441\u043F\u0438\u0441\u043E\u043A \u0441\u0441\u044B\u043B\u043E\u043A (\u043C\u0430\u043A\u0441\u0438\u043C\u0443\u043C 200 \u041A\u0411 \u0437\u0430 \u043E\u0434\u0438\u043D \u0438\u043C\u043F\u043E\u0440\u0442)." });
+    return;
+  }
+  const { parsed, errors } = parseManyNodeUris(rawText);
+  if (parsed.length === 0) {
+    res.status(400).json({
+      error: errors[0]?.error || "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0440\u0430\u0441\u043F\u043E\u0437\u043D\u0430\u0442\u044C \u043D\u0438 \u043E\u0434\u043D\u043E\u0439 \u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u043E\u0439 \u0441\u0441\u044B\u043B\u043A\u0438.",
+      errors
+    });
+    return;
+  }
+  const db = loadDb();
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const createdRecords = [];
+  const baseUrl = resolvePublicBaseUrl(req);
+  for (const node of parsed) {
+    const newServer = createExternalStoredServer(node, { enabled, nowIso });
+    db.servers.push(newServer);
+    createdRecords.push(newServer);
+    if (actorAccount.role !== "owner") {
+      const admRecord = db.admins.find((a) => a.id === actorAccount.id);
+      if (admRecord && !admRecord.allowedServerIds.includes(newServer.id)) {
+        admRecord.allowedServerIds.push(newServer.id);
+      }
+    }
+  }
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "server.imported",
+    target: `${createdRecords.length} node(s)`,
+    objectType: "server",
+    objectId: createdRecords.map((s) => s.id).join(",").slice(0, 64),
+    detail: `Imported ${createdRecords.length} external node(s) (${Array.from(new Set(createdRecords.map((s) => s.externalProtocol))).join(", ")}); errors: ${errors.length}`,
+    outcome: createdRecords.length > 0 ? "success" : "warning"
+  });
+  res.status(201).json({
+    created: createdRecords.map((s) => toSafeServer(s, baseUrl)),
+    errors
+  });
 });
 app.patch("/api/servers/:id", requireOwner, (req, res) => {
   const parsed = updateServerSchema.safeParse(req.body);
@@ -5494,6 +7721,964 @@ app.delete("/api/servers/:id", requireOwner, (req, res) => {
   });
   res.json({ ok: true });
 });
+function createExternalStoredServer(node, opts) {
+  return {
+    id: `srv-${crypto7.randomUUID().slice(0, 8)}`,
+    name: node.name.slice(0, 64),
+    address: node.host,
+    country: node.countryCode || "UN",
+    port: node.port,
+    endpointUrl: "",
+    credentialsEncrypted: "",
+    sni: node.sni || node.host,
+    serverNames: [node.sni || node.host],
+    dest: `${node.sni || node.host}:${node.port}`,
+    fingerprint: "chrome",
+    flow: "",
+    networkType: "tcp",
+    publicKey: "",
+    privateKeyEncrypted: "",
+    shortIds: [""],
+    statsApiPort: 10085,
+    maxUsers: null,
+    maxMonthlyTrafficGb: null,
+    monthlyUsedBytes: 0,
+    enabled: opts.enabled,
+    isPrimary: false,
+    healthStatus: "unknown",
+    xrayRunning: false,
+    configValid: true,
+    cpuPercent: null,
+    ramPercent: null,
+    metricsSource: "unavailable",
+    latencyMs: null,
+    lastProbeError: null,
+    lastCheckedAt: null,
+    lastSyncedAt: opts.nowIso,
+    nodeMode: "external",
+    externalProtocol: node.protocol,
+    externalCipher: node.cipher || null,
+    externalUriEncrypted: encryptSecret(node.raw),
+    sourceSubId: opts.sourceSubId ?? null,
+    externalFingerprint: opts.fingerprint ?? computeNodeFingerprint(node),
+    ssEnabled: node.protocol === "shadowsocks",
+    ssPort: node.protocol === "shadowsocks" ? node.port : 8388,
+    ssCipher: node.protocol === "shadowsocks" && (node.cipher === "2022-blake3-aes-256-gcm" || node.cipher === "2022-blake3-aes-128-gcm" || node.cipher === "2022-blake3-chacha20-poly1305" || node.cipher === "aes-256-gcm" || node.cipher === "aes-128-gcm" || node.cipher === "chacha20-poly1305") ? node.cipher : "aes-256-gcm",
+    ssServerKeyEncrypted: "",
+    hy2Enabled: node.protocol === "hysteria2",
+    hy2Port: node.protocol === "hysteria2" ? node.port : 8443,
+    hy2Sni: node.sni || node.host,
+    hy2Insecure: Boolean(node.allowInsecure),
+    hy2ObfsPasswordEncrypted: "",
+    vmessEnabled: node.protocol === "vmess",
+    vmessPort: node.protocol === "vmess" ? node.port : 10086,
+    vmessNetwork: node.network === "tcp" ? "tcp" : "ws",
+    vmessSecurity: "auto",
+    vmessPath: node.path || "/vmess",
+    vmessHost: node.hostHeader || node.sni || "",
+    vmessTls: Boolean(node.tls),
+    trojanEnabled: node.protocol === "trojan",
+    trojanPort: node.protocol === "trojan" ? node.port : 8444,
+    trojanSni: node.sni || node.host,
+    trojanAllowInsecure: Boolean(node.allowInsecure),
+    shareEnabled: true,
+    shareToken: crypto7.randomBytes(18).toString("base64url"),
+    shareUuid: crypto7.randomUUID(),
+    shareSsPassword: "",
+    shareHy2Password: "",
+    shareTrojanPassword: "",
+    diskPercent: null,
+    tlsCertExpiresAt: null,
+    realityKeyRotatedAt: null,
+    realityKeyExpiresAt: null,
+    createdAt: opts.nowIso,
+    updatedAt: opts.nowIso
+  };
+}
+function previewSubUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl.trim());
+    const p = u.pathname.length > 18 ? `${u.pathname.slice(0, 14)}\u2026` : u.pathname;
+    return `${u.protocol}//${u.host}${p}`;
+  } catch {
+    return rawUrl.slice(0, 32);
+  }
+}
+async function syncSingleSubSource(source, rawUrl, actorAdmin) {
+  const db = loadDb();
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const result = await fetchAndParseSubscriptionUrl(rawUrl);
+  if (result.error) {
+    source.lastError = result.error;
+    source.lastSyncedAt = nowIso;
+    source.updatedAt = nowIso;
+    saveDb();
+    return {
+      createdCount: 0,
+      updatedCount: 0,
+      removedCount: 0,
+      duplicatesRemoved: result.duplicatesRemoved,
+      error: result.error
+    };
+  }
+  const sourceServers = db.servers.filter((s) => s.sourceSubId === source.id);
+  const existingByFp = /* @__PURE__ */ new Map();
+  for (const s of sourceServers) {
+    const fp = s.externalFingerprint || "";
+    if (fp) existingByFp.set(fp, s);
+  }
+  const otherFingerprints = /* @__PURE__ */ new Set();
+  for (const s of db.servers) {
+    if (s.nodeMode === "external" && s.sourceSubId !== source.id && s.externalFingerprint) {
+      otherFingerprints.add(s.externalFingerprint);
+    }
+  }
+  const seenInFeed = /* @__PURE__ */ new Set();
+  let createdCount = 0;
+  let updatedCount = 0;
+  let duplicatesSkipped = result.duplicatesRemoved;
+  for (const node of result.nodes) {
+    const fp = computeNodeFingerprint(node);
+    if (otherFingerprints.has(fp)) {
+      duplicatesSkipped++;
+      continue;
+    }
+    seenInFeed.add(fp);
+    const existing = existingByFp.get(fp);
+    if (existing) {
+      existing.name = node.name.slice(0, 64);
+      existing.address = node.host;
+      existing.port = node.port;
+      existing.country = node.countryCode || existing.country;
+      existing.sni = node.sni || node.host;
+      existing.externalProtocol = node.protocol;
+      existing.externalCipher = node.cipher || null;
+      existing.externalUriEncrypted = encryptSecret(node.raw);
+      existing.enabled = source.enabled;
+      existing.lastSyncedAt = nowIso;
+      existing.updatedAt = nowIso;
+      updatedCount++;
+    } else {
+      const srv = createExternalStoredServer(node, {
+        enabled: source.enabled,
+        nowIso,
+        sourceSubId: source.id,
+        fingerprint: fp
+      });
+      db.servers.push(srv);
+      if (actorAdmin.role !== "owner") {
+        const admRecord = db.admins.find((a) => a.id === actorAdmin.id);
+        if (admRecord && !admRecord.allowedServerIds.includes(srv.id)) {
+          admRecord.allowedServerIds.push(srv.id);
+        }
+      }
+      createdCount++;
+    }
+  }
+  const staleIds = new Set(
+    sourceServers.filter((s) => !s.externalFingerprint || !seenInFeed.has(s.externalFingerprint)).map((s) => s.id)
+  );
+  if (staleIds.size > 0) {
+    db.servers = db.servers.filter((s) => !staleIds.has(s.id));
+    for (const u of db.users) {
+      u.allowedServerIds = u.allowedServerIds.filter((id) => !staleIds.has(id));
+    }
+    for (const a of db.admins) {
+      a.allowedServerIds = a.allowedServerIds.filter((id) => !staleIds.has(id));
+    }
+  }
+  source.nodeCount = db.servers.filter((s) => s.sourceSubId === source.id).length;
+  source.lastDuplicatesRemoved = duplicatesSkipped;
+  source.lastError = null;
+  source.lastSyncedAt = nowIso;
+  source.updatedAt = nowIso;
+  saveDb();
+  return {
+    createdCount,
+    updatedCount,
+    removedCount: staleIds.size,
+    duplicatesRemoved: duplicatesSkipped,
+    error: null
+  };
+}
+var subSourceCreateSchema = z.object({
+  name: z.string().trim().min(1).max(64),
+  url: z.string().trim().url().max(2048),
+  enabled: z.boolean().optional()
+});
+var subSourceUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(64).optional(),
+  enabled: z.boolean().optional()
+});
+app.get("/api/sub-sources", (req, res) => {
+  if (!hasAdminPermission(req.adminAccount, "canImportNodes")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u043F\u0440\u043E\u0441\u043C\u043E\u0442\u0440\u0430 \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A\u043E\u0432 \u043F\u043E\u0434\u043F\u0438\u0441\u043E\u043A." });
+    return;
+  }
+  const db = loadDb();
+  const sources = (db.subSources || []).map(toSafeSubSource);
+  res.json({ sources });
+});
+app.post("/api/sub-sources", async (req, res) => {
+  const actor = req.adminAccount;
+  if (!hasAdminPermission(actor, "canImportNodes")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u0438\u044F \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A\u043E\u0432 \u043F\u043E\u0434\u043F\u0438\u0441\u043E\u043A." });
+    return;
+  }
+  const parsed = subSourceCreateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u043D\u0430\u0437\u0432\u0430\u043D\u0438\u0435 \u0438 \u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 URL \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438." });
+    return;
+  }
+  const db = loadDb();
+  if (!Array.isArray(db.subSources)) db.subSources = [];
+  if (db.subSources.length >= 25) {
+    res.status(400).json({ error: "\u0414\u043E\u0441\u0442\u0438\u0433\u043D\u0443\u0442 \u043B\u0438\u043C\u0438\u0442 \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A\u043E\u0432 \u043F\u043E\u0434\u043F\u0438\u0441\u043E\u043A (\u043C\u0430\u043A\u0441. 25)." });
+    return;
+  }
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const src = {
+    id: `subsrc-${crypto7.randomUUID().slice(0, 8)}`,
+    name: parsed.data.name,
+    urlEncrypted: encryptSecret(parsed.data.url),
+    urlPreview: previewSubUrl(parsed.data.url),
+    enabled: parsed.data.enabled ?? true,
+    nodeCount: 0,
+    lastDuplicatesRemoved: 0,
+    lastError: null,
+    lastSyncedAt: null,
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+  db.subSources.push(src);
+  saveDb();
+  const syncResult = await syncSingleSubSource(src, parsed.data.url, actor);
+  addAudit({
+    ...auditActor(req),
+    action: "sub_source.created",
+    target: src.name,
+    objectType: "system",
+    objectId: src.id,
+    detail: syncResult.error ? `Added source (${src.urlPreview}), initial sync failed: ${syncResult.error}` : `Added source (${src.urlPreview}): +${syncResult.createdCount} nodes, dupes skipped: ${syncResult.duplicatesRemoved}`,
+    outcome: syncResult.error ? "warning" : "success"
+  });
+  res.status(201).json({
+    source: toSafeSubSource(src),
+    ...syncResult
+  });
+});
+app.post("/api/sub-sources/sync-all", async (req, res) => {
+  const actor = req.adminAccount;
+  if (!hasAdminPermission(actor, "canImportNodes")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0441\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0430\u0446\u0438\u0438 \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A\u043E\u0432." });
+    return;
+  }
+  const db = loadDb();
+  const enabledSources = (db.subSources || []).filter((s) => s.enabled);
+  let synced = 0;
+  let failed = 0;
+  let createdCount = 0;
+  let updatedCount = 0;
+  let removedCount = 0;
+  let duplicatesRemoved = 0;
+  for (const src of enabledSources) {
+    const rawUrl = decryptSecret(src.urlEncrypted);
+    if (!rawUrl) {
+      failed++;
+      continue;
+    }
+    const r = await syncSingleSubSource(src, rawUrl, actor);
+    if (r.error) {
+      failed++;
+    } else {
+      synced++;
+      createdCount += r.createdCount;
+      updatedCount += r.updatedCount;
+      removedCount += r.removedCount;
+    }
+    duplicatesRemoved += r.duplicatesRemoved;
+  }
+  addAudit({
+    ...auditActor(req),
+    action: "sub_source.sync_all",
+    target: `${enabledSources.length} source(s)`,
+    objectType: "system",
+    objectId: "sub-sources",
+    detail: `Synced ${synced}/${enabledSources.length} (failed ${failed}): +${createdCount}, ~${updatedCount}, -${removedCount}, dupes ${duplicatesRemoved}`,
+    outcome: failed > 0 ? "warning" : "success"
+  });
+  res.json({
+    synced,
+    failed,
+    total: enabledSources.length,
+    createdCount,
+    updatedCount,
+    removedCount,
+    duplicatesRemoved
+  });
+});
+app.post("/api/sub-sources/:id/sync", async (req, res) => {
+  const actor = req.adminAccount;
+  if (!hasAdminPermission(actor, "canImportNodes")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0441\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0430\u0446\u0438\u0438 \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A\u043E\u0432." });
+    return;
+  }
+  const db = loadDb();
+  const src = (db.subSources || []).find((s) => s.id === req.params.id);
+  if (!src) {
+    res.status(404).json({ error: "\u0418\u0441\u0442\u043E\u0447\u043D\u0438\u043A \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
+    return;
+  }
+  const rawUrl = decryptSecret(src.urlEncrypted);
+  if (!rawUrl) {
+    res.status(400).json({ error: "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0440\u0430\u0441\u0448\u0438\u0444\u0440\u043E\u0432\u0430\u0442\u044C URL \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A\u0430." });
+    return;
+  }
+  const syncResult = await syncSingleSubSource(src, rawUrl, actor);
+  addAudit({
+    ...auditActor(req),
+    action: "sub_source.synced",
+    target: src.name,
+    objectType: "system",
+    objectId: src.id,
+    detail: syncResult.error ? `Sync failed: ${syncResult.error}` : `Synced: +${syncResult.createdCount}, ~${syncResult.updatedCount}, -${syncResult.removedCount}, dupes: ${syncResult.duplicatesRemoved}`,
+    outcome: syncResult.error ? "warning" : "success"
+  });
+  res.json({
+    source: toSafeSubSource(src),
+    ...syncResult
+  });
+});
+app.patch("/api/sub-sources/:id", (req, res) => {
+  const actor = req.adminAccount;
+  if (!hasAdminPermission(actor, "canImportNodes")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A\u043E\u0432." });
+    return;
+  }
+  const parsed = subSourceUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0435 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u044B." });
+    return;
+  }
+  const db = loadDb();
+  const src = (db.subSources || []).find((s) => s.id === req.params.id);
+  if (!src) {
+    res.status(404).json({ error: "\u0418\u0441\u0442\u043E\u0447\u043D\u0438\u043A \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
+    return;
+  }
+  if (parsed.data.name !== void 0) src.name = parsed.data.name;
+  if (parsed.data.enabled !== void 0) {
+    src.enabled = parsed.data.enabled;
+    for (const s of db.servers) {
+      if (s.sourceSubId === src.id) {
+        s.enabled = parsed.data.enabled;
+        s.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      }
+    }
+  }
+  src.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveDb();
+  res.json({ source: toSafeSubSource(src) });
+});
+app.delete("/api/sub-sources/:id", (req, res) => {
+  const actor = req.adminAccount;
+  if (!hasAdminPermission(actor, "canImportNodes")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u044F \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A\u043E\u0432." });
+    return;
+  }
+  const db = loadDb();
+  const idx = (db.subSources || []).findIndex((s) => s.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ error: "\u0418\u0441\u0442\u043E\u0447\u043D\u0438\u043A \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
+    return;
+  }
+  const [removed] = db.subSources.splice(idx, 1);
+  const removedServerIds = new Set(db.servers.filter((s) => s.sourceSubId === removed.id).map((s) => s.id));
+  db.servers = db.servers.filter((s) => s.sourceSubId !== removed.id);
+  for (const u of db.users) {
+    u.allowedServerIds = u.allowedServerIds.filter((id) => !removedServerIds.has(id));
+  }
+  for (const a of db.admins) {
+    a.allowedServerIds = a.allowedServerIds.filter((id) => !removedServerIds.has(id));
+  }
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "sub_source.deleted",
+    target: removed.name,
+    objectType: "system",
+    objectId: removed.id,
+    detail: `Deleted source and ${removedServerIds.size} attached node(s)`,
+    outcome: "warning"
+  });
+  res.json({ ok: true, removedNodes: removedServerIds.size });
+});
+app.post("/api/servers/deduplicate", (req, res) => {
+  const actor = req.adminAccount;
+  if (!hasAdminPermission(actor, "canImportNodes")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u043E\u0447\u0438\u0441\u0442\u043A\u0438 \u0434\u0443\u0431\u043B\u0438\u043A\u0430\u0442\u043E\u0432 \u0443\u0437\u043B\u043E\u0432." });
+    return;
+  }
+  const db = loadDb();
+  const score = (s) => {
+    let pts = 0;
+    if (s.enabled) pts += 100;
+    if (s.healthStatus === "healthy") pts += 50;
+    else if (s.healthStatus === "degraded") pts += 20;
+    if (s.latencyMs !== null && Number.isFinite(s.latencyMs)) {
+      pts += Math.max(0, 10 - s.latencyMs / 200);
+    }
+    return pts;
+  };
+  const keptByFp = /* @__PURE__ */ new Map();
+  const toRemoveIds = /* @__PURE__ */ new Set();
+  for (const s of db.servers) {
+    if (s.nodeMode !== "external" || !canAdminAccessServer(actor, s.id)) continue;
+    let fp = s.externalFingerprint || "";
+    if (!fp && s.externalUriEncrypted) {
+      const rawUri = decryptSecret(s.externalUriEncrypted);
+      const parsed = rawUri ? parseNodeUri(rawUri) : null;
+      if (parsed && !("error" in parsed)) {
+        fp = computeNodeFingerprint(parsed);
+        s.externalFingerprint = fp;
+      }
+    }
+    if (!fp) continue;
+    const prev = keptByFp.get(fp);
+    if (!prev) {
+      keptByFp.set(fp, s);
+      continue;
+    }
+    if (score(s) > score(prev)) {
+      toRemoveIds.add(prev.id);
+      keptByFp.set(fp, s);
+    } else {
+      toRemoveIds.add(s.id);
+    }
+  }
+  if (toRemoveIds.size > 0) {
+    db.servers = db.servers.filter((s) => !toRemoveIds.has(s.id));
+    for (const u of db.users) {
+      u.allowedServerIds = u.allowedServerIds.filter((id) => !toRemoveIds.has(id));
+    }
+    for (const a of db.admins) {
+      a.allowedServerIds = a.allowedServerIds.filter((id) => !toRemoveIds.has(id));
+    }
+    if (Array.isArray(db.subSources)) {
+      for (const src of db.subSources) {
+        src.nodeCount = db.servers.filter((s) => s.sourceSubId === src.id).length;
+      }
+    }
+    saveDb();
+    addAudit({
+      ...auditActor(req),
+      action: "server.deduplicated",
+      target: `${toRemoveIds.size} duplicate(s)`,
+      objectType: "server",
+      objectId: "dedup",
+      detail: `Removed ${toRemoveIds.size} duplicate external node(s)`,
+      outcome: "success"
+    });
+  }
+  res.json({
+    removed: toRemoveIds.size,
+    remaining: db.servers.filter((s) => s.nodeMode === "external" && canAdminAccessServer(actor, s.id)).length
+  });
+});
+app.post("/api/servers/prune-unreachable", (req, res) => {
+  const actor = req.adminAccount;
+  if (!hasAdminPermission(actor, "canImportNodes")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u044F \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B\u0445 \u0443\u0437\u043B\u043E\u0432." });
+    return;
+  }
+  const db = loadDb();
+  const toRemoveIds = new Set(
+    db.servers.filter(
+      (s) => s.nodeMode === "external" && s.healthStatus === "unreachable" && canAdminAccessServer(actor, s.id)
+    ).map((s) => s.id)
+  );
+  if (toRemoveIds.size > 0) {
+    db.servers = db.servers.filter((s) => !toRemoveIds.has(s.id));
+    for (const u of db.users) {
+      u.allowedServerIds = u.allowedServerIds.filter((id) => !toRemoveIds.has(id));
+    }
+    for (const a of db.admins) {
+      a.allowedServerIds = a.allowedServerIds.filter((id) => !toRemoveIds.has(id));
+    }
+    if (Array.isArray(db.subSources)) {
+      for (const src of db.subSources) {
+        src.nodeCount = db.servers.filter((s) => s.sourceSubId === src.id).length;
+      }
+    }
+    saveDb();
+    addAudit({
+      ...auditActor(req),
+      action: "server.pruned_unreachable",
+      target: `${toRemoveIds.size} node(s)`,
+      objectType: "server",
+      objectId: "prune",
+      detail: `Removed ${toRemoveIds.size} unreachable external node(s)`,
+      outcome: "warning"
+    });
+  }
+  res.json({
+    removed: toRemoveIds.size,
+    remaining: db.servers.filter((s) => canAdminAccessServer(actor, s.id)).length
+  });
+});
+app.get("/api/servers/export-uri", (req, res) => {
+  const actor = req.adminAccount;
+  if (!hasAdminPermission(actor, "canImportNodes")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u044D\u043A\u0441\u043F\u043E\u0440\u0442\u0430 URI \u0443\u0437\u043B\u043E\u0432." });
+    return;
+  }
+  const db = loadDb();
+  const uris = [];
+  for (const s of db.servers) {
+    if (s.nodeMode !== "external" || !canAdminAccessServer(actor, s.id)) continue;
+    if (!s.externalUriEncrypted) continue;
+    const raw = decryptSecret(s.externalUriEncrypted).trim();
+    if (raw) uris.push(raw);
+  }
+  res.json({
+    count: uris.length,
+    text: uris.join("\n")
+  });
+});
+var bulkRenameSchema = z.object({
+  scope: z.enum(["all_external", "source", "ids"]),
+  sourceSubId: z.string().max(120).optional(),
+  serverIds: z.array(z.string().max(120)).max(500).optional(),
+  prefix: z.string().max(24).optional(),
+  suffix: z.string().max(24).optional(),
+  find: z.string().max(48).optional(),
+  replace: z.string().max(48).optional(),
+  trimSpaces: z.boolean().optional()
+});
+app.post("/api/servers/bulk-rename", (req, res) => {
+  const actor = req.adminAccount;
+  if (!hasAdminPermission(actor, "canImportNodes")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u043C\u0430\u0441\u0441\u043E\u0432\u043E\u0433\u043E \u043F\u0435\u0440\u0435\u0438\u043C\u0435\u043D\u043E\u0432\u0430\u043D\u0438\u044F \u0443\u0437\u043B\u043E\u0432." });
+    return;
+  }
+  const parsed = bulkRenameSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0435 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u044B \u043F\u0435\u0440\u0435\u0438\u043C\u0435\u043D\u043E\u0432\u0430\u043D\u0438\u044F." });
+    return;
+  }
+  const { scope, sourceSubId, serverIds, prefix, suffix, find, replace, trimSpaces } = parsed.data;
+  if (!prefix && !suffix && !find) {
+    res.status(400).json({ error: "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u043F\u0440\u0435\u0444\u0438\u043A\u0441, \u0441\u0443\u0444\u0444\u0438\u043A\u0441 \u0438\u043B\u0438 \u0442\u0435\u043A\u0441\u0442 \u0434\u043B\u044F \u0437\u0430\u043C\u0435\u043D\u044B." });
+    return;
+  }
+  const db = loadDb();
+  const idSet = new Set(serverIds || []);
+  let updatedCount = 0;
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  for (const s of db.servers) {
+    if (!canAdminAccessServer(actor, s.id)) continue;
+    const matched = scope === "all_external" ? s.nodeMode === "external" : scope === "source" ? s.nodeMode === "external" && Boolean(sourceSubId) && s.sourceSubId === sourceSubId : idSet.has(s.id);
+    if (!matched) continue;
+    const nextName = applyRenameTransform(s.name, { prefix, suffix, find, replace, trimSpaces });
+    if (nextName !== s.name) {
+      s.name = nextName;
+      s.updatedAt = nowIso;
+      updatedCount += 1;
+    }
+  }
+  if (updatedCount > 0) {
+    saveDb();
+    addAudit({
+      ...auditActor(req),
+      action: "server.bulk_renamed",
+      target: `${updatedCount} server(s)`,
+      objectType: "server",
+      objectId: scope,
+      detail: `Renamed ${updatedCount} server(s) (scope=${scope})`,
+      outcome: "success"
+    });
+  }
+  res.json({ updatedCount });
+});
+var planSchema = z.object({
+  name: z.string().trim().min(2).max(48),
+  description: z.string().trim().max(180).optional(),
+  trafficLimitGb: z.number().min(0).max(1e5).nullable().optional(),
+  durationDays: z.number().int().min(1).max(3650).nullable().optional(),
+  maxDevices: z.number().int().min(1).max(50).nullable().optional(),
+  onHold: z.boolean().optional(),
+  trafficResetStrategy: resetStrategyEnum.optional(),
+  protocol: protocolEnum.optional(),
+  serverIds: z.array(z.string().max(120)).max(200).optional()
+});
+app.get("/api/plans", (_req, res) => {
+  const db = loadDb();
+  res.json({ plans: db.plans || [] });
+});
+app.post("/api/plans", (req, res) => {
+  const actor = req.adminAccount;
+  if (actor.role !== "owner" && !actor.permissions?.canManageSquads) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0441\u043E\u0437\u0434\u0430\u043D\u0438\u044F \u0442\u0430\u0440\u0438\u0444\u043E\u0432." });
+    return;
+  }
+  const parsed = planSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u044B \u0442\u0430\u0440\u0438\u0444\u0430." });
+    return;
+  }
+  const db = loadDb();
+  if (!Array.isArray(db.plans)) db.plans = [];
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const plan = {
+    id: `plan-${crypto7.randomBytes(6).toString("hex")}`,
+    name: parsed.data.name,
+    description: parsed.data.description || "",
+    trafficLimitGb: parsed.data.trafficLimitGb && parsed.data.trafficLimitGb > 0 ? parsed.data.trafficLimitGb : null,
+    durationDays: parsed.data.durationDays ?? null,
+    maxDevices: parsed.data.maxDevices ?? null,
+    onHold: Boolean(parsed.data.onHold),
+    trafficResetStrategy: parsed.data.trafficResetStrategy || "no_reset",
+    protocol: parsed.data.protocol || "vless-reality",
+    serverIds: Array.from(new Set(parsed.data.serverIds || [])).filter(
+      (id) => db.servers.some((s) => s.id === id)
+    ),
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+  db.plans.unshift(plan);
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "plan.created",
+    target: plan.name,
+    objectType: "plan",
+    objectId: plan.id,
+    detail: `Traffic=${plan.trafficLimitGb ?? "unlimited"}GB, Days=${plan.durationDays ?? "unlimited"}`,
+    outcome: "success"
+  });
+  res.status(201).json({ plan });
+});
+app.patch("/api/plans/:id", (req, res) => {
+  const actor = req.adminAccount;
+  if (actor.role !== "owner" && !actor.permissions?.canManageSquads) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u0442\u0430\u0440\u0438\u0444\u043E\u0432." });
+    return;
+  }
+  const parsed = planSchema.partial().safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0435 \u0434\u0430\u043D\u043D\u044B\u0435 \u0442\u0430\u0440\u0438\u0444\u0430." });
+    return;
+  }
+  const db = loadDb();
+  const plan = (db.plans || []).find((p) => p.id === req.params.id);
+  if (!plan) {
+    res.status(404).json({ error: "\u0422\u0430\u0440\u0438\u0444 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
+    return;
+  }
+  if (parsed.data.name !== void 0) plan.name = parsed.data.name;
+  if (parsed.data.description !== void 0) plan.description = parsed.data.description;
+  if (parsed.data.trafficLimitGb !== void 0) {
+    plan.trafficLimitGb = parsed.data.trafficLimitGb && parsed.data.trafficLimitGb > 0 ? parsed.data.trafficLimitGb : null;
+  }
+  if (parsed.data.durationDays !== void 0) plan.durationDays = parsed.data.durationDays ?? null;
+  if (parsed.data.maxDevices !== void 0) plan.maxDevices = parsed.data.maxDevices ?? null;
+  if (parsed.data.onHold !== void 0) plan.onHold = parsed.data.onHold;
+  if (parsed.data.trafficResetStrategy !== void 0) plan.trafficResetStrategy = parsed.data.trafficResetStrategy;
+  if (parsed.data.protocol !== void 0) plan.protocol = parsed.data.protocol;
+  if (parsed.data.serverIds !== void 0) {
+    plan.serverIds = Array.from(new Set(parsed.data.serverIds)).filter(
+      (id) => db.servers.some((s) => s.id === id)
+    );
+  }
+  plan.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveDb();
+  res.json({ plan });
+});
+app.delete("/api/plans/:id", (req, res) => {
+  const actor = req.adminAccount;
+  if (actor.role !== "owner" && !actor.permissions?.canManageSquads) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u044F \u0442\u0430\u0440\u0438\u0444\u043E\u0432." });
+    return;
+  }
+  const db = loadDb();
+  const before = (db.plans || []).length;
+  db.plans = (db.plans || []).filter((p) => p.id !== req.params.id);
+  if (db.plans.length === before) {
+    res.status(404).json({ error: "\u0422\u0430\u0440\u0438\u0444 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
+    return;
+  }
+  saveDb();
+  res.json({ ok: true });
+});
+var createInvitesSchema = z.object({
+  planId: z.string().max(120).nullable().optional(),
+  planName: z.string().trim().max(48).optional(),
+  trafficLimitGb: z.number().min(0).max(1e5).nullable().optional(),
+  durationDays: z.number().int().min(1).max(3650).nullable().optional(),
+  maxDevices: z.number().int().min(1).max(50).nullable().optional(),
+  onHold: z.boolean().optional(),
+  trafficResetStrategy: resetStrategyEnum.optional(),
+  protocol: protocolEnum.optional(),
+  serverIds: z.array(z.string().max(120)).max(200).optional(),
+  count: z.number().int().min(1).max(50).optional(),
+  prefix: z.string().trim().max(8).optional(),
+  maxUses: z.number().int().min(1).max(1e4).optional(),
+  expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  note: z.string().trim().max(140).optional()
+});
+app.get("/api/invites", (req, res) => {
+  const db = loadDb();
+  const baseUrl = resolvePublicBaseUrl(req);
+  const invites = (db.invites || []).map((i) => ({
+    ...i,
+    redeemUrl: `${baseUrl}/redeem/${encodeURIComponent(i.code)}`
+  }));
+  res.json({ invites });
+});
+app.post("/api/invites", (req, res) => {
+  const actor = req.adminAccount;
+  if (actor.role !== "owner" && !actor.permissions?.canManageSubscriptions) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0433\u0435\u043D\u0435\u0440\u0430\u0446\u0438\u0438 \u043F\u0440\u043E\u043C\u043E\u043A\u043E\u0434\u043E\u0432." });
+    return;
+  }
+  const parsed = createInvitesSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u044B \u043F\u0440\u043E\u043C\u043E\u043A\u043E\u0434\u0430." });
+    return;
+  }
+  const db = loadDb();
+  if (!Array.isArray(db.invites)) db.invites = [];
+  const plan = parsed.data.planId ? (db.plans || []).find((p) => p.id === parsed.data.planId) : void 0;
+  const count = parsed.data.count ?? 1;
+  const prefix = parsed.data.prefix || "VPN";
+  const maxUses = parsed.data.maxUses ?? 1;
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const existingCodes = new Set(db.invites.map((i) => i.code.toUpperCase()));
+  const created = [];
+  for (let i = 0; i < count; i++) {
+    let code = generateInviteCode(prefix);
+    let guard = 0;
+    while (existingCodes.has(code.toUpperCase()) && guard < 10) {
+      code = generateInviteCode(prefix);
+      guard++;
+    }
+    existingCodes.add(code.toUpperCase());
+    const item = {
+      id: `inv-${crypto7.randomBytes(6).toString("hex")}`,
+      code,
+      planId: plan?.id ?? null,
+      planName: plan?.name || parsed.data.planName || "\u0418\u043D\u0434\u0438\u0432\u0438\u0434\u0443\u0430\u043B\u044C\u043D\u044B\u0439 \u0434\u043E\u0441\u0442\u0443\u043F",
+      trafficLimitGb: plan !== void 0 ? plan.trafficLimitGb : parsed.data.trafficLimitGb && parsed.data.trafficLimitGb > 0 ? parsed.data.trafficLimitGb : null,
+      durationDays: plan !== void 0 ? plan.durationDays : parsed.data.durationDays ?? 30,
+      maxDevices: plan !== void 0 ? plan.maxDevices : parsed.data.maxDevices ?? null,
+      onHold: plan !== void 0 ? plan.onHold : Boolean(parsed.data.onHold),
+      trafficResetStrategy: plan !== void 0 ? plan.trafficResetStrategy : parsed.data.trafficResetStrategy || "no_reset",
+      protocol: plan !== void 0 ? plan.protocol : parsed.data.protocol || "vless-reality",
+      serverIds: plan !== void 0 ? [...plan.serverIds] : Array.from(new Set(parsed.data.serverIds || [])).filter(
+        (id) => db.servers.some((s) => s.id === id)
+      ),
+      maxUses,
+      usedCount: 0,
+      expiresAt: parsed.data.expiresAt ?? null,
+      enabled: true,
+      createdBy: actor.username,
+      redeemedUserIds: [],
+      note: parsed.data.note || "",
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+    db.invites.unshift(item);
+    created.push(item);
+  }
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "invite.created_batch",
+    target: `${created.length} code(s)`,
+    objectType: "invite",
+    objectId: created[0]?.id || "batch",
+    detail: `Generated ${created.length} invite code(s) for plan "${created[0]?.planName || ""}"`,
+    outcome: "success"
+  });
+  const baseUrl = resolvePublicBaseUrl(req);
+  res.status(201).json({
+    invites: created.map((i) => ({ ...i, redeemUrl: `${baseUrl}/redeem/${encodeURIComponent(i.code)}` }))
+  });
+});
+app.post("/api/invites/:id/toggle", (req, res) => {
+  const actor = req.adminAccount;
+  if (actor.role !== "owner" && !actor.permissions?.canManageSubscriptions) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432." });
+    return;
+  }
+  const db = loadDb();
+  const invite = (db.invites || []).find((i) => i.id === req.params.id);
+  if (!invite) {
+    res.status(404).json({ error: "\u041A\u043E\u0434 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
+    return;
+  }
+  invite.enabled = !invite.enabled;
+  invite.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveDb();
+  res.json({ invite });
+});
+app.delete("/api/invites/:id", (req, res) => {
+  const actor = req.adminAccount;
+  if (actor.role !== "owner" && !actor.permissions?.canManageSubscriptions) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432." });
+    return;
+  }
+  const db = loadDb();
+  const before = (db.invites || []).length;
+  db.invites = (db.invites || []).filter((i) => i.id !== req.params.id);
+  if (db.invites.length === before) {
+    res.status(404).json({ error: "\u041A\u043E\u0434 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
+    return;
+  }
+  saveDb();
+  res.json({ ok: true });
+});
+app.get("/api/analytics", (req, res) => {
+  const actor = req.adminAccount;
+  const db = loadDb();
+  const now = /* @__PURE__ */ new Date();
+  const visibleUsers = db.users.filter((u) => canAdminAccessUser(actor, u));
+  const visibleServers = db.servers.filter((s) => canAdminAccessServer(actor, s.id));
+  const invites = db.invites || [];
+  const statusCounts = { active: 0, disabled: 0, expired: 0, over_limit: 0 };
+  let totalTrafficBytes = 0;
+  let expiringSoon = 0;
+  for (const u of visibleUsers) {
+    const st = getUserStatus(u, now);
+    statusCounts[st] += 1;
+    totalTrafficBytes += u.uploadBytes + u.downloadBytes;
+    if (u.expiresAt) {
+      const target = Date.parse(`${u.expiresAt}T23:59:59Z`);
+      if (!Number.isNaN(target) && target >= now.getTime() && target - now.getTime() <= 7 * 86400 * 1e3) {
+        expiringSoon += 1;
+      }
+    }
+  }
+  const protoMap = /* @__PURE__ */ new Map();
+  const countryMap = /* @__PURE__ */ new Map();
+  const healthCounts = { healthy: 0, degraded: 0, unreachable: 0, unknown: 0 };
+  const latencies = [];
+  for (const s of visibleServers) {
+    healthCounts[s.healthStatus] += 1;
+    const proto = s.nodeMode === "external" ? s.externalProtocol || "other" : "vless-reality";
+    protoMap.set(proto, (protoMap.get(proto) || 0) + 1);
+    const country = s.country?.trim() || "??";
+    const prev = countryMap.get(country) || { count: 0, healthy: 0 };
+    prev.count += 1;
+    if (s.healthStatus === "healthy") prev.healthy += 1;
+    countryMap.set(country, prev);
+    if (typeof s.latencyMs === "number" && Number.isFinite(s.latencyMs)) {
+      latencies.push(s.latencyMs);
+    }
+  }
+  const avgLatencyMs = latencies.length > 0 ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : null;
+  const summary = {
+    generatedAt: now.toISOString(),
+    totals: {
+      users: visibleUsers.length,
+      activeUsers: statusCounts.active,
+      expiringSoon,
+      totalTrafficBytes,
+      servers: visibleServers.length,
+      healthyServers: healthCounts.healthy,
+      unreachableServers: healthCounts.unreachable,
+      avgLatencyMs,
+      plansCount: (db.plans || []).length,
+      invitesTotal: invites.length,
+      invitesActive: invites.filter((i) => isInviteRedeemable(i, now).ok).length,
+      invitesRedeemed: invites.reduce((acc, i) => acc + i.usedCount, 0)
+    },
+    userStatuses: [
+      { status: "active", label: "\u0410\u043A\u0442\u0438\u0432\u043D\u044B\u0435", count: statusCounts.active },
+      { status: "disabled", label: "\u041E\u0442\u043A\u043B\u044E\u0447\u0435\u043D\u044B", count: statusCounts.disabled },
+      { status: "expired", label: "\u0418\u0441\u0442\u0435\u043A\u043B\u0438", count: statusCounts.expired },
+      { status: "over_limit", label: "\u041B\u0438\u043C\u0438\u0442", count: statusCounts.over_limit }
+    ],
+    serversByProtocol: Array.from(protoMap.entries()).map(([protocol, count]) => ({ protocol, count })).sort((a, b) => b.count - a.count),
+    serversByCountry: Array.from(countryMap.entries()).map(([country, v]) => ({ country, count: v.count, healthy: v.healthy })).sort((a, b) => b.count - a.count).slice(0, 10),
+    serverHealth: [
+      { status: "healthy", label: "\u0416\u0438\u0432\u044B\u0435", count: healthCounts.healthy },
+      { status: "degraded", label: "\u0414\u0435\u0433\u0440\u0430\u0434\u0430\u0446\u0438\u044F", count: healthCounts.degraded },
+      { status: "unreachable", label: "\u041D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B", count: healthCounts.unreachable },
+      { status: "unknown", label: "\u041D\u0435 \u043F\u0440\u043E\u0432\u0435\u0440\u0435\u043D\u044B", count: healthCounts.unknown }
+    ],
+    fastestServers: visibleServers.map((s) => ({
+      id: s.id,
+      name: s.name,
+      country: s.country || "??",
+      protocol: s.nodeMode === "external" ? s.externalProtocol || "other" : "vless-reality",
+      healthStatus: s.healthStatus,
+      latencyMs: typeof s.latencyMs === "number" && Number.isFinite(s.latencyMs) ? s.latencyMs : null,
+      activeUserCount: visibleUsers.filter(
+        (u) => u.allowedServerIds.includes(s.id) && isUserEligibleForConfig(u, now)
+      ).length
+    })).sort((a, b) => (a.latencyMs ?? 999999) - (b.latencyMs ?? 999999)).slice(0, 12),
+    topUsers: [...visibleUsers].map((u) => ({
+      id: u.id,
+      name: u.name,
+      status: getUserStatus(u, now),
+      usedBytes: u.uploadBytes + u.downloadBytes,
+      trafficLimitGb: u.trafficLimitGb,
+      protocol: u.protocol
+    })).sort((a, b) => b.usedBytes - a.usedBytes).slice(0, 10),
+    admins: (actor.role === "owner" ? db.admins : db.admins.filter((a) => a.id === actor.id)).map((a) => {
+      const owned = db.users.filter((u) => u.ownerAdminId === a.id);
+      return {
+        id: a.id,
+        username: a.username,
+        role: a.role,
+        userCount: owned.length,
+        maxUsers: a.role === "owner" ? null : a.maxUsers,
+        totalTrafficBytes: owned.reduce((acc, u) => acc + u.uploadBytes + u.downloadBytes, 0)
+      };
+    })
+  };
+  res.json(summary);
+});
+app.post("/api/servers/health-check-all", async (req, res) => {
+  const actor = req.adminAccount;
+  if (!hasAdminPermission(actor, "canSyncServers")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u043C\u0430\u0441\u0441\u043E\u0432\u043E\u0439 \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438 \u0441\u0435\u0440\u0432\u0435\u0440\u043E\u0432." });
+    return;
+  }
+  const db = loadDb();
+  const targets = db.servers.filter((s) => s.enabled && canAdminAccessServer(actor, s.id));
+  const batchSize = 6;
+  for (let i = 0; i < targets.length; i += batchSize) {
+    const batch = targets.slice(i, i + batchSize);
+    await Promise.all(batch.map((srv) => runServerHealthCheck(srv)));
+  }
+  let healthy = 0;
+  let degraded = 0;
+  let unreachable = 0;
+  for (const s of targets) {
+    if (s.healthStatus === "healthy") healthy++;
+    else if (s.healthStatus === "degraded") degraded++;
+    else if (s.healthStatus === "unreachable") unreachable++;
+  }
+  addAudit({
+    ...auditActor(req),
+    action: "server.health_check_all",
+    target: `${targets.length} server(s)`,
+    objectType: "server",
+    objectId: "bulk",
+    detail: `Checked ${targets.length}: healthy=${healthy}, degraded=${degraded}, unreachable=${unreachable}`,
+    outcome: unreachable > 0 ? "warning" : "success"
+  });
+  const baseUrl = resolvePublicBaseUrl(req);
+  res.json({
+    checked: targets.length,
+    healthy,
+    degraded,
+    unreachable,
+    servers: targets.map((s) => toSafeServer(s, baseUrl))
+  });
+});
 app.post("/api/servers/:id/health-check", async (req, res) => {
   const db = loadDb();
   const srv = db.servers.find((s) => s.id === req.params.id);
@@ -5503,6 +8688,10 @@ app.post("/api/servers/:id/health-check", async (req, res) => {
   }
   if (!canAdminAccessServer(req.adminAccount, srv.id)) {
     res.status(403).json({ error: "Not allowed to inspect this server." });
+    return;
+  }
+  if (!hasAdminPermission(req.adminAccount, "canSyncServers")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438 \u0441\u0435\u0440\u0432\u0435\u0440\u043E\u0432." });
     return;
   }
   await runServerHealthCheck(srv);
@@ -5529,6 +8718,10 @@ app.post("/api/servers/:id/sync", (req, res) => {
   }
   if (!canAdminAccessServer(req.adminAccount, srv.id)) {
     res.status(403).json({ error: "Not allowed to sync this server." });
+    return;
+  }
+  if (!hasAdminPermission(req.adminAccount, "canSyncServers")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0441\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0430\u0446\u0438\u0438 \u0441\u0435\u0440\u0432\u0435\u0440\u043E\u0432." });
     return;
   }
   const actor = auditActor(req);
@@ -5813,10 +9006,10 @@ app.post("/api/users", (req, res) => {
   }
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const newUser = {
-    id: crypto6.randomUUID(),
+    id: crypto7.randomUUID(),
     name: parsed.data.name,
-    uuid: crypto6.randomUUID(),
-    subToken: crypto6.randomBytes(18).toString("base64url"),
+    uuid: crypto7.randomUUID(),
+    subToken: crypto7.randomBytes(18).toString("base64url"),
     enabled: parsed.data.enabled ?? true,
     trafficLimitGb,
     uploadBytes: 0,
@@ -5864,7 +9057,16 @@ app.post("/api/users/bulk", (req, res) => {
   }
   const db = loadDb();
   const actor = req.adminAccount;
+  if (parsed.data.action === "reset_traffic" && !hasAdminPermission(actor, "canResetTraffic")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0441\u0431\u0440\u043E\u0441\u0430 \u0442\u0440\u0430\u0444\u0438\u043A\u0430 \u043A\u043B\u0438\u0435\u043D\u0442\u043E\u0432." });
+    return;
+  }
+  if (parsed.data.action === "delete" && !hasAdminPermission(actor, "canDeleteUsers")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u044F \u043A\u043B\u0438\u0435\u043D\u0442\u043E\u0432." });
+    return;
+  }
   const affectedServerIds = [];
+  const deletedUserIds = /* @__PURE__ */ new Set();
   let updatedCount = 0;
   let skippedCount = 0;
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
@@ -5872,6 +9074,12 @@ app.post("/api/users/bulk", (req, res) => {
     const user = db.users.find((u) => u.id === id);
     if (!user || !canAdminAccessUser(actor, user)) {
       skippedCount++;
+      continue;
+    }
+    if (parsed.data.action === "delete") {
+      deletedUserIds.add(user.id);
+      affectedServerIds.push(...user.allowedServerIds);
+      updatedCount++;
       continue;
     }
     if (parsed.data.action === "disable") {
@@ -5899,6 +9107,16 @@ app.post("/api/users/bulk", (req, res) => {
     affectedServerIds.push(...user.allowedServerIds);
     updatedCount++;
   }
+  if (deletedUserIds.size > 0) {
+    db.users = db.users.filter((u) => !deletedUserIds.has(u.id));
+    db.subscriptions = db.subscriptions.filter((sub) => !deletedUserIds.has(sub.userId));
+    for (const key of Object.keys(db.userServerTraffic)) {
+      const [uid] = key.split(":");
+      if (deletedUserIds.has(uid)) {
+        delete db.userServerTraffic[key];
+      }
+    }
+  }
   saveDb();
   if (affectedServerIds.length > 0) syncAffectedServers(affectedServerIds, req);
   addAudit({
@@ -5907,8 +9125,8 @@ app.post("/api/users/bulk", (req, res) => {
     target: `${updatedCount} user(s)`,
     objectType: "user_batch",
     objectId: parsed.data.action,
-    detail: `Updated ${updatedCount}, skipped ${skippedCount}${parsed.data.days ? ` (+${parsed.data.days} days)` : ""}`,
-    outcome: updatedCount > 0 ? "success" : "warning"
+    detail: `${parsed.data.action === "delete" ? "Deleted" : "Updated"} ${updatedCount}, skipped ${skippedCount}${parsed.data.days ? ` (+${parsed.data.days} days)` : ""}`,
+    outcome: updatedCount > 0 ? parsed.data.action === "delete" ? "warning" : "success" : "warning"
   });
   res.json({ ok: true, updatedCount, skippedCount });
 });
@@ -5999,6 +9217,10 @@ app.patch("/api/users/:id", (req, res) => {
     changes.push(`squads=${user.squadIds.length}`);
   }
   if (parsed.data.resetTraffic) {
+    if (!hasAdminPermission(actor, "canResetTraffic")) {
+      res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0441\u0431\u0440\u043E\u0441\u0430 \u0442\u0440\u0430\u0444\u0438\u043A\u0430 \u043A\u043B\u0438\u0435\u043D\u0442\u043E\u0432." });
+      return;
+    }
     user.uploadBytes = 0;
     user.downloadBytes = 0;
     user.disabledReason = null;
@@ -6012,7 +9234,7 @@ app.patch("/api/users/:id", (req, res) => {
     changes.push("traffic reset");
   }
   if (parsed.data.regenerateUuid) {
-    user.uuid = crypto6.randomUUID();
+    user.uuid = crypto7.randomUUID();
     user.ssPassword = generateShadowsocks2022Key("2022-blake3-aes-256-gcm");
     user.hy2Password = generateHysteriaPassword(18);
     rotateUserSubscriptionToken(user);
@@ -6048,6 +9270,10 @@ app.delete("/api/users/:id", (req, res) => {
   const target = db.users[idx];
   if (!canAdminAccessUser(actor, target)) {
     res.status(403).json({ error: "You do not have permission to delete this user." });
+    return;
+  }
+  if (!hasAdminPermission(actor, "canDeleteUsers")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u044F \u043A\u043B\u0438\u0435\u043D\u0442\u043E\u0432." });
     return;
   }
   const affectedServers = [...target.allowedServerIds];
@@ -6095,7 +9321,7 @@ app.get("/api/users/:id/config", async (req, res) => {
   const allLinks = buildAllProtocolLinks(user, assignedTargets, tpl);
   const primaryServer = db.servers.find((s) => s.enabled && user.allowedServerIds.includes(s.id)) || getPrimaryServer();
   const primaryTarget = assignedTargets[0] || (primaryServer ? serverToSubTarget(primaryServer) : null);
-  const primaryLink = vlessLinks[0]?.link || vmessLinks[0]?.link || trojanLinks[0]?.link || ssLinks[0]?.link || hy2Links[0]?.link || "";
+  const primaryLink = vlessLinks[0]?.link || vmessLinks[0]?.link || trojanLinks[0]?.link || ssLinks[0]?.link || hy2Links[0]?.link || allLinks[0]?.link || "";
   const sub = getOrCreateSubscription(user);
   const subscriptionUrl = `${baseUrl}/api/sub/${user.subToken}`;
   const subPageUrl = `${baseUrl}/sub/${user.subToken}`;
@@ -6188,6 +9414,10 @@ app.post("/api/users/:id/subscription/rotate", (req, res) => {
     res.status(403).json({ error: "You do not have permission to rotate this subscription." });
     return;
   }
+  if (!hasAdminPermission(req.adminAccount, "canManageSubscriptions")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0443\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u0438\u044F \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0430\u043C\u0438." });
+    return;
+  }
   const nextSub = rotateUserSubscriptionToken(user);
   addAudit({
     ...auditActor(req),
@@ -6211,6 +9441,10 @@ app.delete("/api/users/:id/subscription", (req, res) => {
     res.status(403).json({ error: "You do not have permission to revoke this subscription." });
     return;
   }
+  if (!hasAdminPermission(req.adminAccount, "canManageSubscriptions")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u043E\u0442\u0437\u044B\u0432\u0430 \u043F\u043E\u0434\u043F\u0438\u0441\u043E\u043A." });
+    return;
+  }
   const sub = revokeUserSubscriptionToken(user);
   addAudit({
     ...auditActor(req),
@@ -6232,6 +9466,10 @@ app.delete("/api/users/:id/devices/:deviceId", (req, res) => {
   }
   if (!canAdminAccessUser(req.adminAccount, user)) {
     res.status(403).json({ error: "You do not have permission to manage devices for this user." });
+    return;
+  }
+  if (!hasAdminPermission(req.adminAccount, "canManageSubscriptions")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0443\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u0438\u044F \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430\u043C\u0438." });
     return;
   }
   const { removed, sub } = removeSubscriptionDevice(user, req.params.deviceId);
@@ -6261,6 +9499,10 @@ app.post("/api/users/:id/devices/reset", (req, res) => {
     res.status(403).json({ error: "You do not have permission to reset devices for this user." });
     return;
   }
+  if (!hasAdminPermission(req.adminAccount, "canManageSubscriptions")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0441\u0431\u0440\u043E\u0441\u0430 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432." });
+    return;
+  }
   const { clearedCount, sub } = resetSubscriptionDevices(user);
   addAudit({
     ...auditActor(req),
@@ -6273,7 +9515,11 @@ app.post("/api/users/:id/devices/reset", (req, res) => {
   });
   res.json({ ok: true, clearedCount, subscription: toSubscriptionInfo(sub, user, resolvePublicBaseUrl(req)) });
 });
-app.post("/api/users/reset-due-traffic", requireOwner, (req, res) => {
+app.post("/api/users/reset-due-traffic", (req, res) => {
+  if (!hasAdminPermission(req.adminAccount, "canResetTraffic")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0441\u0431\u0440\u043E\u0441\u0430 \u0442\u0440\u0430\u0444\u0438\u043A\u0430." });
+    return;
+  }
   const resetUsers = applyScheduledTrafficResets(/* @__PURE__ */ new Date(), getClientIp(req));
   res.json({ ok: true, resetCount: resetUsers.length, resetUsers });
 });
@@ -6285,7 +9531,11 @@ app.get("/api/squads", (_req, res) => {
   }));
   res.json({ squads: list });
 });
-app.post("/api/squads", requireOwner, (req, res) => {
+app.post("/api/squads", (req, res) => {
+  if (!hasAdminPermission(req.adminAccount, "canManageSquads")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0443\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u0438\u044F \u0433\u0440\u0443\u043F\u043F\u0430\u043C\u0438 (Squads)." });
+    return;
+  }
   const parsed = squadSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid squad payload" });
@@ -6295,7 +9545,7 @@ app.post("/api/squads", requireOwner, (req, res) => {
   if (!Array.isArray(db.squads)) db.squads = [];
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const squad = {
-    id: `sq-${crypto6.randomBytes(6).toString("hex")}`,
+    id: `sq-${crypto7.randomBytes(6).toString("hex")}`,
     name: parsed.data.name,
     description: parsed.data.description || "",
     serverIds: Array.from(new Set(parsed.data.serverIds)),
@@ -6320,7 +9570,11 @@ app.post("/api/squads", requireOwner, (req, res) => {
   });
   res.status(201).json({ squad: { ...squad, memberCount: 0 } });
 });
-app.patch("/api/squads/:id", requireOwner, (req, res) => {
+app.patch("/api/squads/:id", (req, res) => {
+  if (!hasAdminPermission(req.adminAccount, "canManageSquads")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0443\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u0438\u044F \u0433\u0440\u0443\u043F\u043F\u0430\u043C\u0438 (Squads)." });
+    return;
+  }
   const parsed = squadSchema.partial().safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid squad update" });
@@ -6347,7 +9601,11 @@ app.patch("/api/squads/:id", requireOwner, (req, res) => {
   const memberCount = db.users.filter((u) => Array.isArray(u.squadIds) && u.squadIds.includes(sq.id)).length;
   res.json({ squad: { ...sq, memberCount } });
 });
-app.delete("/api/squads/:id", requireOwner, (req, res) => {
+app.delete("/api/squads/:id", (req, res) => {
+  if (!hasAdminPermission(req.adminAccount, "canManageSquads")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u0443\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u0438\u044F \u0433\u0440\u0443\u043F\u043F\u0430\u043C\u0438 (Squads)." });
+    return;
+  }
   const db = loadDb();
   if (!Array.isArray(db.squads)) db.squads = [];
   const idx = db.squads.findIndex((item) => item.id === req.params.id);
@@ -6537,6 +9795,10 @@ app.post("/api/xray/apply", (req, res) => {
     res.status(403).json({ error: "Not allowed to apply config to this server." });
     return;
   }
+  if (!hasAdminPermission(req.adminAccount, "canSyncServers")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u043F\u0440\u0438\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u043A\u043E\u043D\u0444\u0438\u0433\u0443\u0440\u0430\u0446\u0438\u0438." });
+    return;
+  }
   const actor = auditActor(req);
   const result = syncConfigForServer(srv, actor.actor, actor.actorAdminId, actor.actorRole, actor.ip);
   if (!result.ok) {
@@ -6601,6 +9863,10 @@ app.post("/api/xray/sync-stats", (req, res) => {
   res.json(result);
 });
 app.get("/api/xray/logs", (req, res) => {
+  if (!hasAdminPermission(req.adminAccount, "canViewLogs")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u043F\u0440\u043E\u0441\u043C\u043E\u0442\u0440\u0430 \u0441\u0438\u0441\u0442\u0435\u043C\u043D\u044B\u0445 \u043B\u043E\u0433\u043E\u0432." });
+    return;
+  }
   const db = loadDb();
   const linesParam = Math.max(10, Math.min(1e3, Number(req.query.lines || 200)));
   const level = typeof req.query.level === "string" ? req.query.level.toLowerCase() : "all";
@@ -6617,7 +9883,27 @@ app.get("/api/xray/logs", (req, res) => {
   const sliced = filtered.slice(-linesParam).reverse();
   res.json({ lines: sliced, totalStored: db.logs.length });
 });
+app.delete("/api/xray/logs", requireOwner, (req, res) => {
+  const db = loadDb();
+  const clearedCount = db.logs.length;
+  db.logs = [];
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "logs.cleared",
+    target: "xray-logs",
+    objectType: "system",
+    objectId: "logs",
+    detail: `Cleared ${clearedCount} log line(s)`,
+    outcome: "warning"
+  });
+  res.json({ ok: true, clearedCount });
+});
 app.get("/api/audit", (req, res) => {
+  if (!hasAdminPermission(req.adminAccount, "canViewAudit")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u043F\u0440\u043E\u0441\u043C\u043E\u0442\u0440\u0430 \u0436\u0443\u0440\u043D\u0430\u043B\u0430 \u0430\u0443\u0434\u0438\u0442\u0430." });
+    return;
+  }
   const db = loadDb();
   const actor = req.adminAccount;
   const limit = Math.max(10, Math.min(500, Number(req.query.limit || 150)));
@@ -6852,7 +10138,12 @@ async function startServer() {
     console.log(`Xray Reality Control server listening on http://localhost:${PORT}`);
   });
 }
-startServer().catch((err) => {
-  console.error("Fatal startup error:", err);
-  process.exit(1);
-});
+if (!IS_SERVERLESS2) {
+  startServer().catch((err) => {
+    console.error("Fatal startup error:", err);
+    process.exit(1);
+  });
+}
+export {
+  app
+};

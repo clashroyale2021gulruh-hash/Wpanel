@@ -28,6 +28,8 @@ import { AuditLogView } from './components/AuditLogView';
 import { VpsDeployView } from './components/VpsDeployView';
 import { SystemHubView } from './components/SystemHubView';
 import { QuickSearchView } from './components/QuickSearchView';
+import { PlansInvitesView } from './components/PlansInvitesView';
+import { AnalyticsView } from './components/AnalyticsView';
 
 type NoticeItem = { id: number; msg: string; type: 'success' | 'error' };
 
@@ -98,7 +100,7 @@ export default function App() {
     setSearchOpen(false);
     if (section === 'settings') {
       setSystemSubView(false);
-    } else if (['backups', 'config', 'logs', 'audit', 'vps'].includes(section)) {
+    } else if (['backups', 'config', 'logs', 'audit', 'vps', 'plans', 'analytics'].includes(section)) {
       setSystemSubView(true);
     } else {
       setSystemSubView(false);
@@ -372,7 +374,7 @@ export default function App() {
   const role = auth.role || 'admin';
   const pendingChanges = Boolean(configPreview?.pendingChanges);
   const allowedProtocols: ProtocolType[] = auth.limits?.allowedProtocols || ['vless-reality'];
-  const isWide = !searchOpen && ['config', 'logs', 'vps'].includes(active);
+  const isWide = !searchOpen && ['config', 'logs', 'vps', 'analytics'].includes(active);
 
   return (
     <>
@@ -415,7 +417,7 @@ export default function App() {
                 adminUsername={auth.adminUsername}
                 onSyncStats={handleSyncStats}
                 onNavigate={(sec) => {
-                  if (['backups', 'config', 'logs', 'audit', 'vps'].includes(sec)) {
+                  if (['backups', 'config', 'logs', 'audit', 'vps', 'plans', 'analytics'].includes(sec)) {
                     openSystemDetail(sec);
                   } else {
                     navigate(sec);
@@ -448,6 +450,16 @@ export default function App() {
               <ServersView
                 servers={servers}
                 role={role}
+                canImportNodes={role === 'owner' || Boolean(auth.permissions?.canImportNodes)}
+                canSyncServers={role === 'owner' || Boolean(auth.permissions?.canSyncServers)}
+                hideUnreachableInSub={Boolean(settings?.hideUnreachableInSub)}
+                onToggleHideUnreachable={
+                  role === 'owner'
+                    ? async (next) => {
+                        await handleSaveSettings({ hideUnreachableInSub: next });
+                      }
+                    : undefined
+                }
                 initialServerId={pendingServerId}
                 onConsumeInitial={clearPendingServer}
                 onRefresh={() => refreshCore()}
@@ -535,12 +547,29 @@ export default function App() {
               />
             )}
 
-            {active === 'logs' && <LogsView onNotify={notify} onBack={backToSystemHub} />}
+            {active === 'logs' && (
+              <LogsView isOwner={role === 'owner'} onNotify={notify} onBack={backToSystemHub} />
+            )}
 
             {active === 'audit' && <AuditLogView onNotify={notify} onBack={backToSystemHub} />}
 
             {active === 'vps' && role === 'owner' && (
               <VpsDeployView onNotify={notify} onBack={backToSystemHub} />
+            )}
+
+            {active === 'plans' && (
+              <PlansInvitesView
+                servers={servers}
+                allowedProtocols={allowedProtocols}
+                canManagePlans={role === 'owner' || Boolean(auth.permissions?.canManageSquads)}
+                canManageInvites={role === 'owner' || Boolean(auth.permissions?.canManageSubscriptions)}
+                onNotify={notify}
+                onBack={backToSystemHub}
+              />
+            )}
+
+            {active === 'analytics' && (
+              <AnalyticsView onNotify={notify} onBack={backToSystemHub} />
             )}
         </>
       </main>

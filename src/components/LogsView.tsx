@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
-import { Download, RefreshCw, Search } from 'lucide-react';
+import { Copy, Download, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import type { LogLine } from '../types';
 import { formatShortTime } from '../utils';
+import { ConfirmModal } from './ConfirmModal';
 
 interface LogsViewProps {
+  isOwner?: boolean;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   onBack?: () => void;
 }
@@ -17,7 +19,7 @@ const LEVEL_OPTIONS = [
   { id: 'debug', label: 'Debug' },
 ] as const;
 
-export function LogsView({ onNotify, onBack }: LogsViewProps) {
+export function LogsView({ isOwner = false, onNotify, onBack }: LogsViewProps) {
   const [lines, setLines] = useState<LogLine[]>([]);
   const [totalStored, setTotalStored] = useState(0);
   const [lineCount, setLineCount] = useState(200);
@@ -25,6 +27,8 @@ export function LogsView({ onNotify, onBack }: LogsViewProps) {
   const [query, setQuery] = useState('');
   const [autoRefresh, setAutoRefresh] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [clearOpen, setClearOpen] = useState(false);
+  const [clearing, setClearing] = useState(false);
 
   const loadLogs = async () => {
     setLoading(true);
@@ -62,9 +66,40 @@ export function LogsView({ onNotify, onBack }: LogsViewProps) {
     URL.revokeObjectURL(url);
   };
 
+  const handleCopyVisible = async () => {
+    if (lines.length === 0) {
+      onNotify('Нет строк для копирования.', 'error');
+      return;
+    }
+    const content = lines
+      .map((l) => `${l.timestamp} [${l.level.toUpperCase()}] [${l.source}] ${l.message}`)
+      .join('\n');
+    try {
+      await navigator.clipboard.writeText(content);
+      onNotify(`Скопировано строк: ${lines.length}`);
+    } catch {
+      onNotify('Не удалось скопировать логи.', 'error');
+    }
+  };
+
+  const handleConfirmClear = async () => {
+    setClearing(true);
+    try {
+      const res = await api.clearLogs();
+      setClearOpen(false);
+      setLines([]);
+      setTotalStored(0);
+      onNotify(`Очищено записей: ${res.clearedCount}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось очистить логи.', 'error');
+    } finally {
+      setClearing(false);
+    }
+  };
+
   return (
     <div className="liquid-screen space-y-3.5">
-      <div className="liquid-topbar">
+      <div className="liquid-topbar flex-wrap">
         {onBack ? (
           <button type="button" onClick={onBack} className="liquid-btn ghost back">
             Назад
@@ -72,15 +107,29 @@ export function LogsView({ onNotify, onBack }: LogsViewProps) {
         ) : (
           <span />
         )}
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button type="button" onClick={loadLogs} className="liquid-btn ghost sm">
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             Обновить
+          </button>
+          <button type="button" onClick={() => void handleCopyVisible()} className="liquid-btn ghost sm">
+            <Copy className="h-3.5 w-3.5" />
+            Копировать
           </button>
           <button type="button" onClick={handleDownload} className="liquid-btn ghost sm">
             <Download className="h-3.5 w-3.5" />
             Экспорт
           </button>
+          {isOwner && totalStored > 0 && (
+            <button
+              type="button"
+              onClick={() => setClearOpen(true)}
+              className="liquid-btn ghost sm text-rose-400"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Очистить
+            </button>
+          )}
         </div>
       </div>
 
@@ -166,6 +215,16 @@ export function LogsView({ onNotify, onBack }: LogsViewProps) {
           )}
         </div>
       </div>
+      <ConfirmModal
+        open={clearOpen}
+        title="Очистить логи?"
+        description={`Все сохранённые записи логов (${totalStored} шт.) будут удалены.`}
+        confirmLabel="Очистить"
+        destructive
+        busy={clearing}
+        onCancel={() => !clearing && setClearOpen(false)}
+        onConfirm={() => void handleConfirmClear()}
+      />
     </div>
   );
 }

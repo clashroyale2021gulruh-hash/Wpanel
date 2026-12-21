@@ -1,6 +1,15 @@
 export type UserStatus = 'active' | 'disabled' | 'expired' | 'over_limit';
 export type AdminRole = 'owner' | 'admin';
-export type ProtocolType = 'vless-reality' | 'vmess' | 'trojan' | 'shadowsocks' | 'hysteria2';
+export type ProtocolType =
+  | 'vless-reality'
+  | 'vmess'
+  | 'trojan'
+  | 'shadowsocks'
+  | 'hysteria2'
+  | 'tuic'
+  | 'wireguard'
+  | 'socks'
+  | 'http';
 export type HealthStatus = 'healthy' | 'degraded' | 'unreachable' | 'unknown';
 export type SubscriptionFormat =
   | 'all'
@@ -9,6 +18,10 @@ export type SubscriptionFormat =
   | 'trojan'
   | 'ss'
   | 'hysteria2'
+  | 'tuic'
+  | 'wireguard'
+  | 'socks'
+  | 'http'
   | 'happ'
   | 'clash'
   | 'singbox';
@@ -66,6 +79,17 @@ export interface AdminLimits {
   allowedProtocols: ProtocolType[];
 }
 
+export interface AdminPermissions {
+  canDeleteUsers: boolean;
+  canResetTraffic: boolean;
+  canManageSubscriptions: boolean;
+  canSyncServers: boolean;
+  canViewLogs: boolean;
+  canViewAudit: boolean;
+  canManageSquads: boolean;
+  canImportNodes: boolean;
+}
+
 export interface AdminAccount {
   id: string;
   username: string;
@@ -73,6 +97,7 @@ export interface AdminAccount {
   enabled: boolean;
   mustChangePassword: boolean;
   canManageAllUsers: boolean;
+  permissions: AdminPermissions;
   limits: AdminLimits;
   createdAt: string;
   updatedAt: string;
@@ -119,10 +144,21 @@ export interface VpnServer {
   lastCheckedAt: string | null;
   lastSyncedAt: string | null;
   activeUserCount?: number;
-  // Shadowsocks 2022 (SIP022)
+  // Node mode (managed Xray server vs imported external node URI)
+  nodeMode?: 'managed' | 'external';
+  externalProtocol?: ProtocolType | null;
+  externalCipher?: string | null;
+  sourceSubId?: string | null;
+  // Shadowsocks (SIP002 / SIP022)
   ssEnabled: boolean;
   ssPort: number;
-  ssCipher: '2022-blake3-aes-256-gcm' | '2022-blake3-aes-128-gcm' | '2022-blake3-chacha20-poly1305';
+  ssCipher:
+    | '2022-blake3-aes-256-gcm'
+    | '2022-blake3-aes-128-gcm'
+    | '2022-blake3-chacha20-poly1305'
+    | 'aes-256-gcm'
+    | 'aes-128-gcm'
+    | 'chacha20-poly1305';
   hasSsServerKey: boolean;
   // Hysteria2 (QUIC)
   hy2Enabled: boolean;
@@ -293,6 +329,114 @@ export interface PanelSettings {
   // 3x-ui/s-ui style server routing rules & WARP outbound
   routing?: RoutingSettings;
   warp?: WarpSettings;
+  // Auto-filter dead/unreachable nodes out of Happ/Clash/sing-box subscriptions
+  hideUnreachableInSub?: boolean;
+}
+
+export interface ExternalSubscriptionSource {
+  id: string;
+  name: string;
+  urlPreview: string;
+  enabled: boolean;
+  nodeCount: number;
+  lastDuplicatesRemoved: number;
+  lastError: string | null;
+  lastSyncedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SessionInfo {
+  id: string;
+  ip: string;
+  createdAt: string;
+  expiresAt: string;
+  current: boolean;
+}
+
+export interface ServicePlan {
+  id: string;
+  name: string;
+  description: string;
+  trafficLimitGb: number | null;
+  durationDays: number | null;
+  maxDevices: number | null;
+  onHold: boolean;
+  trafficResetStrategy: TrafficResetStrategy;
+  protocol: ProtocolType;
+  serverIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InviteCode {
+  id: string;
+  code: string;
+  planId: string | null;
+  planName: string;
+  trafficLimitGb: number | null;
+  durationDays: number | null;
+  maxDevices: number | null;
+  onHold: boolean;
+  trafficResetStrategy: TrafficResetStrategy;
+  protocol: ProtocolType;
+  serverIds: string[];
+  maxUses: number;
+  usedCount: number;
+  expiresAt: string | null;
+  enabled: boolean;
+  createdBy: string;
+  redeemedUserIds: string[];
+  note: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AnalyticsSummary {
+  generatedAt: string;
+  totals: {
+    users: number;
+    activeUsers: number;
+    expiringSoon: number;
+    totalTrafficBytes: number;
+    servers: number;
+    healthyServers: number;
+    unreachableServers: number;
+    avgLatencyMs: number | null;
+    plansCount: number;
+    invitesTotal: number;
+    invitesActive: number;
+    invitesRedeemed: number;
+  };
+  userStatuses: Array<{ status: UserStatus; label: string; count: number }>;
+  serversByProtocol: Array<{ protocol: string; count: number }>;
+  serversByCountry: Array<{ country: string; count: number; healthy: number }>;
+  serverHealth: Array<{ status: HealthStatus; label: string; count: number }>;
+  fastestServers: Array<{
+    id: string;
+    name: string;
+    country: string;
+    protocol: string;
+    healthStatus: HealthStatus;
+    latencyMs: number | null;
+    activeUserCount: number;
+  }>;
+  topUsers: Array<{
+    id: string;
+    name: string;
+    status: UserStatus;
+    usedBytes: number;
+    trafficLimitGb: number | null;
+    protocol: ProtocolType;
+  }>;
+  admins: Array<{
+    id: string;
+    username: string;
+    role: AdminRole;
+    userCount: number;
+    maxUsers: number | null;
+    totalTrafficBytes: number;
+  }>;
 }
 
 export interface ConfigBackup {
@@ -345,6 +489,7 @@ export interface AuthStatus {
   role?: AdminRole;
   mustChangePassword?: boolean;
   canManageAllUsers?: boolean;
+  permissions?: AdminPermissions;
   limits?: AdminLimits;
   encryptionEnvConfigured?: boolean;
 }
@@ -420,6 +565,10 @@ export interface DashboardData {
     trojan?: number;
     shadowsocks: number;
     hysteria2: number;
+    tuic?: number;
+    wireguard?: number;
+    socks?: number;
+    http?: number;
   };
   xray: {
     binaryAvailable: boolean;
@@ -577,4 +726,6 @@ export type NavSection =
   | 'logs'
   | 'settings'
   | 'audit'
-  | 'vps';
+  | 'vps'
+  | 'plans'
+  | 'analytics';

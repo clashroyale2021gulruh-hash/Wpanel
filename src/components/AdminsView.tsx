@@ -4,6 +4,7 @@ import { api } from '../api';
 import type {
   AccessSquad,
   AdminAccount,
+  AdminPermissions,
   ProtocolType,
   UserSubscriptionInfo,
   VpnServer,
@@ -29,8 +30,76 @@ const PROTOCOL_OPTIONS: Array<{ id: ProtocolType; label: string }> = [
   { id: 'vless-reality', label: 'VLESS-Reality' },
   { id: 'vmess', label: 'VMess' },
   { id: 'trojan', label: 'Trojan' },
-  { id: 'shadowsocks', label: 'Shadowsocks 2022' },
+  { id: 'shadowsocks', label: 'Shadowsocks' },
   { id: 'hysteria2', label: 'Hysteria2' },
+  { id: 'tuic', label: 'TUIC v5' },
+  { id: 'wireguard', label: 'WireGuard' },
+  { id: 'socks', label: 'SOCKS5' },
+  { id: 'http', label: 'HTTP/HTTPS' },
+];
+
+const DEFAULT_PERMS: AdminPermissions = {
+  canDeleteUsers: false,
+  canResetTraffic: true,
+  canManageSubscriptions: true,
+  canSyncServers: false,
+  canViewLogs: false,
+  canViewAudit: true,
+  canManageSquads: false,
+  canImportNodes: false,
+};
+
+const PERMISSION_PRESETS: Array<{ label: string; perms: AdminPermissions }> = [
+  {
+    label: 'Оператор',
+    perms: {
+      canDeleteUsers: false,
+      canResetTraffic: true,
+      canManageSubscriptions: true,
+      canSyncServers: false,
+      canViewLogs: false,
+      canViewAudit: true,
+      canManageSquads: false,
+      canImportNodes: false,
+    },
+  },
+  {
+    label: 'Менеджер',
+    perms: {
+      canDeleteUsers: true,
+      canResetTraffic: true,
+      canManageSubscriptions: true,
+      canSyncServers: true,
+      canViewLogs: false,
+      canViewAudit: true,
+      canManageSquads: true,
+      canImportNodes: false,
+    },
+  },
+  {
+    label: 'Полный доступ',
+    perms: {
+      canDeleteUsers: true,
+      canResetTraffic: true,
+      canManageSubscriptions: true,
+      canSyncServers: true,
+      canViewLogs: true,
+      canViewAudit: true,
+      canManageSquads: true,
+      canImportNodes: true,
+    },
+  },
+];
+
+const PERMISSION_ITEMS: Array<{ key: keyof AdminPermissions; title: string; hint: string }> = [
+  { key: 'canDeleteUsers', title: 'Удаление клиентов', hint: 'Полное удаление из серверов и БД' },
+  { key: 'canResetTraffic', title: 'Сброс трафика', hint: 'Ручной и массовый сброс счётчиков' },
+  { key: 'canManageSubscriptions', title: 'Управление подписками', hint: 'Ротация, отзыв и сброс устройств' },
+  { key: 'canSyncServers', title: 'Синхронизация и проверка серверов', hint: 'Health-check, apply и sync конфига' },
+  { key: 'canImportNodes', title: 'Импорт серверов по ссылкам', hint: 'Добавление ss://, vless://, hy2:// и др.' },
+  { key: 'canManageSquads', title: 'Управление группами (Squads)', hint: 'Создание и редактирование пресетов' },
+  { key: 'canViewLogs', title: 'Просмотр системных логов', hint: 'Доступ к логам Xray и панели' },
+  { key: 'canViewAudit', title: 'Журнал аудита', hint: 'Просмотр истории своих действий' },
 ];
 
 export function AdminsView({
@@ -57,12 +126,14 @@ export function AdminsView({
   const [maxTrafficGb, setMaxTrafficGb] = useState('500');
   const [allowedServerIds, setAllowedServerIds] = useState<string[]>([]);
   const [allowedProtocols, setAllowedProtocols] = useState<ProtocolType[]>(['vless-reality']);
+  const [permissions, setPermissions] = useState<AdminPermissions>({ ...DEFAULT_PERMS });
 
   const [oneTimeSecret, setOneTimeSecret] = useState<{ username: string; password: string } | null>(null);
   const [copiedPass, setCopiedPass] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<AdminAccount | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [revokingSessions, setRevokingSessions] = useState(false);
 
   const detailAdmin = editDetailAdminId ? admins.find((a) => a.id === editDetailAdminId) || null : null;
 
@@ -75,7 +146,8 @@ export function AdminsView({
     setMaxUsers('20');
     setMaxTrafficGb('500');
     setAllowedServerIds(servers.map((s) => s.id));
-    setAllowedProtocols(['vless-reality']);
+    setAllowedProtocols(['vless-reality', 'shadowsocks', 'hysteria2', 'trojan', 'vmess']);
+    setPermissions({ ...DEFAULT_PERMS });
     setFormError(null);
     setModalOpen(true);
   };
@@ -91,6 +163,7 @@ export function AdminsView({
     setMaxTrafficGb(adm.limits.maxTotalTrafficGb !== null ? String(adm.limits.maxTotalTrafficGb) : '');
     setAllowedServerIds([...adm.limits.allowedServerIds]);
     setAllowedProtocols([...adm.limits.allowedProtocols]);
+    setPermissions({ ...DEFAULT_PERMS, ...(adm.permissions || {}) });
     setFormError(null);
   };
 
@@ -150,6 +223,7 @@ export function AdminsView({
         password: !generatePass ? password : undefined,
         mustChangePassword: mustChange,
         canManageAllUsers: canManageAll,
+        permissions,
         maxUsers: parsedMaxUsers,
         maxTotalTrafficGb: parsedMaxTraffic,
         allowedServerIds,
@@ -190,6 +264,7 @@ export function AdminsView({
       const res = await api.updateAdmin(detailAdmin.id, {
         mustChangePassword: mustChange,
         canManageAllUsers: canManageAll,
+        permissions,
         maxUsers: parsedMaxUsers,
         maxTotalTrafficGb: parsedMaxTraffic,
         allowedServerIds,
@@ -423,6 +498,53 @@ export function AdminsView({
               );
             })}
           </div>
+          <div className="mt-2 flex gap-2">
+            <button
+              type="button"
+              onClick={() => setAllowedProtocols(PROTOCOL_OPTIONS.map((p) => p.id))}
+              className="liquid-dim text-[12px] underline"
+            >
+              Выбрать все
+            </button>
+          </div>
+        </div>
+
+        <div className="glass p-[18px] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="liquid-section-title">Разрешения</div>
+            <div className="flex flex-wrap gap-1.5">
+              {PERMISSION_PRESETS.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => setPermissions({ ...preset.perms })}
+                  className="liquid-chip"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="liquid-list -mx-4">
+            {PERMISSION_ITEMS.map((item) => (
+              <div key={item.key} className="liquid-item">
+                <div className="min-w-0 flex-1">
+                  <div className="text-[14px] font-semibold">{item.title}</div>
+                  <div className="liquid-muted text-[12px]">{item.hint}</div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={permissions[item.key]}
+                  aria-label={item.title}
+                  onClick={() =>
+                    setPermissions((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
+                  }
+                  className="liquid-switch"
+                />
+              </div>
+            ))}
+          </div>
         </div>
 
         <div className="glass liquid-list">
@@ -494,6 +616,24 @@ export function AdminsView({
 
         <button type="button" disabled={saving} onClick={handleSaveLimits} className="liquid-btn block">
           {saving ? 'Сохраняем…' : 'Сохранить лимиты'}
+        </button>
+        <button
+          type="button"
+          disabled={revokingSessions}
+          onClick={async () => {
+            setRevokingSessions(true);
+            try {
+              await api.revokeAdminSessions(detailAdmin.id);
+              onNotify(`Все сессии админа «${detailAdmin.username}» завершены.`);
+            } catch (err) {
+              onNotify(err instanceof Error ? err.message : 'Не удалось сбросить сессии.', 'error');
+            } finally {
+              setRevokingSessions(false);
+            }
+          }}
+          className="liquid-btn ghost block"
+        >
+          {revokingSessions ? 'Сбрасываем…' : 'Завершить все сессии'}
         </button>
         <button type="button" onClick={() => setDeleteTarget(detailAdmin)} className="liquid-btn ghost block">
           Удалить админа
@@ -718,7 +858,16 @@ export function AdminsView({
               </div>
 
               <div>
-                <div className="liquid-label mb-2">Протоколы</div>
+                <div className="mb-2 flex items-center justify-between">
+                  <div className="liquid-label">Протоколы</div>
+                  <button
+                    type="button"
+                    onClick={() => setAllowedProtocols(PROTOCOL_OPTIONS.map((p) => p.id))}
+                    className="liquid-dim text-[12px] underline"
+                  >
+                    Все
+                  </button>
+                </div>
                 <div className="flex flex-wrap gap-2">
                   {PROTOCOL_OPTIONS.map((p) => (
                     <button
@@ -729,6 +878,44 @@ export function AdminsView({
                     >
                       {p.label}
                     </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="glass small p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="liquid-label">Разрешения</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {PERMISSION_PRESETS.map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => setPermissions({ ...preset.perms })}
+                        className="liquid-chip"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  {PERMISSION_ITEMS.map((item) => (
+                    <div key={item.key} className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium">{item.title}</div>
+                        <div className="liquid-dim text-[11px]">{item.hint}</div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={permissions[item.key]}
+                        aria-label={item.title}
+                        onClick={() =>
+                          setPermissions((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
+                        }
+                        className="liquid-switch"
+                      />
+                    </div>
                   ))}
                 </div>
               </div>

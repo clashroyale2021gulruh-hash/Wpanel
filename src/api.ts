@@ -1,16 +1,22 @@
 import type {
   AccessSquad,
   AdminAccount,
+  AdminPermissions,
+  AnalyticsSummary,
   AuditEntry,
   AuthStatus,
   BackupRecord,
   BackupsOverview,
   DashboardData,
+  ExternalSubscriptionSource,
+  InviteCode,
   LinkDiagnosticReport,
   LogLine,
   ProtocolType,
   SafeSettings,
   ServerSharePayload,
+  ServicePlan,
+  SessionInfo,
   TrafficResetStrategy,
   UserConfigPayload,
   UserStatus,
@@ -135,6 +141,7 @@ export const api = {
     enabled?: boolean;
     mustChangePassword?: boolean;
     canManageAllUsers?: boolean;
+    permissions?: Partial<AdminPermissions>;
     maxUsers: number | null;
     maxTotalTrafficGb: number | null;
     allowedServerIds: string[];
@@ -150,6 +157,7 @@ export const api = {
       enabled?: boolean;
       mustChangePassword?: boolean;
       canManageAllUsers?: boolean;
+      permissions?: Partial<AdminPermissions>;
       password?: string;
       generatePassword?: boolean;
       maxUsers?: number | null;
@@ -165,6 +173,10 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+  revokeAdminSessions: (id: string) =>
+    request<{ ok: boolean }>(`/api/admins/${encodeURIComponent(id)}/revoke-sessions`, {
+      method: 'POST',
+    }),
   deleteAdmin: (id: string) =>
     request<{ ok: boolean; reassignedUsers: number }>(`/api/admins/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -176,6 +188,14 @@ export const api = {
     request<{ server: VpnServer; share: ServerSharePayload }>('/api/servers', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  importServers: (rawText: string, enabled = true) =>
+    request<{
+      created: VpnServer[];
+      errors: Array<{ line: number; input: string; error: string }>;
+    }>('/api/servers/import', {
+      method: 'POST',
+      body: JSON.stringify({ rawText, enabled }),
     }),
   updateServer: (id: string, payload: Record<string, unknown>) =>
     request<{ server: VpnServer }>(`/api/servers/${encodeURIComponent(id)}`, {
@@ -190,6 +210,130 @@ export const api = {
     request<{ server: VpnServer }>(`/api/servers/${encodeURIComponent(id)}/health-check`, {
       method: 'POST',
     }),
+  healthCheckAllServers: () =>
+    request<{
+      checked: number;
+      healthy: number;
+      degraded: number;
+      unreachable: number;
+      servers: VpnServer[];
+    }>('/api/servers/health-check-all', { method: 'POST' }),
+  listSubSources: () =>
+    request<{ sources: ExternalSubscriptionSource[] }>('/api/sub-sources'),
+  createSubSource: (payload: { name: string; url: string; enabled?: boolean }) =>
+    request<{
+      source: ExternalSubscriptionSource;
+      createdCount: number;
+      updatedCount: number;
+      removedCount: number;
+      duplicatesRemoved: number;
+      error: string | null;
+    }>('/api/sub-sources', { method: 'POST', body: JSON.stringify(payload) }),
+  syncSubSource: (id: string) =>
+    request<{
+      source: ExternalSubscriptionSource;
+      createdCount: number;
+      updatedCount: number;
+      removedCount: number;
+      duplicatesRemoved: number;
+      error: string | null;
+    }>(`/api/sub-sources/${encodeURIComponent(id)}/sync`, { method: 'POST' }),
+  updateSubSource: (id: string, payload: { name?: string; enabled?: boolean }) =>
+    request<{ source: ExternalSubscriptionSource }>(
+      `/api/sub-sources/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+  deleteSubSource: (id: string) =>
+    request<{ ok: boolean; removedNodes: number }>(
+      `/api/sub-sources/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+  syncAllSubSources: () =>
+    request<{
+      synced: number;
+      failed: number;
+      total: number;
+      createdCount: number;
+      updatedCount: number;
+      removedCount: number;
+      duplicatesRemoved: number;
+    }>('/api/sub-sources/sync-all', { method: 'POST' }),
+  deduplicateServers: () =>
+    request<{ removed: number; remaining: number }>('/api/servers/deduplicate', {
+      method: 'POST',
+    }),
+  pruneUnreachableServers: () =>
+    request<{ removed: number; remaining: number }>('/api/servers/prune-unreachable', {
+      method: 'POST',
+    }),
+  exportServerUris: () =>
+    request<{ count: number; text: string }>('/api/servers/export-uri'),
+  bulkRenameServers: (payload: {
+    scope: 'all_external' | 'source' | 'ids';
+    sourceSubId?: string;
+    serverIds?: string[];
+    prefix?: string;
+    suffix?: string;
+    find?: string;
+    replace?: string;
+    trimSpaces?: boolean;
+  }) =>
+    request<{ updatedCount: number }>('/api/servers/bulk-rename', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listPlans: () => request<{ plans: ServicePlan[] }>('/api/plans'),
+  createPlan: (payload: Omit<ServicePlan, 'id' | 'createdAt' | 'updatedAt'>) =>
+    request<{ plan: ServicePlan }>('/api/plans', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updatePlan: (id: string, payload: Partial<Omit<ServicePlan, 'id' | 'createdAt' | 'updatedAt'>>) =>
+    request<{ plan: ServicePlan }>(`/api/plans/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deletePlan: (id: string) =>
+    request<{ ok: boolean }>(`/api/plans/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listInvites: () =>
+    request<{ invites: Array<InviteCode & { redeemUrl: string }> }>('/api/invites'),
+  createInvites: (payload: {
+    planId?: string | null;
+    planName?: string;
+    trafficLimitGb?: number | null;
+    durationDays?: number | null;
+    maxDevices?: number | null;
+    onHold?: boolean;
+    trafficResetStrategy?: TrafficResetStrategy;
+    protocol?: ProtocolType;
+    serverIds?: string[];
+    count?: number;
+    prefix?: string;
+    maxUses?: number;
+    expiresAt?: string | null;
+    note?: string;
+  }) =>
+    request<{ invites: Array<InviteCode & { redeemUrl: string }> }>('/api/invites', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleInvite: (id: string) =>
+    request<{ invite: InviteCode }>(`/api/invites/${encodeURIComponent(id)}/toggle`, {
+      method: 'POST',
+    }),
+  deleteInvite: (id: string) =>
+    request<{ ok: boolean }>(`/api/invites/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getAnalytics: () => request<AnalyticsSummary>('/api/analytics'),
+  listSessions: () => request<{ sessions: SessionInfo[] }>('/api/auth/sessions'),
+  revokeOtherSessions: () =>
+    request<{ ok: boolean; sessions: SessionInfo[] }>('/api/auth/sessions/revoke-others', {
+      method: 'POST',
+    }),
+  revokeSessionById: (id: string) =>
+    request<{ ok: boolean; sessions: SessionInfo[] }>(
+      `/api/auth/sessions/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
   syncServer: (id: string) =>
     request<{ ok: boolean; server: VpnServer }>(`/api/servers/${encodeURIComponent(id)}/sync`, {
       method: 'POST',
@@ -269,7 +413,7 @@ export const api = {
     }),
   bulkUsers: (payload: {
     userIds: string[];
-    action: 'disable' | 'enable' | 'extend_expiry' | 'reset_traffic';
+    action: 'disable' | 'enable' | 'extend_expiry' | 'reset_traffic' | 'delete';
     days?: number;
   }) =>
     request<{ ok: boolean; updatedCount: number; skippedCount: number }>('/api/users/bulk', {
@@ -370,6 +514,8 @@ export const api = {
     if (q) params.set('q', q);
     return request<{ lines: LogLine[]; totalStored: number }>(`/api/xray/logs?${params.toString()}`);
   },
+  clearLogs: () =>
+    request<{ ok: boolean; clearedCount: number }>('/api/xray/logs', { method: 'DELETE' }),
   getAudit: (q = '', role = 'all', limit = 150) => {
     const params = new URLSearchParams({ limit: String(limit), role });
     if (q) params.set('q', q);

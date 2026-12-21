@@ -16,6 +16,13 @@ import {
   type VmessSecurity,
 } from './xrayCore.ts';
 
+import {
+  formatExternalNodeUri,
+  parsedNodeToClashProxy,
+  parsedNodeToSingboxOutbound,
+  type ParsedNodeUri,
+} from './nodeUriParser.ts';
+
 export interface SubscriptionServerTarget {
   id: string;
   name: string;
@@ -28,7 +35,10 @@ export interface SubscriptionServerTarget {
   networkType: PanelSettings['networkType'];
   publicKey: string;
   shortIds: string[];
-  // Shadowsocks 2022
+  // Node mode (external imported URI node vs managed Xray node)
+  nodeMode?: 'managed' | 'external';
+  externalNode?: ParsedNodeUri;
+  // Shadowsocks (SIP002 / SIP022)
   ssEnabled: boolean;
   ssPort: number;
   ssCipher: ShadowsocksCipher;
@@ -139,29 +149,61 @@ function buildServerTag(
   return formatRemarkTemplate(remarkTemplate, { user, srv, proto: suffix });
 }
 
+function externalProtoLabel(srv: SubscriptionServerTarget): string {
+  const proto = srv.externalNode?.protocol || 'shadowsocks';
+  switch (proto) {
+    case 'vless-reality':
+      return 'VLESS';
+    case 'vmess':
+      return 'VMess';
+    case 'trojan':
+      return 'Trojan';
+    case 'shadowsocks':
+      return srv.externalNode?.cipher?.startsWith('2022-') ? 'SS-2022' : 'SS';
+    case 'hysteria2':
+      return 'Hy2';
+    case 'tuic':
+      return 'TUIC';
+    case 'wireguard':
+      return 'WG';
+    case 'socks':
+      return 'SOCKS5';
+    case 'http':
+      return 'HTTP';
+    default:
+      return String(proto).toUpperCase();
+  }
+}
+
+export function isExternalServer(srv: SubscriptionServerTarget): boolean {
+  return srv.nodeMode === 'external' && Boolean(srv.externalNode);
+}
+
 export function buildUserVlessLinks(
   user: RemarkUser & Pick<VpnUser, 'uuid'>,
   servers: SubscriptionServerTarget[],
   remarkTemplate?: string
 ): Array<{ serverId: string; serverName: string; country: string; link: string }> {
-  return servers.map((srv) => ({
-    serverId: srv.id,
-    serverName: srv.name,
-    country: srv.country,
-    link: buildVlessLink(
-      { name: buildServerTag(user, srv, 'VLESS', remarkTemplate), uuid: user.uuid },
-      {
-        serverAddress: srv.address,
-        port: srv.port,
-        sni: srv.sni,
-        fingerprint: srv.fingerprint,
-        flow: srv.flow,
-        networkType: srv.networkType,
-        publicKey: srv.publicKey,
-        shortIds: srv.shortIds,
-      }
-    ),
-  }));
+  return servers
+    .filter((srv) => !isExternalServer(srv))
+    .map((srv) => ({
+      serverId: srv.id,
+      serverName: srv.name,
+      country: srv.country,
+      link: buildVlessLink(
+        { name: buildServerTag(user, srv, 'VLESS', remarkTemplate), uuid: user.uuid },
+        {
+          serverAddress: srv.address,
+          port: srv.port,
+          sni: srv.sni,
+          fingerprint: srv.fingerprint,
+          flow: srv.flow,
+          networkType: srv.networkType,
+          publicKey: srv.publicKey,
+          shortIds: srv.shortIds,
+        }
+      ),
+    }));
 }
 
 export function buildUserShadowsocksLinks(
@@ -169,23 +211,41 @@ export function buildUserShadowsocksLinks(
   servers: SubscriptionServerTarget[],
   remarkTemplate?: string
 ): ProtocolLinkItem[] {
-  if (!user.ssPassword) return [];
-  return servers
-    .filter((srv) => srv.ssEnabled && srv.ssPort > 0)
-    .map((srv) => ({
+  const out: ProtocolLinkItem[] = [];
+  for (const srv of servers) {
+    if (isExternalServer(srv)) {
+      if (srv.externalNode?.protocol === 'shadowsocks') {
+        out.push({
+          serverId: srv.id,
+          serverName: srv.name,
+          country: srv.country,
+          protocol: 'shadowsocks',
+          link: formatExternalNodeUri(
+            srv.externalNode,
+            remarkTemplate ? buildServerTag(user, srv, externalProtoLabel(srv), remarkTemplate) : srv.name
+          ),
+        });
+      }
+      continue;
+    }
+    if (!user.ssPassword || !srv.ssEnabled || srv.ssPort <= 0) continue;
+    const cipher = srv.ssCipher || '2022-blake3-aes-256-gcm';
+    out.push({
       serverId: srv.id,
       serverName: srv.name,
       country: srv.country,
       protocol: 'shadowsocks',
       link: buildShadowsocksLink({
-        tag: buildServerTag(user, srv, 'SS-2022', remarkTemplate),
+        tag: buildServerTag(user, srv, cipher.startsWith('2022-') ? 'SS-2022' : 'SS', remarkTemplate),
         serverAddress: srv.address,
         port: srv.ssPort,
-        cipher: srv.ssCipher || '2022-blake3-aes-256-gcm',
+        cipher,
         serverKey: srv.ssServerKey || '',
         userKey: user.ssPassword,
       }),
-    }));
+    });
+  }
+  return out;
 }
 
 export function buildUserHysteria2Links(
@@ -193,10 +253,25 @@ export function buildUserHysteria2Links(
   servers: SubscriptionServerTarget[],
   remarkTemplate?: string
 ): ProtocolLinkItem[] {
-  if (!user.hy2Password) return [];
-  return servers
-    .filter((srv) => srv.hy2Enabled && srv.hy2Port > 0)
-    .map((srv) => ({
+  const out: ProtocolLinkItem[] = [];
+  for (const srv of servers) {
+    if (isExternalServer(srv)) {
+      if (srv.externalNode?.protocol === 'hysteria2') {
+        out.push({
+          serverId: srv.id,
+          serverName: srv.name,
+          country: srv.country,
+          protocol: 'hysteria2',
+          link: formatExternalNodeUri(
+            srv.externalNode,
+            remarkTemplate ? buildServerTag(user, srv, 'Hy2', remarkTemplate) : srv.name
+          ),
+        });
+      }
+      continue;
+    }
+    if (!user.hy2Password || !srv.hy2Enabled || srv.hy2Port <= 0) continue;
+    out.push({
       serverId: srv.id,
       serverName: srv.name,
       country: srv.country,
@@ -210,7 +285,9 @@ export function buildUserHysteria2Links(
         insecure: srv.hy2Insecure,
         obfsPassword: srv.hy2ObfsPassword || undefined,
       }),
-    }));
+    });
+  }
+  return out;
 }
 
 export function buildUserVmessLinks(
@@ -218,9 +295,25 @@ export function buildUserVmessLinks(
   servers: SubscriptionServerTarget[],
   remarkTemplate?: string
 ): ProtocolLinkItem[] {
-  return servers
-    .filter((srv) => Boolean(srv.vmessEnabled) && (srv.vmessPort || 0) > 0)
-    .map((srv) => ({
+  const out: ProtocolLinkItem[] = [];
+  for (const srv of servers) {
+    if (isExternalServer(srv)) {
+      if (srv.externalNode?.protocol === 'vmess') {
+        out.push({
+          serverId: srv.id,
+          serverName: srv.name,
+          country: srv.country,
+          protocol: 'vmess',
+          link: formatExternalNodeUri(
+            srv.externalNode,
+            remarkTemplate ? buildServerTag(user, srv, 'VMess', remarkTemplate) : srv.name
+          ),
+        });
+      }
+      continue;
+    }
+    if (!srv.vmessEnabled || (srv.vmessPort || 0) <= 0) continue;
+    out.push({
       serverId: srv.id,
       serverName: srv.name,
       country: srv.country,
@@ -237,7 +330,9 @@ export function buildUserVmessLinks(
         tls: Boolean(srv.vmessTls),
         sni: srv.vmessHost || srv.sni,
       }),
-    }));
+    });
+  }
+  return out;
 }
 
 export function buildUserTrojanLinks(
@@ -245,10 +340,25 @@ export function buildUserTrojanLinks(
   servers: SubscriptionServerTarget[],
   remarkTemplate?: string
 ): ProtocolLinkItem[] {
-  if (!user.trojanPassword) return [];
-  return servers
-    .filter((srv) => Boolean(srv.trojanEnabled) && (srv.trojanPort || 0) > 0)
-    .map((srv) => ({
+  const out: ProtocolLinkItem[] = [];
+  for (const srv of servers) {
+    if (isExternalServer(srv)) {
+      if (srv.externalNode?.protocol === 'trojan') {
+        out.push({
+          serverId: srv.id,
+          serverName: srv.name,
+          country: srv.country,
+          protocol: 'trojan',
+          link: formatExternalNodeUri(
+            srv.externalNode,
+            remarkTemplate ? buildServerTag(user, srv, 'Trojan', remarkTemplate) : srv.name
+          ),
+        });
+      }
+      continue;
+    }
+    if (!user.trojanPassword || !srv.trojanEnabled || (srv.trojanPort || 0) <= 0) continue;
+    out.push({
       serverId: srv.id,
       serverName: srv.name,
       country: srv.country,
@@ -261,7 +371,9 @@ export function buildUserTrojanLinks(
         sni: srv.trojanSni || srv.sni,
         allowInsecure: Boolean(srv.trojanAllowInsecure),
       }),
-    }));
+    });
+  }
+  return out;
 }
 
 export function buildAllProtocolLinks(
@@ -269,15 +381,30 @@ export function buildAllProtocolLinks(
   servers: SubscriptionServerTarget[],
   remarkTemplate?: string
 ): ProtocolLinkItem[] {
-  const vless: ProtocolLinkItem[] = buildUserVlessLinks(user, servers, remarkTemplate).map((item) => ({
+  const managed = servers.filter((s) => !isExternalServer(s));
+  const external = servers.filter((s) => isExternalServer(s));
+
+  const vless: ProtocolLinkItem[] = buildUserVlessLinks(user, managed, remarkTemplate).map((item) => ({
     ...item,
     protocol: 'vless-reality',
   }));
-  const vmess = buildUserVmessLinks(user, servers, remarkTemplate);
-  const trojan = buildUserTrojanLinks(user, servers, remarkTemplate);
-  const ss = buildUserShadowsocksLinks(user, servers, remarkTemplate);
-  const hy2 = buildUserHysteria2Links(user, servers, remarkTemplate);
-  return [...vless, ...vmess, ...trojan, ...ss, ...hy2];
+  const vmess = buildUserVmessLinks(user, managed, remarkTemplate);
+  const trojan = buildUserTrojanLinks(user, managed, remarkTemplate);
+  const ss = buildUserShadowsocksLinks(user, managed, remarkTemplate);
+  const hy2 = buildUserHysteria2Links(user, managed, remarkTemplate);
+
+  const extItems: ProtocolLinkItem[] = external.map((srv) => ({
+    serverId: srv.id,
+    serverName: srv.name,
+    country: srv.country,
+    protocol: srv.externalNode!.protocol,
+    link: formatExternalNodeUri(
+      srv.externalNode!,
+      remarkTemplate ? buildServerTag(user, srv, externalProtoLabel(srv), remarkTemplate) : srv.name
+    ),
+  }));
+
+  return [...vless, ...vmess, ...trojan, ...ss, ...hy2, ...extItems];
 }
 
 export function buildVlessSubscriptionBase64(
@@ -425,6 +552,34 @@ export function buildClashYaml(
   const proxyEntries: string[] = [];
 
   for (const srv of servers) {
+    if (isExternalServer(srv)) {
+      const extName = remarkTemplate ? buildServerTag(user, srv, externalProtoLabel(srv), remarkTemplate) : srv.name;
+      const obj = parsedNodeToClashProxy(srv.externalNode!, extName);
+      proxyNames.push(extName);
+      const lines: string[] = [];
+      for (const [k, v] of Object.entries(obj)) {
+        if (v === undefined) continue;
+        const prefix = lines.length === 0 ? '  - ' : '    ';
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          lines.push(`${prefix}${k}:`);
+          for (const [sk, sv] of Object.entries(v as Record<string, unknown>)) {
+            if (sv && typeof sv === 'object' && !Array.isArray(sv)) {
+              lines.push(`      ${sk}:`);
+              for (const [tk, tv] of Object.entries(sv as Record<string, unknown>)) {
+                lines.push(`        ${tk}: ${typeof tv === 'string' ? yamlStr(tv) : String(tv)}`);
+              }
+            } else {
+              lines.push(`      ${sk}: ${typeof sv === 'string' ? yamlStr(sv) : JSON.stringify(sv)}`);
+            }
+          }
+        } else {
+          lines.push(`${prefix}${k}: ${typeof v === 'string' ? yamlStr(v) : JSON.stringify(v)}`);
+        }
+      }
+      proxyEntries.push(lines.join('\n'));
+      continue;
+    }
+
     // 1. VLESS-Reality
     const vlessName = buildServerTag(user, srv, 'VLESS', remarkTemplate);
     proxyNames.push(vlessName);
@@ -582,6 +737,13 @@ export function buildSingboxJson(
   const outbounds: Array<Record<string, unknown>> = [];
 
   for (const srv of servers) {
+    if (isExternalServer(srv)) {
+      const extTag = remarkTemplate ? buildServerTag(user, srv, externalProtoLabel(srv), remarkTemplate) : srv.name;
+      tags.push(extTag);
+      outbounds.push(parsedNodeToSingboxOutbound(srv.externalNode!, extTag));
+      continue;
+    }
+
     // 1. VLESS-Reality
     const vlessTag = buildServerTag(user, srv, 'VLESS', remarkTemplate);
     tags.push(vlessTag);

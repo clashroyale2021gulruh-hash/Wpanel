@@ -16,6 +16,7 @@ import { api, type UserWithMeta } from '../api';
 import type {
   AccessSquad,
   ProtocolType,
+  ServicePlan,
   TrafficResetStrategy,
   UserConfigPayload,
   UserStatus,
@@ -109,9 +110,11 @@ export function UsersView({
 }: UsersViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'expiring' | UserStatus>('all');
+  const [sortBy, setSortBy] = useState<'name' | 'traffic' | 'expiry'>('name');
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
 
   const [detailUserId, setDetailUserId] = useState<string | null>(null);
   const [detailBusy, setDetailBusy] = useState(false);
@@ -152,6 +155,16 @@ export function UsersView({
   const [deleting, setDeleting] = useState(false);
   const [resetDevicesTarget, setResetDevicesTarget] = useState<UserWithMeta | null>(null);
   const [resettingDevices, setResettingDevices] = useState(false);
+  const [servicePlans, setServicePlans] = useState<ServicePlan[]>([]);
+
+  useEffect(() => {
+    api
+      .listPlans()
+      .then((res) => setServicePlans(res.plans || []))
+      .catch(() => {
+        // non-blocking
+      });
+  }, []);
 
   useEffect(() => {
     if (initialUserId) {
@@ -181,21 +194,32 @@ export function UsersView({
 
   const detailUser = detailUserId ? users.find((u) => u.id === detailUserId) || null : null;
 
-  const filtered = users.filter((u) => {
-    if (statusFilter === 'expiring') {
-      if (!isExpiringWithinDays(u.expiresAt, 7)) return false;
-    } else if (statusFilter !== 'all' && u.status !== statusFilter) {
-      return false;
-    }
-    const q = search.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      u.name.toLowerCase().includes(q) ||
-      u.uuid.toLowerCase().includes(q) ||
-      u.notes.toLowerCase().includes(q) ||
-      (u.ownerUsername || '').toLowerCase().includes(q)
-    );
-  });
+  const filtered = users
+    .filter((u) => {
+      if (statusFilter === 'expiring') {
+        if (!isExpiringWithinDays(u.expiresAt, 7)) return false;
+      } else if (statusFilter !== 'all' && u.status !== statusFilter) {
+        return false;
+      }
+      const q = search.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        u.name.toLowerCase().includes(q) ||
+        u.uuid.toLowerCase().includes(q) ||
+        u.notes.toLowerCase().includes(q) ||
+        (u.ownerUsername || '').toLowerCase().includes(q)
+      );
+    })
+    .slice()
+    .sort((a, b) => {
+      if (sortBy === 'traffic') return b.usedBytes - a.usedBytes;
+      if (sortBy === 'expiry') {
+        const ea = a.expiresAt ? Date.parse(`${a.expiresAt}T00:00:00Z`) : Number.POSITIVE_INFINITY;
+        const eb = b.expiresAt ? Date.parse(`${b.expiresAt}T00:00:00Z`) : Number.POSITIVE_INFINITY;
+        return ea - eb;
+      }
+      return a.name.localeCompare(b.name, 'ru');
+    });
 
   const toggleSelectMode = () => {
     setSelectMode((prev) => {
@@ -208,16 +232,34 @@ export function UsersView({
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
-  const handleBulk = async (action: 'disable' | 'enable' | 'extend_expiry' | 'reset_traffic') => {
+  const toggleSelectAllFiltered = () => {
+    const filteredIds = filtered.map((u) => u.id);
+    const allSelected = filteredIds.length > 0 && filteredIds.every((id) => selectedIds.includes(id));
+    if (allSelected) {
+      setSelectedIds((prev) => prev.filter((id) => !filteredIds.includes(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...filteredIds])));
+    }
+  };
+
+  const handleBulk = async (
+    action: 'disable' | 'enable' | 'extend_expiry' | 'reset_traffic' | 'delete',
+    days = 30
+  ) => {
     if (selectedIds.length === 0) return;
     setBulkBusy(true);
     try {
       const res = await api.bulkUsers({
         userIds: selectedIds,
         action,
-        days: action === 'extend_expiry' ? 30 : undefined,
+        days: action === 'extend_expiry' ? days : undefined,
       });
-      onNotify(`Обновлено пользователей: ${res.updatedCount}`);
+      onNotify(
+        action === 'delete'
+          ? `Удалено клиентов: ${res.updatedCount}`
+          : `Обновлено пользователей: ${res.updatedCount}`
+      );
+      setBulkDeleteOpen(false);
       setSelectedIds([]);
       setSelectMode(false);
       await onRefresh();
@@ -233,6 +275,28 @@ export function UsersView({
     setLimitGb(preset.limitGb !== null ? String(preset.limitGb) : '');
     setExpiresAt(addDaysIso(preset.days));
     setOnHold(false);
+  };
+
+  const applyServicePlan = (plan: ServicePlan) => {
+    setActivePresetId(`plan:${plan.id}`);
+    setLimitGb(plan.trafficLimitGb !== null ? String(plan.trafficLimitGb) : '');
+    if (plan.onHold) {
+      setOnHold(true);
+      setOnHoldDays(String(plan.durationDays ?? 30));
+      setExpiresAt('');
+    } else {
+      setOnHold(false);
+      setExpiresAt(plan.durationDays ? addDaysIso(plan.durationDays) : '');
+    }
+    setMaxDevices(plan.maxDevices !== null ? String(plan.maxDevices) : '');
+    setResetStrategy(plan.trafficResetStrategy || 'no_reset');
+    if (allowedProtocols.includes(plan.protocol)) {
+      setProtocol(plan.protocol);
+    }
+    if (plan.serverIds.length > 0) {
+      const validIds = plan.serverIds.filter((id) => servers.some((s) => s.id === id));
+      if (validIds.length > 0) setSelectedServers(validIds);
+    }
   };
 
   const openCreate = () => {
@@ -823,6 +887,19 @@ export function UsersView({
               <div className="space-y-2">
                 <div className="liquid-label">Быстрый тариф</div>
                 <div className="flex gap-1.5 overflow-x-auto pb-0.5">
+                  {servicePlans.map((plan) => (
+                    <button
+                      key={plan.id}
+                      type="button"
+                      onClick={() => applyServicePlan(plan)}
+                      className={`liquid-chip whitespace-nowrap ${activePresetId === `plan:${plan.id}` ? 'on' : ''}`}
+                    >
+                      <span>{plan.name}</span>
+                      <span className="opacity-70">
+                        · {plan.trafficLimitGb ? `${plan.trafficLimitGb} ГБ` : '∞'}
+                      </span>
+                    </button>
+                  ))}
                   {USER_PRESETS.map((preset) => (
                     <button
                       key={preset.id}
@@ -921,11 +998,24 @@ export function UsersView({
                   onChange={(e) => setProtocol(e.target.value as ProtocolType)}
                   className="liquid-input"
                 >
-                  {allowedProtocols.map((p) => (
-                    <option key={p} value={p}>
-                      {p}
-                    </option>
-                  ))}
+                  {allowedProtocols.map((p) => {
+                    const labels: Record<ProtocolType, string> = {
+                      'vless-reality': 'VLESS-Reality',
+                      vmess: 'VMess',
+                      trojan: 'Trojan',
+                      shadowsocks: 'Shadowsocks',
+                      hysteria2: 'Hysteria2',
+                      tuic: 'TUIC v5',
+                      wireguard: 'WireGuard',
+                      socks: 'SOCKS5',
+                      http: 'HTTP/HTTPS',
+                    };
+                    return (
+                      <option key={p} value={p}>
+                        {labels[p] || p}
+                      </option>
+                    );
+                  })}
                 </select>
               </label>
               <div className="liquid-field">
@@ -1559,17 +1649,35 @@ export function UsersView({
             className="liquid-input pl-10"
           />
         </div>
-        <div className="mt-3 flex gap-2 overflow-x-auto pb-0.5">
-          {STATUS_TABS.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setStatusFilter(tab.id)}
-              className={`liquid-chip ${statusFilter === tab.id ? 'on' : ''}`}
-            >
-              {tab.label}
-            </button>
-          ))}
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex gap-2 overflow-x-auto pb-0.5">
+            {STATUS_TABS.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setStatusFilter(tab.id)}
+                className={`liquid-chip ${statusFilter === tab.id ? 'on' : ''}`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-1.5">
+            {([
+              ['name', 'Имя'],
+              ['traffic', 'Трафик'],
+              ['expiry', 'Срок'],
+            ] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setSortBy(key)}
+                className={`liquid-chip ${sortBy === key ? 'on' : ''}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -1662,6 +1770,13 @@ export function UsersView({
           <div className="flex flex-wrap items-center justify-end gap-1.5">
             <button
               type="button"
+              onClick={toggleSelectAllFiltered}
+              className="liquid-chip"
+            >
+              {filtered.length > 0 && filtered.every((u) => selectedIds.includes(u.id)) ? 'Снять все' : 'Все'}
+            </button>
+            <button
+              type="button"
               disabled={bulkBusy || selectedIds.length === 0}
               onClick={() => handleBulk('enable')}
               className="liquid-chip"
@@ -1679,7 +1794,15 @@ export function UsersView({
             <button
               type="button"
               disabled={bulkBusy || selectedIds.length === 0}
-              onClick={() => handleBulk('extend_expiry')}
+              onClick={() => handleBulk('extend_expiry', 7)}
+              className="liquid-chip"
+            >
+              +7 дн.
+            </button>
+            <button
+              type="button"
+              disabled={bulkBusy || selectedIds.length === 0}
+              onClick={() => handleBulk('extend_expiry', 30)}
               className="liquid-chip"
             >
               +30 дн.
@@ -1694,6 +1817,14 @@ export function UsersView({
             </button>
             <button
               type="button"
+              disabled={bulkBusy || selectedIds.length === 0}
+              onClick={() => setBulkDeleteOpen(true)}
+              className="liquid-chip text-rose-400"
+            >
+              Удалить
+            </button>
+            <button
+              type="button"
               onClick={toggleSelectMode}
               className="liquid-chip on"
             >
@@ -1702,6 +1833,17 @@ export function UsersView({
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={bulkDeleteOpen}
+        title="Удалить выбранных клиентов?"
+        description={`Будут безвозвратно удалены ${selectedIds.length} выбранных клиентов вместе с их подписками и статистикой.`}
+        confirmLabel="Удалить"
+        destructive
+        busy={bulkBusy}
+        onCancel={() => !bulkBusy && setBulkDeleteOpen(false)}
+        onConfirm={() => void handleBulk('delete')}
+      />
 
       {renderFormSheet()}
       {renderBatchResultsSheet()}

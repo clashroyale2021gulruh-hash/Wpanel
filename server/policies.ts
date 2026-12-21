@@ -1,9 +1,17 @@
-import type { AdminAccount, ProtocolType, VpnServer, VpnUser } from '../src/types.ts';
+import type { AdminAccount, AdminPermissions, ProtocolType, VpnServer, VpnUser } from '../src/types.ts';
 
 const GIB = 1024 * 1024 * 1024;
 
 export function isOwner(actor: Pick<AdminAccount, 'role'>): boolean {
   return actor.role === 'owner';
+}
+
+export function hasAdminPermission(
+  actor: Pick<AdminAccount, 'role' | 'permissions'>,
+  permission: keyof AdminPermissions
+): boolean {
+  if (actor.role === 'owner') return true;
+  return Boolean(actor.permissions?.[permission]);
 }
 
 export function canAdminAccessUser(

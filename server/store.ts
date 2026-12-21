@@ -5,14 +5,19 @@ import path from 'node:path';
 import type {
   AccessSquad,
   AdminAccount,
+  AdminPermissions,
   AdminRole,
   AuditEntry,
   BackupRecord,
   ConfigBackup,
+  ExternalSubscriptionSource,
   HealthStatus,
+  InviteCode,
   LogLine,
   PanelSettings,
   ProtocolType,
+  ServicePlan,
+  SessionInfo,
   SubscriptionDevice,
   TrafficPoint,
   UserSubscriptionInfo,
@@ -20,7 +25,9 @@ import type {
   VpnUser,
 } from '../src/types.ts';
 import {
+  ALL_PROTOCOLS,
   buildXrayConfig,
+  defaultAdminPermissions,
   defaultRoutingSettings,
   defaultWarpSettings,
   generateHysteriaPassword,
@@ -42,6 +49,7 @@ import {
   type VmessSecurity,
 } from './xrayCore.ts';
 import { decryptSecret, encryptSecret, maskSecret, redactSecrets } from './crypto.ts';
+import { parseNodeUri } from './nodeUriParser.ts';
 import type { SubscriptionServerTarget } from './subscriptions.ts';
 import {
   getLocalHostMetrics,
@@ -53,12 +61,31 @@ import {
   type MetricsSource,
 } from './serverProbe.ts';
 
-const DATA_DIR = path.resolve(process.env.PANEL_DATA_DIR?.trim() || path.join(process.cwd(), 'data'));
+const IS_SERVERLESS =
+  process.env.NETLIFY === 'true' ||
+  process.env.SERVERLESS === 'true' ||
+  Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+
+export function resolveDataDir(env: NodeJS.ProcessEnv = process.env): string {
+  const custom = env.DATA_DIR?.trim();
+  if (custom) return path.resolve(custom);
+  const serverless =
+    env.NETLIFY === 'true' ||
+    env.SERVERLESS === 'true' ||
+    Boolean(env.AWS_LAMBDA_FUNCTION_NAME);
+  if (serverless) {
+    return path.join(os.tmpdir(), 'vpn-panel-data');
+  }
+  return path.resolve(process.cwd(), 'data');
+}
+
+const DATA_DIR = resolveDataDir();
 const DB_FILE = path.join(DATA_DIR, 'panel-db.json');
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
 const XRAY_CONFIG_PATH = path.resolve(process.env.XRAY_CONFIG_PATH || path.join(DATA_DIR, 'xray', 'config.json'));
 const XRAY_BACKUP_DIR = path.resolve(process.env.XRAY_BACKUP_DIR || path.join(DATA_DIR, 'xray', 'backups'));
 const XRAY_LOG_PATH = path.resolve(process.env.XRAY_LOG_PATH || path.join(DATA_DIR, 'xray', 'access.log'));
+void IS_SERVERLESS;
 
 export interface AdminAuthRecord {
   username: string;
@@ -76,6 +103,7 @@ export interface StoredAdmin {
   enabled: boolean;
   mustChangePassword: boolean;
   canManageAllUsers: boolean;
+  permissions?: AdminPermissions;
   maxUsers: number | null;
   maxTotalTrafficGb: number | null;
   allowedServerIds: string[];
@@ -118,7 +146,14 @@ export interface StoredServer {
   lastProbeError: string | null;
   lastCheckedAt: string | null;
   lastSyncedAt: string | null;
-  // Shadowsocks 2022 (SIP022)
+  // Node mode (managed Xray server vs imported external node URI)
+  nodeMode?: 'managed' | 'external';
+  externalProtocol?: ProtocolType | null;
+  externalCipher?: string | null;
+  externalUriEncrypted?: string;
+  sourceSubId?: string | null;
+  externalFingerprint?: string | null;
+  // Shadowsocks (SIP002 / SIP022)
   ssEnabled: boolean;
   ssPort: number;
   ssCipher: ShadowsocksCipher;
@@ -177,12 +212,29 @@ export interface UserServerTrafficRecord {
   updatedAt: string;
 }
 
+export interface StoredSubscriptionSource {
+  id: string;
+  name: string;
+  urlEncrypted: string;
+  urlPreview: string;
+  enabled: boolean;
+  nodeCount: number;
+  lastDuplicatesRemoved: number;
+  lastError: string | null;
+  lastSyncedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface DatabaseState {
   schemaVersion?: number;
   admin: AdminAuthRecord;
   admins: StoredAdmin[];
   servers: StoredServer[];
+  subSources?: StoredSubscriptionSource[];
   squads?: AccessSquad[];
+  plans?: ServicePlan[];
+  invites?: InviteCode[];
   settings: PanelSettings;
   users: VpnUser[];
   userServerTraffic: Record<string, UserServerTrafficRecord>;
@@ -212,24 +264,6 @@ export interface StoredSession {
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
 const RATE_LIMIT_WINDOW_MS = 1000 * 60 * 15;
 const RATE_LIMIT_MAX_ATTEMPTS = 5;
-
-/**
- * Optional hook invoked after the DB or sessions file is written to disk.
- * Used on hosted platforms (e.g. Netlify Server) to mirror state into durable storage.
- */
-type PersistHook = (file: 'panel-db.json' | 'sessions.json', payload: string) => void;
-let persistHook: PersistHook | null = null;
-export function setPersistHook(hook: PersistHook | null) {
-  persistHook = hook;
-}
-function notifyPersist(file: 'panel-db.json' | 'sessions.json', data: unknown) {
-  if (!persistHook) return;
-  try {
-    persistHook(file, JSON.stringify(data));
-  } catch (err) {
-    console.error('Persist hook failed:', err);
-  }
-}
 
 const failedLoginAttempts = new Map<string, number[]>();
 let sessions: StoredSession[] = [];
@@ -353,6 +387,18 @@ export function serverToTrojanOptions(srv: StoredServer): ExtraTrojanInboundOpti
 }
 
 export function serverToSubTarget(srv: StoredServer): SubscriptionServerTarget {
+  let externalNode: SubscriptionServerTarget['externalNode'];
+  if (srv.nodeMode === 'external' && srv.externalUriEncrypted) {
+    try {
+      const rawUri = decryptSecret(srv.externalUriEncrypted);
+      const parsed = parseNodeUri(rawUri);
+      if (!('error' in parsed)) {
+        externalNode = parsed;
+      }
+    } catch {
+      externalNode = undefined;
+    }
+  }
   return {
     id: srv.id,
     name: srv.name,
@@ -365,6 +411,8 @@ export function serverToSubTarget(srv: StoredServer): SubscriptionServerTarget {
     networkType: srv.networkType,
     publicKey: srv.publicKey,
     shortIds: srv.shortIds,
+    nodeMode: srv.nodeMode || 'managed',
+    externalNode,
     ssEnabled: Boolean(srv.ssEnabled),
     ssPort: srv.ssPort || 8388,
     ssCipher: srv.ssCipher || '2022-blake3-aes-256-gcm',
@@ -417,6 +465,7 @@ function createInitialState(): DatabaseState {
     subAnnounceText: '',
     happRoutingPreset: 'balanced-ru',
     happEnableFragment: true,
+    hideUnreachableInSub: false,
     subRemarkTemplate: '',
     routing: defaultRoutingSettings(),
     warp: defaultWarpSettings(),
@@ -431,10 +480,11 @@ function createInitialState(): DatabaseState {
     enabled: true,
     mustChangePassword: false,
     canManageAllUsers: true,
+    permissions: defaultAdminPermissions('owner'),
     maxUsers: null,
     maxTotalTrafficGb: null,
     allowedServerIds: [],
-    allowedProtocols: ['vless-reality', 'vmess', 'trojan', 'shadowsocks', 'hysteria2'],
+    allowedProtocols: [...ALL_PROTOCOLS],
     createdAt: nowIso,
     updatedAt: nowIso,
     lastLoginAt: null,
@@ -450,7 +500,10 @@ function createInitialState(): DatabaseState {
     },
     admins: [ownerAdmin],
     servers: [],
+    subSources: [],
     squads: [],
+    plans: [],
+    invites: [],
     settings,
     users: [],
     userServerTraffic: {},
@@ -498,16 +551,36 @@ function migrateLegacyDb(state: DatabaseState): boolean {
         enabled: true,
         mustChangePassword: false,
         canManageAllUsers: true,
+        permissions: defaultAdminPermissions('owner'),
         maxUsers: null,
         maxTotalTrafficGb: null,
         allowedServerIds: [],
-        allowedProtocols: ['vless-reality', 'vmess', 'trojan', 'shadowsocks', 'hysteria2'],
+        allowedProtocols: [...ALL_PROTOCOLS],
         createdAt: state.admin?.updatedAt || nowIso,
         updatedAt: nowIso,
         lastLoginAt: null,
       },
     ];
     dirty = true;
+  }
+
+  for (const adm of state.admins) {
+    if (!adm.permissions) {
+      adm.permissions = defaultAdminPermissions(adm.role);
+      dirty = true;
+    } else {
+      const defaults = defaultAdminPermissions(adm.role);
+      for (const key of Object.keys(defaults) as Array<keyof AdminPermissions>) {
+        if (typeof adm.permissions[key] !== 'boolean') {
+          adm.permissions[key] = defaults[key];
+          dirty = true;
+        }
+      }
+    }
+    if (adm.role === 'owner' && adm.allowedProtocols.length < ALL_PROTOCOLS.length) {
+      adm.allowedProtocols = [...ALL_PROTOCOLS];
+      dirty = true;
+    }
   }
 
   const owner = state.admins.find((a) => a.role === 'owner') || state.admins[0];
@@ -696,6 +769,10 @@ function migrateLegacyDb(state: DatabaseState): boolean {
     state.settings.happEnableFragment = true;
     dirty = true;
   }
+  if (state.settings.hideUnreachableInSub === undefined) {
+    state.settings.hideUnreachableInSub = false;
+    dirty = true;
+  }
   if (state.settings.subRemarkTemplate === undefined) {
     state.settings.subRemarkTemplate = '';
     dirty = true;
@@ -708,8 +785,20 @@ function migrateLegacyDb(state: DatabaseState): boolean {
     state.settings.warp = defaultWarpSettings();
     dirty = true;
   }
+  if (!Array.isArray(state.subSources)) {
+    state.subSources = [];
+    dirty = true;
+  }
   if (!Array.isArray(state.squads)) {
     state.squads = [];
+    dirty = true;
+  }
+  if (!Array.isArray(state.plans)) {
+    state.plans = [];
+    dirty = true;
+  }
+  if (!Array.isArray(state.invites)) {
+    state.invites = [];
     dirty = true;
   }
 
@@ -818,8 +907,8 @@ function migrateLegacyDb(state: DatabaseState): boolean {
     dirty = true;
   }
 
-  if (state.schemaVersion !== 4) {
-    state.schemaVersion = 4;
+  if (state.schemaVersion !== 5) {
+    state.schemaVersion = 5;
     dirty = true;
   }
   return dirty;
@@ -867,11 +956,12 @@ export function loadDb(): DatabaseState {
     dbState = createInitialState();
     saveDb();
     fs.writeFileSync(XRAY_CONFIG_PATH, dbState.appliedConfigJson || '{}', { mode: 0o600 });
-    const firstBackup = dbState.backups[0];
-    if (firstBackup) {
-      fs.writeFileSync(path.join(XRAY_BACKUP_DIR, `${firstBackup.id}.json`), firstBackup.configJson, {
-        mode: 0o600,
-      });
+    if (dbState.backups.length > 0 && dbState.backups[0]) {
+      fs.writeFileSync(
+        path.join(XRAY_BACKUP_DIR, `${dbState.backups[0].id}.json`),
+        dbState.backups[0].configJson,
+        { mode: 0o600 }
+      );
     }
   }
   loadSessions();
@@ -882,7 +972,6 @@ export function saveDb() {
   if (!dbState) return;
   atomicWriteJson(DB_FILE, dbState);
   recordDbFileStat();
-  notifyPersist('panel-db.json', dbState);
 }
 
 /**
@@ -945,7 +1034,6 @@ function loadSessions() {
 
 function saveSessions() {
   atomicWriteJson(SESSIONS_FILE, sessions);
-  notifyPersist('sessions.json', sessions);
 }
 
 export function hashPassword(password: string, saltHex?: string): { hash: string; salt: string } {
@@ -1026,6 +1114,14 @@ export function toSafeAdmin(admin: StoredAdmin): AdminAccount {
   const db = loadDb();
   const owned = db.users.filter((u) => u.ownerAdminId === admin.id);
   const totalTrafficBytes = owned.reduce((acc, u) => acc + u.uploadBytes + u.downloadBytes, 0);
+  const basePerms = defaultAdminPermissions(admin.role);
+  const perms: AdminPermissions =
+    admin.role === 'owner'
+      ? basePerms
+      : {
+          ...basePerms,
+          ...(admin.permissions || {}),
+        };
   return {
     id: admin.id,
     username: admin.username,
@@ -1033,14 +1129,12 @@ export function toSafeAdmin(admin: StoredAdmin): AdminAccount {
     enabled: admin.enabled,
     mustChangePassword: admin.mustChangePassword,
     canManageAllUsers: admin.role === 'owner' ? true : admin.canManageAllUsers,
+    permissions: perms,
     limits: {
       maxUsers: admin.role === 'owner' ? null : admin.maxUsers,
       maxTotalTrafficGb: admin.role === 'owner' ? null : admin.maxTotalTrafficGb,
       allowedServerIds: admin.role === 'owner' ? db.servers.map((s) => s.id) : admin.allowedServerIds,
-      allowedProtocols:
-        admin.role === 'owner'
-          ? ['vless-reality', 'vmess', 'trojan', 'shadowsocks', 'hysteria2']
-          : admin.allowedProtocols,
+      allowedProtocols: admin.role === 'owner' ? [...ALL_PROTOCOLS] : admin.allowedProtocols,
     },
     createdAt: admin.createdAt,
     updatedAt: admin.updatedAt,
@@ -1140,6 +1234,10 @@ export function toSafeServer(srv: StoredServer, baseUrl = ''): VpnServer {
     lastCheckedAt: srv.lastCheckedAt,
     lastSyncedAt: srv.lastSyncedAt,
     activeUserCount,
+    nodeMode: srv.nodeMode || 'managed',
+    externalProtocol: srv.externalProtocol ?? null,
+    externalCipher: srv.externalCipher ?? null,
+    sourceSubId: srv.sourceSubId ?? null,
     ssEnabled: Boolean(srv.ssEnabled),
     ssPort: srv.ssPort || 8388,
     ssCipher: srv.ssCipher || '2022-blake3-aes-256-gcm',
@@ -1350,6 +1448,49 @@ export function revokeAllSessionsForAdmin(adminId: string, exceptToken?: string 
   saveSessions();
 }
 
+export function listSessionsForAdmin(adminId: string, currentToken?: string | null): SessionInfo[] {
+  const now = Date.now();
+  const currentHash = currentToken ? sha256Hex(currentToken) : null;
+  return sessions
+    .filter((s) => s.adminId === adminId && s.expiresAt > now)
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map((s) => ({
+      id: s.tokenHash.slice(0, 12),
+      ip: s.ip || 'unknown',
+      createdAt: new Date(s.createdAt).toISOString(),
+      expiresAt: new Date(s.expiresAt).toISOString(),
+      current: currentHash !== null && s.tokenHash === currentHash,
+    }));
+}
+
+export function revokeSessionById(adminId: string, sessionId: string): boolean {
+  if (!sessionId || sessionId.length < 8) return false;
+  const before = sessions.length;
+  sessions = sessions.filter(
+    (s) => !(s.adminId === adminId && s.tokenHash.slice(0, 12) === sessionId)
+  );
+  if (sessions.length !== before) {
+    saveSessions();
+    return true;
+  }
+  return false;
+}
+
+export function toSafeSubSource(src: StoredSubscriptionSource): ExternalSubscriptionSource {
+  return {
+    id: src.id,
+    name: src.name,
+    urlPreview: src.urlPreview,
+    enabled: src.enabled,
+    nodeCount: src.nodeCount,
+    lastDuplicatesRemoved: src.lastDuplicatesRemoved || 0,
+    lastError: src.lastError ?? null,
+    lastSyncedAt: src.lastSyncedAt ?? null,
+    createdAt: src.createdAt,
+    updatedAt: src.updatedAt,
+  };
+}
+
 export function addAudit(entry: Omit<AuditEntry, 'id' | 'timestamp'>) {
   const db = loadDb();
   db.audits.unshift({
@@ -1398,6 +1539,37 @@ export function writeAppliedConfigFile(configJson: string) {
 export async function runServerHealthCheck(server: StoredServer): Promise<StoredServer> {
   const db = loadDb();
   const now = new Date();
+  if (server.nodeMode === 'external') {
+    server.configValid = Boolean(server.externalUriEncrypted);
+    server.lastCheckedAt = now.toISOString();
+    if (!server.enabled) {
+      server.xrayRunning = false;
+      server.healthStatus = 'unreachable';
+      server.latencyMs = null;
+      server.lastProbeError = 'Узел выключен администратором';
+    } else {
+      const tcp = await probeTcpPort(server.address, server.port);
+      server.cpuPercent = null;
+      server.ramPercent = null;
+      server.diskPercent = null;
+      server.latencyMs = tcp.latencyMs;
+      if (tcp.reachable) {
+        server.metricsSource = 'tcp_only';
+        server.xrayRunning = true;
+        server.lastProbeError = null;
+        server.healthStatus = server.configValid ? 'healthy' : 'degraded';
+      } else {
+        server.metricsSource = 'unavailable';
+        server.xrayRunning = false;
+        server.lastProbeError = tcp.error || 'Порт недоступен';
+        server.healthStatus = 'unreachable';
+      }
+    }
+    server.updatedAt = now.toISOString();
+    saveDb();
+    return server;
+  }
+
   const eligibleUsers = db.users.filter(
     (u) => u.allowedServerIds.includes(server.id) && isUserEligibleForConfig(u, now)
   );
@@ -1527,6 +1699,25 @@ export function syncConfigForServer(
   const db = loadDb();
   const now = new Date();
   const nowIso = now.toISOString();
+  if (server.nodeMode === 'external') {
+    const valid = Boolean(server.externalUriEncrypted);
+    server.configValid = valid;
+    server.lastSyncedAt = nowIso;
+    server.updatedAt = nowIso;
+    saveDb();
+    return {
+      ok: valid,
+      error: valid ? undefined : 'Отсутствует ссылка внешнего узла',
+      validation: {
+        valid,
+        mode: 'schema',
+        output: valid
+          ? 'Внешний узел готов и передаётся в подписку без генерации Xray-конфига.'
+          : 'Ссылка внешнего узла повреждена или отсутствует.',
+        errors: valid ? [] : ['Missing externalUriEncrypted'],
+      },
+    };
+  }
   const eligibleUsers = db.users.filter(
     (u) => u.allowedServerIds.includes(server.id) && isUserEligibleForConfig(u, now)
   );
@@ -1738,4 +1929,68 @@ export function applyScheduledTrafficResets(now: Date = new Date(), ip = '127.0.
 
 export function sampleCpuPercent(): number {
   return sampleHostCpuPercent();
+}
+
+const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export function generateInviteCode(prefix = 'VPN'): string {
+  const cleanPrefix = prefix
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 8) || 'VPN';
+  const pick = (len: number) => {
+    const bytes = crypto.randomBytes(len);
+    let out = '';
+    for (let i = 0; i < len; i++) {
+      out += INVITE_ALPHABET[bytes[i] % INVITE_ALPHABET.length];
+    }
+    return out;
+  };
+  return `${cleanPrefix}-${pick(4)}-${pick(4)}`;
+}
+
+export function isInviteRedeemable(
+  invite: Pick<InviteCode, 'enabled' | 'maxUses' | 'usedCount' | 'expiresAt'>,
+  now: Date = new Date()
+): { ok: true } | { ok: false; reason: 'disabled' | 'exhausted' | 'expired' } {
+  if (!invite.enabled) return { ok: false, reason: 'disabled' };
+  if (invite.usedCount >= invite.maxUses) return { ok: false, reason: 'exhausted' };
+  if (invite.expiresAt) {
+    const expMs = Date.parse(invite.expiresAt.length === 10 ? `${invite.expiresAt}T23:59:59Z` : invite.expiresAt);
+    if (!Number.isNaN(expMs) && expMs < now.getTime()) {
+      return { ok: false, reason: 'expired' };
+    }
+  }
+  return { ok: true };
+}
+
+export interface RenameTransformOptions {
+  prefix?: string;
+  suffix?: string;
+  find?: string;
+  replace?: string;
+  trimSpaces?: boolean;
+}
+
+export function applyRenameTransform(original: string, opts: RenameTransformOptions): string {
+  let next = String(original || '');
+  if (opts.find) {
+    next = next.split(opts.find).join(opts.replace ?? '');
+  }
+  if (opts.trimSpaces !== false) {
+    next = next.replace(/\s+/g, ' ').trim();
+  }
+  if (opts.prefix) {
+    next = `${opts.prefix}${next}`;
+  }
+  if (opts.suffix) {
+    next = `${next}${opts.suffix}`;
+  }
+  if (opts.trimSpaces !== false) {
+    next = next.replace(/\s+/g, ' ').trim();
+  }
+  if (!next) {
+    next = String(original || 'Node').trim().slice(0, 64) || 'Node';
+  }
+  return next.slice(0, 64);
 }

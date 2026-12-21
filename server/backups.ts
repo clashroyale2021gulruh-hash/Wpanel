@@ -27,7 +27,14 @@ export interface BackupArchivePayload {
 }
 
 export function getBackupConfig() {
-  const dir = path.resolve(process.env.BACKUP_DIR?.trim() || path.join(process.cwd(), 'data', 'backups'));
+  const isServerless =
+    process.env.NETLIFY === 'true' ||
+    process.env.SERVERLESS === 'true' ||
+    Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+  const baseDataDir =
+    process.env.DATA_DIR?.trim() ||
+    (isServerless ? path.join(os.tmpdir(), 'vpn-panel-data') : path.join(process.cwd(), 'data'));
+  const dir = path.resolve(process.env.BACKUP_DIR?.trim() || path.join(baseDataDir, 'backups'));
   const retentionRaw = Number(process.env.BACKUP_RETENTION_COUNT || 14);
   const retentionCount = Number.isFinite(retentionRaw) && retentionRaw >= 1 ? Math.floor(retentionRaw) : 14;
   const scheduleRaw = Number(process.env.BACKUP_SCHEDULE_HOURS || 24);

@@ -56,16 +56,30 @@ export function renderPublicSubPage(data: SubPageData): string {
           ? 'срок истёк'
           : 'отключён';
 
-  const protoLabel = (p: string) =>
-    p === 'vless-reality'
-      ? 'VLESS Reality'
-      : p === 'vmess'
-        ? 'VMess'
-        : p === 'trojan'
-          ? 'Trojan'
-          : p === 'shadowsocks'
-            ? 'Shadowsocks 2022'
-            : 'Hysteria2';
+  const protoLabel = (p: string) => {
+    switch (p) {
+      case 'vless-reality':
+        return 'VLESS Reality';
+      case 'vmess':
+        return 'VMess';
+      case 'trojan':
+        return 'Trojan';
+      case 'shadowsocks':
+        return 'Shadowsocks';
+      case 'hysteria2':
+        return 'Hysteria2';
+      case 'tuic':
+        return 'TUIC v5';
+      case 'wireguard':
+        return 'WireGuard';
+      case 'socks':
+        return 'SOCKS5';
+      case 'http':
+        return 'HTTP/HTTPS';
+      default:
+        return p.toUpperCase();
+    }
+  };
 
   const safeLinkAttr = (href: string) => {
     const allowed = /^(https?:|happ:|v2rayng:|clash:|sing-box:|shadowrocket:|streisand:)/i;

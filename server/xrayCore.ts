@@ -258,12 +258,44 @@ export function buildVmessLink(params: {
 export type ShadowsocksCipher =
   | '2022-blake3-aes-256-gcm'
   | '2022-blake3-aes-128-gcm'
-  | '2022-blake3-chacha20-poly1305';
+  | '2022-blake3-chacha20-poly1305'
+  | 'aes-256-gcm'
+  | 'aes-128-gcm'
+  | 'chacha20-poly1305';
+
+export const ALL_PROTOCOLS: Array<
+  'vless-reality' | 'vmess' | 'trojan' | 'shadowsocks' | 'hysteria2' | 'tuic' | 'wireguard' | 'socks' | 'http'
+> = ['vless-reality', 'vmess', 'trojan', 'shadowsocks', 'hysteria2', 'tuic', 'wireguard', 'socks', 'http'];
+
+export function defaultAdminPermissions(role: 'owner' | 'admin') {
+  if (role === 'owner') {
+    return {
+      canDeleteUsers: true,
+      canResetTraffic: true,
+      canManageSubscriptions: true,
+      canSyncServers: true,
+      canViewLogs: true,
+      canViewAudit: true,
+      canManageSquads: true,
+      canImportNodes: true,
+    };
+  }
+  return {
+    canDeleteUsers: false,
+    canResetTraffic: true,
+    canManageSubscriptions: true,
+    canSyncServers: false,
+    canViewLogs: false,
+    canViewAudit: true,
+    canManageSquads: false,
+    canImportNodes: false,
+  };
+}
 
 export function generateShadowsocks2022Key(
   cipher: ShadowsocksCipher = '2022-blake3-aes-256-gcm'
 ): string {
-  const bytes = cipher === '2022-blake3-aes-128-gcm' ? 16 : 32;
+  const bytes = cipher === '2022-blake3-aes-128-gcm' || cipher === 'aes-128-gcm' ? 16 : 32;
   return crypto.randomBytes(bytes).toString('base64');
 }
 
@@ -494,31 +526,38 @@ export function buildXrayConfig(
     },
   ];
 
-  if (ssOptions?.enabled && ssOptions.serverKey) {
-    const ssClients = eligibleUsers
-      .filter((u) => Boolean(u.ssPassword))
-      .map((u) => ({
-        password: u.ssPassword,
-        email: u.name,
-        level: 0,
-      }));
-    inbounds.push({
-      tag: 'shadowsocks-2022',
-      listen: '0.0.0.0',
-      port: ssOptions.port || 8388,
-      protocol: 'shadowsocks',
-      settings: {
-        method: ssOptions.cipher || '2022-blake3-aes-256-gcm',
-        password: ssOptions.serverKey,
+  if (ssOptions?.enabled && ssOptions.port > 0) {
+    const cipher = ssOptions.cipher || '2022-blake3-aes-256-gcm';
+    const is2022 = cipher.startsWith('2022-');
+    if (is2022 ? Boolean(ssOptions.serverKey) : true) {
+      const ssClients = eligibleUsers
+        .filter((u) => Boolean(u.ssPassword))
+        .map((u) => ({
+          password: u.ssPassword,
+          email: u.name,
+          level: 0,
+        }));
+      const inboundSettings: Record<string, unknown> = {
+        method: cipher,
         network: 'tcp,udp',
         clients: ssClients,
-      },
-      sniffing: {
-        enabled: true,
-        destOverride: ['http', 'tls', 'quic'],
-        routeOnly: true,
-      },
-    });
+      };
+      if (is2022 && ssOptions.serverKey) {
+        inboundSettings.password = ssOptions.serverKey;
+      }
+      inbounds.push({
+        tag: is2022 ? 'shadowsocks-2022' : 'shadowsocks',
+        listen: '0.0.0.0',
+        port: ssOptions.port || 8388,
+        protocol: 'shadowsocks',
+        settings: inboundSettings,
+        sniffing: {
+          enabled: true,
+          destOverride: ['http', 'tls', 'quic'],
+          routeOnly: true,
+        },
+      });
+    }
   }
 
   if (vmessOptions?.enabled && vmessOptions.port > 0) {

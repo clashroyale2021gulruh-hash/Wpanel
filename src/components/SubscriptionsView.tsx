@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Check, Copy, ExternalLink, Search, Smartphone, Trash2 } from 'lucide-react';
+import { Check, Copy, Download, ExternalLink, Search, Smartphone, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import type { UserConfigPayload, UserSubscriptionInfo } from '../types';
-import { detectClientApp, formatRelativeTime, getStatusLabel, buildClientDeepLinks } from '../utils';
+import { buildClientDeepLinks, detectClientApp, downloadTextFile, formatRelativeTime, getStatusLabel } from '../utils';
 import { ConfirmModal } from './ConfirmModal';
 import { Sheet } from './ui';
 
@@ -36,6 +36,7 @@ export function SubscriptionsView({
 }: SubscriptionsViewProps) {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<SubFilter>('all');
+  const [sortBy, setSortBy] = useState<'name' | 'fetches' | 'recent'>('name');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [rotateTarget, setRotateTarget] = useState<UserSubscriptionInfo | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<UserSubscriptionInfo | null>(null);
@@ -63,27 +64,64 @@ export function SubscriptionsView({
     return () => window.removeEventListener('keydown', onKey);
   }, [previewPayload, devicesUserId]);
 
-  const filtered = subscriptions.filter((sub) => {
-    if (filter === 'active' && (sub.revoked || sub.userStatus !== 'active')) return false;
-    if (
-      filter === 'device_full' &&
-      (sub.revoked || !sub.maxDevices || (sub.deviceCount ?? 0) < sub.maxDevices)
-    ) {
-      return false;
+  const filtered = subscriptions
+    .filter((sub) => {
+      if (filter === 'active' && (sub.revoked || sub.userStatus !== 'active')) return false;
+      if (
+        filter === 'device_full' &&
+        (sub.revoked || !sub.maxDevices || (sub.deviceCount ?? 0) < sub.maxDevices)
+      ) {
+        return false;
+      }
+      if (filter === 'revoked' && !sub.revoked) return false;
+      if (filter === 'never' && sub.fetchCount > 0) return false;
+      const q = search.trim().toLowerCase();
+      if (!q) return true;
+      const client = detectClientApp(sub.lastUserAgent) || '';
+      return (
+        (sub.userName || '').toLowerCase().includes(q) ||
+        (sub.ownerUsername || '').toLowerCase().includes(q) ||
+        client.toLowerCase().includes(q) ||
+        (sub.lastUserAgent || '').toLowerCase().includes(q) ||
+        sub.tokenPreview.toLowerCase().includes(q)
+      );
+    })
+    .slice()
+    .sort((a, b) => {
+      if (sortBy === 'fetches') return (b.fetchCount || 0) - (a.fetchCount || 0);
+      if (sortBy === 'recent') {
+        const ta = a.lastFetchedAt ? Date.parse(a.lastFetchedAt) : 0;
+        const tb = b.lastFetchedAt ? Date.parse(b.lastFetchedAt) : 0;
+        return tb - ta;
+      }
+      return (a.userName || '').localeCompare(b.userName || '', 'ru');
+    });
+
+  const exportableSubs = filtered.filter((s) => !s.revoked && Boolean(s.subscriptionUrl));
+
+  const handleCopyAllSubs = async () => {
+    if (exportableSubs.length === 0) {
+      onNotify('Нет активных ссылок для копирования.', 'error');
+      return;
     }
-    if (filter === 'revoked' && !sub.revoked) return false;
-    if (filter === 'never' && sub.fetchCount > 0) return false;
-    const q = search.trim().toLowerCase();
-    if (!q) return true;
-    const client = detectClientApp(sub.lastUserAgent) || '';
-    return (
-      (sub.userName || '').toLowerCase().includes(q) ||
-      (sub.ownerUsername || '').toLowerCase().includes(q) ||
-      client.toLowerCase().includes(q) ||
-      (sub.lastUserAgent || '').toLowerCase().includes(q) ||
-      sub.tokenPreview.toLowerCase().includes(q)
-    );
-  });
+    const text = exportableSubs.map((s) => `${s.userName || s.userId}: ${s.subscriptionUrl}`).join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify(`Скопировано ссылок: ${exportableSubs.length}`);
+    } catch {
+      onNotify('Не удалось скопировать ссылки.', 'error');
+    }
+  };
+
+  const handleExportSubsTxt = () => {
+    if (exportableSubs.length === 0) {
+      onNotify('Нет активных ссылок для экспорта.', 'error');
+      return;
+    }
+    const text = exportableSubs.map((s) => `${s.userName || s.userId}: ${s.subscriptionUrl}`).join('\n');
+    downloadTextFile(`vpn-subscriptions-${new Date().toISOString().slice(0, 10)}.txt`, text, 'text/plain;charset=utf-8');
+    onNotify(`Экспортировано ссылок: ${exportableSubs.length}`);
+  };
 
   const copyText = async (id: string, value: string) => {
     try {
@@ -227,18 +265,56 @@ export function SubscriptionsView({
               className="liquid-input pl-10"
             />
           </div>
-          <div className="flex gap-1.5 overflow-x-auto pb-0.5">
-            {SUB_FILTERS.map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => setFilter(f.id)}
-                className={`liquid-chip whitespace-nowrap ${filter === f.id ? 'on' : ''}`}
-              >
-                {f.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex gap-1.5 overflow-x-auto pb-0.5">
+              {SUB_FILTERS.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setFilter(f.id)}
+                  className={`liquid-chip whitespace-nowrap ${filter === f.id ? 'on' : ''}`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {([
+                ['name', 'Имя'],
+                ['fetches', 'Запросы'],
+                ['recent', 'Активность'],
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setSortBy(key)}
+                  className={`liquid-chip ${sortBy === key ? 'on' : ''}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
+          {exportableSubs.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCopyAllSubs()}
+                className="liquid-btn ghost sm"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                Копировать все ({exportableSubs.length})
+              </button>
+              <button
+                type="button"
+                onClick={handleExportSubsTxt}
+                className="liquid-btn ghost sm"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Экспорт TXT
+              </button>
+            </div>
+          )}
         </div>
       )}
 

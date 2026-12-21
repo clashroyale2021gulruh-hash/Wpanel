@@ -16,8 +16,12 @@ const PROTOCOL_OPTIONS: Array<{ id: ProtocolType; label: string }> = [
   { id: 'vless-reality', label: 'VLESS' },
   { id: 'vmess', label: 'VMess' },
   { id: 'trojan', label: 'Trojan' },
-  { id: 'shadowsocks', label: 'SS-2022' },
+  { id: 'shadowsocks', label: 'Shadowsocks' },
   { id: 'hysteria2', label: 'Hy2' },
+  { id: 'tuic', label: 'TUIC' },
+  { id: 'wireguard', label: 'WireGuard' },
+  { id: 'socks', label: 'SOCKS5' },
+  { id: 'http', label: 'HTTP' },
 ];
 
 const RESET_LABELS: Record<TrafficResetStrategy, string> = {

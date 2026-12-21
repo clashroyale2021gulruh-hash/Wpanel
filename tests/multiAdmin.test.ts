@@ -20,6 +20,7 @@ import {
 } from '../server/subscriptions.ts';
 import {
   buildHysteria2ServerYaml,
+  defaultAdminPermissions,
   generateHysteriaPassword,
   generateShadowsocks2022Key,
   sha256Hex,
@@ -35,6 +36,7 @@ function makeOwner(): AdminAccount {
     enabled: true,
     mustChangePassword: false,
     canManageAllUsers: true,
+    permissions: defaultAdminPermissions('owner'),
     limits: {
       maxUsers: null,
       maxTotalTrafficGb: null,
@@ -55,6 +57,7 @@ function makeAdmin(overrides: Partial<AdminAccount> = {}): AdminAccount {
     enabled: true,
     mustChangePassword: false,
     canManageAllUsers: false,
+    permissions: defaultAdminPermissions('admin'),
     limits: {
       maxUsers: 2,
       maxTotalTrafficGb: 50,

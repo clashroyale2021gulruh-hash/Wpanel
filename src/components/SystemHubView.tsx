@@ -1,18 +1,24 @@
 import { useState, type FormEvent } from 'react';
 import {
   Archive,
+  BarChart3,
   ChevronRight,
   FileCode2,
+  Gift,
   History,
   KeyRound,
   Link2,
   Lock,
   LogOut,
   ScrollText,
+  ShieldCheck,
+  Sparkles,
   Terminal,
+  Trash2,
 } from 'lucide-react';
 import { api } from '../api';
-import type { AdminRole, NavSection } from '../types';
+import type { AdminRole, NavSection, SessionInfo } from '../types';
+import { ChangelogV15Sheet } from './ChangelogV15Sheet';
 import { Sheet } from './ui';
 
 interface SystemHubViewProps {
@@ -51,6 +57,51 @@ export function SystemHubView({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [pwError, setPwError] = useState<string | null>(null);
   const [savingPw, setSavingPw] = useState(false);
+
+  const [sessionsOpen, setSessionsOpen] = useState(false);
+  const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [sessionsBusyId, setSessionsBusyId] = useState<string | null>(null);
+  const [changelogOpen, setChangelogOpen] = useState(false);
+
+  const openSessionsSheet = async () => {
+    setSessionsOpen(true);
+    setSessionsLoading(true);
+    try {
+      const data = await api.listSessions();
+      setSessions(data.sessions);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось загрузить сессии.', 'error');
+    } finally {
+      setSessionsLoading(false);
+    }
+  };
+
+  const handleRevokeSession = async (id: string) => {
+    setSessionsBusyId(id);
+    try {
+      const data = await api.revokeSessionById(id);
+      setSessions(data.sessions);
+      onNotify('Сессия завершена.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось завершить сессию.', 'error');
+    } finally {
+      setSessionsBusyId(null);
+    }
+  };
+
+  const handleRevokeOthers = async () => {
+    setSessionsBusyId('others');
+    try {
+      const data = await api.revokeOtherSessions();
+      setSessions(data.sessions);
+      onNotify('Все остальные сессии завершены.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось сбросить сессии.', 'error');
+    } finally {
+      setSessionsBusyId(null);
+    }
+  };
 
   const openPasswordSheet = () => {
     setCurrentPassword('');
@@ -92,11 +143,47 @@ export function SystemHubView({
       <div className="liquid-topbar">
         <div>
           <div className="liquid-muted">{adminUsername} · {isOwner ? 'владелец' : 'админ'}</div>
-          <h1 className="liquid-title">Система</h1>
+          <div className="flex items-center gap-2">
+            <h1 className="liquid-title">Система</h1>
+            <button
+              type="button"
+              onClick={() => setChangelogOpen(true)}
+              className="liquid-chip on"
+              title="Что нового в v1.5"
+            >
+              <Sparkles className="mr-1 inline h-3 w-3" />
+              v1.5
+            </button>
+          </div>
         </div>
       </div>
 
       <div className="glass liquid-list">
+        <div className="liquid-item tappable" onClick={() => onNavigate('plans')}>
+          <div className="liquid-avatar sm">
+            <Gift className="h-4 w-4" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-[15px] font-semibold">Тарифы и промокоды</div>
+            <div className="liquid-muted truncate text-[13px]">
+              Шаблоны планов, генератор кодов и портал /redeem
+            </div>
+          </div>
+          <span className="liquid-chip on">v1.5</span>
+        </div>
+
+        <div className="liquid-item tappable" onClick={() => onNavigate('analytics')}>
+          <div className="liquid-avatar sm">
+            <BarChart3 className="h-4 w-4" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-[15px] font-semibold">Аналитика и графики</div>
+            <div className="liquid-muted truncate text-[13px]">
+              Статусы, протоколы, страны, пинг и экспорт CSV
+            </div>
+          </div>
+          <span className="liquid-chip on">v1.5</span>
+        </div>
         {isOwner && (
           <div className="liquid-item tappable" onClick={() => onNavigate('backups')}>
             <div className="liquid-avatar sm">
@@ -209,6 +296,19 @@ export function SystemHubView({
           </div>
         )}
 
+        <div className="liquid-item tappable" onClick={() => void openSessionsSheet()}>
+          <div className="liquid-avatar sm">
+            <ShieldCheck className="h-4 w-4" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-[15px] font-semibold">Активные сессии</div>
+            <div className="liquid-muted truncate text-[13px]">
+              Просмотр устройств входа и сброс остальных сессий
+            </div>
+          </div>
+          <ChevronRight className="h-4 w-4 text-[var(--ink-3)]" />
+        </div>
+
         <div className="liquid-item">
           <div className="min-w-0 flex-1 pl-1">
             <div className="text-[15px] font-semibold">Светлая тема</div>
@@ -296,6 +396,67 @@ export function SystemHubView({
           </div>
         </form>
       </Sheet>
+
+      <Sheet
+        open={sessionsOpen}
+        onClose={() => setSessionsOpen(false)}
+        title="Активные сессии"
+        description={`Устройства с действующим входом для аккаунта ${adminUsername}.`}
+      >
+        <div className="space-y-3">
+          {sessionsLoading ? (
+            <div className="liquid-muted py-6 text-center text-[13px]">Загрузка сессий…</div>
+          ) : sessions.length === 0 ? (
+            <div className="liquid-muted py-6 text-center text-[13px]">Активных сессий не найдено.</div>
+          ) : (
+            <div className="glass small divide-y divide-[var(--hairline)] overflow-hidden">
+              {sessions.map((s) => (
+                <div key={s.id} className="flex items-center justify-between gap-3 px-3.5 py-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-[14px] font-semibold">
+                      <span className="truncate font-mono">{s.ip}</span>
+                      {s.current && <span className="liquid-chip on">текущая</span>}
+                    </div>
+                    <div className="liquid-muted text-[12px]">
+                      Вход: {new Date(s.createdAt).toLocaleString('ru-RU')} · до{' '}
+                      {new Date(s.expiresAt).toLocaleDateString('ru-RU')}
+                    </div>
+                  </div>
+                  {!s.current && (
+                    <button
+                      type="button"
+                      disabled={sessionsBusyId === s.id}
+                      onClick={() => void handleRevokeSession(s.id)}
+                      className="liquid-btn ghost sm shrink-0"
+                      aria-label="Завершить сессию"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {sessions.length > 1 && (
+            <button
+              type="button"
+              disabled={sessionsBusyId === 'others'}
+              onClick={() => void handleRevokeOthers()}
+              className="liquid-btn ghost block"
+            >
+              {sessionsBusyId === 'others' ? 'Завершаем…' : 'Выйти на остальных устройствах'}
+            </button>
+          )}
+        </div>
+      </Sheet>
+
+      <ChangelogV15Sheet
+        open={changelogOpen}
+        onClose={() => setChangelogOpen(false)}
+        onOpenPlans={() => onNavigate('plans')}
+        onOpenAnalytics={() => onNavigate('analytics')}
+      />
     </div>
   );
 }

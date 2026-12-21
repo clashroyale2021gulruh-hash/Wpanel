@@ -10,23 +10,29 @@ import { z } from 'zod';
 import type {
   AccessSquad,
   AdminAccount,
+  AdminPermissions,
   AdminRole,
+  AnalyticsSummary,
   BackupsOverview,
   BackupTrigger,
   ConfigBackup,
+  InviteCode,
   ProtocolType,
   SafeSettings,
+  ServicePlan,
   TrafficResetStrategy,
   VpnUser,
 } from './src/types.ts';
 import {
   addAudit,
   appendLog,
+  applyRenameTransform,
   applyScheduledTrafficResets,
   authenticateAdmin,
   checkLoginRateLimit,
   clearFailedLogins,
   createSession,
+  generateInviteCode,
   getAdminById,
   getAdminByUsername,
   getAdminUsername,
@@ -36,6 +42,8 @@ import {
   getServerShareClient,
   hashPassword,
   isEnvPasswordConfigured,
+  isInviteRedeemable,
+  listSessionsForAdmin,
   loadDb,
   needsAdminSetup,
   recordFailedLogin,
@@ -44,6 +52,7 @@ import {
   resetSubscriptionDevices,
   revokeAllSessionsForAdmin,
   revokeSession,
+  revokeSessionById,
   revokeUserSubscriptionToken,
   rotateServerShareCredentials,
   rotateUserSubscriptionToken,
@@ -59,12 +68,14 @@ import {
   syncConfigForServer,
   toSafeAdmin,
   toSafeServer,
+  toSafeSubSource,
   toSubscriptionInfo,
   verifyPassword,
   verifySession,
   writeAppliedConfigFile,
   type StoredAdmin,
   type StoredServer,
+  type StoredSubscriptionSource,
 } from './server/store.ts';
 import { getLocalHostMetrics, probeTcpPort } from './server/serverProbe.ts';
 import { registerSubscriptionDevice, resolveDeviceIdentity } from './server/deviceLimit.ts';
@@ -89,7 +100,13 @@ import {
   canAdminAccessUser,
   checkAdminLimitsForUserCreate,
   checkAdminLimitsForUserUpdate,
+  hasAdminPermission,
 } from './server/policies.ts';
+import { parseManyNodeUris, parseNodeUri, type ParsedNodeUri } from './server/nodeUriParser.ts';
+import {
+  computeNodeFingerprint,
+  fetchAndParseSubscriptionUrl,
+} from './server/subAggregator.ts';
 import {
   buildAllProtocolLinks,
   buildClashYaml,
@@ -124,14 +141,32 @@ import {
   validateXrayConfig,
 } from './server/xrayCore.ts';
 import { renderPublicSubPage } from './server/subPage.ts';
+import { renderRedeemPage } from './server/redeemPage.ts';
 import { buildVpsBundleZip, listVpsBundleFiles } from './server/vpsBundle.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const SESSION_COOKIE_NAME = 'xray_panel_session';
 
+const IS_SERVERLESS =
+  process.env.NETLIFY === 'true' ||
+  process.env.SERVERLESS === 'true' ||
+  Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+
 const app = express();
 app.set('trust proxy', 1);
 app.set('etag', false);
+
+// Strip Netlify Functions mount prefix when requests are routed via /.netlify/functions/api/*
+app.use((req, _res, next) => {
+  const fnPrefix = '/.netlify/functions/api';
+  if (req.url === fnPrefix) {
+    req.url = '/';
+  } else if (req.url.startsWith(`${fnPrefix}/`)) {
+    req.url = req.url.slice(fnPrefix.length);
+  }
+  next();
+});
+
 app.use(express.json({ limit: '1mb' }));
 
 // Security headers (iframe-compatible: no X-Frame-Options)
@@ -409,8 +444,29 @@ const changePasswordSchema = z.object({
   newPassword: z.string().min(8, 'New password must be at least 8 characters').max(128),
 });
 
-const protocolEnum = z.enum(['vless-reality', 'vmess', 'trojan', 'shadowsocks', 'hysteria2']);
+const protocolEnum = z.enum([
+  'vless-reality',
+  'vmess',
+  'trojan',
+  'shadowsocks',
+  'hysteria2',
+  'tuic',
+  'wireguard',
+  'socks',
+  'http',
+]);
 const resetStrategyEnum = z.enum(['no_reset', 'day', 'week', 'month']);
+
+const adminPermissionsSchema = z.object({
+  canDeleteUsers: z.boolean().optional(),
+  canResetTraffic: z.boolean().optional(),
+  canManageSubscriptions: z.boolean().optional(),
+  canSyncServers: z.boolean().optional(),
+  canViewLogs: z.boolean().optional(),
+  canViewAudit: z.boolean().optional(),
+  canManageSquads: z.boolean().optional(),
+  canImportNodes: z.boolean().optional(),
+});
 
 const createAdminSchema = z.object({
   username: z.string().trim().min(2).max(32).regex(/^[a-zA-Z0-9._-]+$/),
@@ -420,6 +476,7 @@ const createAdminSchema = z.object({
   enabled: z.boolean().optional(),
   mustChangePassword: z.boolean().optional(),
   canManageAllUsers: z.boolean().optional(),
+  permissions: adminPermissionsSchema.optional(),
   maxUsers: z.union([z.number().int().min(0).max(100000), z.null()]).optional(),
   maxTotalTrafficGb: z.union([z.number().positive().max(1000000), z.null()]).optional(),
   allowedServerIds: z.array(z.string().min(1)).optional(),
@@ -430,6 +487,7 @@ const updateAdminSchema = z.object({
   enabled: z.boolean().optional(),
   mustChangePassword: z.boolean().optional(),
   canManageAllUsers: z.boolean().optional(),
+  permissions: adminPermissionsSchema.optional(),
   password: z.string().min(8).max(128).optional(),
   generatePassword: z.boolean().optional(),
   maxUsers: z.union([z.number().int().min(0).max(100000), z.null()]).optional(),
@@ -458,7 +516,14 @@ const createServerSchema = z.object({
   ssEnabled: z.boolean().optional(),
   ssPort: z.number().int().min(1).max(65535).optional(),
   ssCipher: z
-    .enum(['2022-blake3-aes-256-gcm', '2022-blake3-aes-128-gcm', '2022-blake3-chacha20-poly1305'])
+    .enum([
+      '2022-blake3-aes-256-gcm',
+      '2022-blake3-aes-128-gcm',
+      '2022-blake3-chacha20-poly1305',
+      'aes-256-gcm',
+      'aes-128-gcm',
+      'chacha20-poly1305',
+    ])
     .optional(),
   hy2Enabled: z.boolean().optional(),
   hy2Port: z.number().int().min(1).max(65535).optional(),
@@ -522,7 +587,7 @@ const updateUserSchema = z.object({
 
 const bulkUserSchema = z.object({
   userIds: z.array(z.string().min(1)).min(1).max(200),
-  action: z.enum(['disable', 'enable', 'extend_expiry', 'reset_traffic']),
+  action: z.enum(['disable', 'enable', 'extend_expiry', 'reset_traffic', 'delete']),
   days: z.number().int().min(1).max(3650).optional(),
 });
 
@@ -562,6 +627,7 @@ const updateSettingsSchema = z.object({
   subAnnounceText: z.string().max(240).optional(),
   happRoutingPreset: z.enum(['balanced-ru', 'global-proxy', 'privacy-strict']).optional(),
   happEnableFragment: z.boolean().optional(),
+  hideUnreachableInSub: z.boolean().optional(),
   subRemarkTemplate: z.string().max(120).optional(),
   routing: z
     .object({
@@ -600,7 +666,7 @@ const squadSchema = z.object({
   name: z.string().trim().min(2).max(64),
   description: z.string().trim().max(240).optional(),
   serverIds: z.array(z.string().min(1)).max(100),
-  protocols: z.array(protocolEnum).min(1).max(5),
+  protocols: z.array(protocolEnum).min(1).max(9),
   defaultTrafficLimitGb: z.union([z.number().positive().max(100000), z.null()]).optional(),
   defaultMaxDevices: z.union([z.number().int().min(1).max(100), z.null()]).optional(),
   defaultResetStrategy: resetStrategyEnum.optional(),
@@ -714,8 +780,9 @@ function startBackgroundScheduler() {
     }
   }, intervalMs);
 }
-// Long-running timers are skipped on hosted API-only mode (Netlify Server scales to zero)
-if (!process.env.PANEL_API_ONLY) startBackgroundScheduler();
+if (!IS_SERVERLESS) {
+  startBackgroundScheduler();
+}
 
 // Scheduled daily encrypted backup (skips immediate boot duplicate if recent backup exists)
 let backupTimer: NodeJS.Timeout | null = null;
@@ -737,11 +804,21 @@ function startBackupScheduler() {
     }
   }, Math.min(intervalMs, 3600 * 1000));
 }
-if (!process.env.PANEL_API_ONLY) startBackupScheduler();
+if (!IS_SERVERLESS) {
+  startBackupScheduler();
+}
 
 // =========================================================================
 // Public Routes (Auth Status, Setup, Login, Subscription Feed)
 // =========================================================================
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    runtime: IS_SERVERLESS ? 'serverless' : 'node',
+    timestamp: new Date().toISOString(),
+  });
+});
 
 app.get('/api/auth/status', (req, res) => {
   const token = getSessionTokenFromRequest(req);
@@ -761,6 +838,7 @@ app.get('/api/auth/status', (req, res) => {
     role: safe?.role,
     mustChangePassword,
     canManageAllUsers: safe?.canManageAllUsers || false,
+    permissions: safe?.permissions,
     limits: safe?.limits,
     encryptionEnvConfigured: isEncryptionEnvConfigured(),
   });
@@ -1006,6 +1084,7 @@ async function buildServerSharePayload(srv: StoredServer, baseUrl: string) {
     trojanLinks[0]?.link ||
     ssLinks[0]?.link ||
     hy2Links[0]?.link ||
+    allLinks[0]?.link ||
     subscriptionUrl;
 
   const [qrDataUrl, nodeQrDataUrl] = await Promise.all([
@@ -1153,6 +1232,15 @@ app.get('/api/sub/server/:token', (req, res) => {
     res.send(buildLinesBase64(buildUserVlessLinks(shareClient, [target], tpl).map((x) => x.link)));
     return;
   }
+  if (fmt === 'tuic' || fmt === 'wireguard' || fmt === 'wg' || fmt === 'socks' || fmt === 'socks5' || fmt === 'http') {
+    const normalized = fmt === 'wg' ? 'wireguard' : fmt === 'socks5' ? 'socks' : fmt;
+    const filtered = buildAllProtocolLinks(shareClient, [target], tpl)
+      .filter((x) => x.protocol === normalized)
+      .map((x) => x.link);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.send(buildLinesBase64(filtered));
+    return;
+  }
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.send(buildLinesBase64(buildAllProtocolLinks(shareClient, [target], tpl).map((x) => x.link)));
 });
@@ -1171,8 +1259,9 @@ app.get('/sub/:token', async (req, res) => {
   }
 
   const db = loadDb();
+  const hideDead = Boolean(db.settings.hideUnreachableInSub);
   const allowedServers = db.servers
-    .filter((s) => s.enabled && user.allowedServerIds.includes(s.id))
+    .filter((s) => s.enabled && user.allowedServerIds.includes(s.id) && (!hideDead || s.healthStatus !== 'unreachable'))
     .map(serverToSubTarget);
   const baseUrl = resolvePublicBaseUrl(req);
   const subscriptionUrl = `${baseUrl}/api/sub/${user.subToken}`;
@@ -1229,8 +1318,9 @@ app.get('/api/sub/:token', (req, res) => {
   }
 
   const db = loadDb();
+  const hideDead = Boolean(db.settings.hideUnreachableInSub);
   const allowedServers = db.servers
-    .filter((s) => s.enabled && user.allowedServerIds.includes(s.id))
+    .filter((s) => s.enabled && user.allowedServerIds.includes(s.id) && (!hideDead || s.healthStatus !== 'unreachable'))
     .map(serverToSubTarget);
 
   if (allowedServers.length === 0) {
@@ -1350,8 +1440,249 @@ app.get('/api/sub/:token', (req, res) => {
     res.send(buildLinesBase64(buildUserVlessLinks(user, allowedServers, tpl).map((x) => x.link)));
     return;
   }
+  if (fmt === 'tuic' || fmt === 'wireguard' || fmt === 'wg' || fmt === 'socks' || fmt === 'socks5' || fmt === 'http') {
+    const normalized = fmt === 'wg' ? 'wireguard' : fmt === 'socks5' ? 'socks' : fmt;
+    const filtered = buildAllProtocolLinks(user, allowedServers, tpl)
+      .filter((x) => x.protocol === normalized)
+      .map((x) => x.link);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.send(buildLinesBase64(filtered));
+    return;
+  }
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.send(buildLinesBase64(buildAllProtocolLinks(user, allowedServers, tpl).map((x) => x.link)));
+});
+
+// =========================================================================
+// Public Gift-Code Activation Portal (/redeem/:code & /api/redeem/:code)
+// =========================================================================
+
+const redeemAttempts = new Map<string, number[]>();
+const REDEEM_WINDOW_MS = 1000 * 60 * 15;
+const REDEEM_MAX_ATTEMPTS = 25;
+
+function checkRedeemRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const list = (redeemAttempts.get(ip) || []).filter((ts) => now - ts < REDEEM_WINDOW_MS);
+  redeemAttempts.set(ip, list);
+  return list.length < REDEEM_MAX_ATTEMPTS;
+}
+
+function recordRedeemAttempt(ip: string) {
+  const now = Date.now();
+  const list = (redeemAttempts.get(ip) || []).filter((ts) => now - ts < REDEEM_WINDOW_MS);
+  list.push(now);
+  redeemAttempts.set(ip, list);
+}
+
+function inviteFailureMessage(reason: 'not_found' | 'disabled' | 'exhausted' | 'expired'): string {
+  switch (reason) {
+    case 'disabled':
+      return 'Этот код отключён администратором.';
+    case 'exhausted':
+      return 'Лимит активаций для этого кода уже исчерпан.';
+    case 'expired':
+      return 'Срок действия этого кода истёк.';
+    default:
+      return 'Код не найден. Проверьте правильность ввода.';
+  }
+}
+
+app.get('/redeem/:code', (req, res) => {
+  const rawCode = String(req.params.code || '').trim().toUpperCase().slice(0, 48);
+  const db = loadDb();
+  const invites = db.invites || [];
+  const invite = invites.find((i) => i.code.toUpperCase() === rawCode);
+  const brandTitle = db.settings.subProfileTitle || 'Xray Reality VPN';
+  const supportUrl = db.settings.subSupportUrl || '';
+
+  if (!invite) {
+    res.status(404).type('html').send(
+      renderRedeemPage({
+        brandTitle,
+        code: rawCode || '—',
+        error: inviteFailureMessage('not_found'),
+        supportUrl,
+      })
+    );
+    return;
+  }
+
+  const check = isInviteRedeemable(invite);
+  if (!check.ok) {
+    res.status(410).type('html').send(
+      renderRedeemPage({
+        brandTitle,
+        code: invite.code,
+        error: inviteFailureMessage(check.reason),
+        supportUrl,
+      })
+    );
+    return;
+  }
+
+  res.type('html').send(
+    renderRedeemPage({
+      brandTitle,
+      code: invite.code,
+      supportUrl,
+      planSummary: {
+        planName: invite.planName,
+        trafficLimitGb: invite.trafficLimitGb,
+        durationDays: invite.durationDays,
+        maxDevices: invite.maxDevices,
+        onHold: invite.onHold,
+        remainingUses: Math.max(0, invite.maxUses - invite.usedCount),
+        expiresAt: invite.expiresAt,
+        protocol: invite.protocol,
+      },
+    })
+  );
+});
+
+app.get('/api/redeem/:code', (req, res) => {
+  const rawCode = String(req.params.code || '').trim().toUpperCase().slice(0, 48);
+  const db = loadDb();
+  const invite = (db.invites || []).find((i) => i.code.toUpperCase() === rawCode);
+  if (!invite) {
+    res.status(404).json({ valid: false, code: rawCode, reason: inviteFailureMessage('not_found') });
+    return;
+  }
+  const check = isInviteRedeemable(invite);
+  if (!check.ok) {
+    res.status(410).json({ valid: false, code: invite.code, reason: inviteFailureMessage(check.reason) });
+    return;
+  }
+  res.json({
+    valid: true,
+    code: invite.code,
+    planName: invite.planName,
+    trafficLimitGb: invite.trafficLimitGb,
+    durationDays: invite.durationDays,
+    maxDevices: invite.maxDevices,
+    onHold: invite.onHold,
+    protocol: invite.protocol,
+    remainingUses: Math.max(0, invite.maxUses - invite.usedCount),
+    expiresAt: invite.expiresAt,
+  });
+});
+
+app.post('/api/redeem/:code', async (req, res) => {
+  const ip = getClientIp(req);
+  if (!checkRedeemRateLimit(ip)) {
+    res.status(429).json({ ok: false, error: 'Слишком много попыток. Повторите через несколько минут.' });
+    return;
+  }
+  recordRedeemAttempt(ip);
+
+  const rawCode = String(req.params.code || '').trim().toUpperCase().slice(0, 48);
+  const db = loadDb();
+  const invite = (db.invites || []).find((i) => i.code.toUpperCase() === rawCode);
+  if (!invite) {
+    res.status(404).json({ ok: false, error: inviteFailureMessage('not_found') });
+    return;
+  }
+  const check = isInviteRedeemable(invite);
+  if (!check.ok) {
+    res.status(410).json({ ok: false, error: inviteFailureMessage(check.reason) });
+    return;
+  }
+
+  const bodyParsed = z.object({ userName: z.string().max(40).optional() }).safeParse(req.body || {});
+  const cleanedName = bodyParsed.success
+    ? (bodyParsed.data.userName || '').replace(/[^\p{L}\p{N}._\- ]/gu, '').trim().slice(0, 32)
+    : '';
+  const suffix = crypto.randomBytes(2).toString('hex');
+  const userName = cleanedName ? `${cleanedName}` : `guest-${suffix}`;
+  const finalName = db.users.some((u) => u.name.toLowerCase() === userName.toLowerCase())
+    ? `${userName}-${suffix}`.slice(0, 36)
+    : userName;
+
+  const owner = getOwnerAdmin();
+  const assignedServerIds =
+    invite.serverIds && invite.serverIds.length > 0
+      ? invite.serverIds.filter((id) => db.servers.some((s) => s.id === id))
+      : db.servers.filter((s) => s.enabled).map((s) => s.id);
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const expiresAt =
+    !invite.onHold && invite.durationDays && invite.durationDays > 0
+      ? new Date(now.getTime() + invite.durationDays * 86400 * 1000).toISOString().slice(0, 10)
+      : null;
+
+  const newUser: VpnUser = {
+    id: crypto.randomUUID(),
+    name: finalName,
+    uuid: crypto.randomUUID(),
+    subToken: crypto.randomBytes(18).toString('base64url'),
+    enabled: true,
+    trafficLimitGb: invite.trafficLimitGb,
+    uploadBytes: 0,
+    downloadBytes: 0,
+    expiresAt,
+    notes: `Активировано по коду ${invite.code}${invite.planName ? ` (${invite.planName})` : ''}`,
+    ownerAdminId: owner.id,
+    allowedServerIds: assignedServerIds,
+    protocol: invite.protocol || 'vless-reality',
+    ssPassword: generateShadowsocks2022Key('2022-blake3-aes-256-gcm'),
+    hy2Password: generateHysteriaPassword(18),
+    trojanPassword: generateTrojanPassword(20),
+    maxDevices: invite.maxDevices,
+    onHold: Boolean(invite.onHold),
+    onHoldDays: invite.onHold ? invite.durationDays ?? 30 : null,
+    trafficResetStrategy: invite.trafficResetStrategy || 'no_reset',
+    lastTrafficResetAt: nowIso,
+    squadIds: [],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    lastSeenAt: null,
+    disabledReason: null,
+  };
+
+  db.users.unshift(newUser);
+  getOrCreateSubscription(newUser);
+  invite.usedCount += 1;
+  invite.redeemedUserIds = Array.isArray(invite.redeemedUserIds)
+    ? [...invite.redeemedUserIds, newUser.id]
+    : [newUser.id];
+  invite.updatedAt = nowIso;
+  saveDb();
+
+  syncAffectedServers(assignedServerIds, req);
+
+  addAudit({
+    actor: 'invite-portal',
+    actorAdminId: null,
+    actorRole: 'anonymous',
+    action: 'invite.redeemed',
+    target: newUser.name,
+    objectType: 'invite',
+    objectId: invite.id,
+    detail: `Code ${invite.code} redeemed (${invite.usedCount}/${invite.maxUses}) -> user ${newUser.name}`,
+    ip,
+    outcome: 'success',
+  });
+
+  const baseUrl = resolvePublicBaseUrl(req);
+  const subscriptionUrl = `${baseUrl}/api/sub/${newUser.subToken}`;
+  const subPageUrl = `${baseUrl}/sub/${newUser.subToken}`;
+  const happDeepLink = buildHappAddDeepLink(`${subscriptionUrl}?format=happ`);
+  const qrDataUrl = await QRCode.toDataURL(subscriptionUrl, {
+    width: 240,
+    margin: 2,
+    color: { dark: '#0f172a', light: '#f8fafc' },
+    errorCorrectionLevel: 'M',
+  });
+
+  res.status(201).json({
+    ok: true,
+    userName: newUser.name,
+    subscriptionUrl,
+    subPageUrl,
+    happDeepLink,
+    qrDataUrl,
+  });
 });
 
 // =========================================================================
@@ -1360,11 +1691,13 @@ app.get('/api/sub/:token', (req, res) => {
 
 app.use('/api', (req, res, next) => {
   if (
+    req.path === '/health' ||
     req.path === '/auth/status' ||
     req.path === '/auth/setup' ||
     req.path === '/auth/login' ||
     req.path === '/auth/logout' ||
-    req.path.startsWith('/sub/')
+    req.path.startsWith('/sub/') ||
+    req.path.startsWith('/redeem/')
   ) {
     next();
     return;
@@ -1373,6 +1706,51 @@ app.use('/api', (req, res, next) => {
 });
 
 app.use('/api', verifyCsrfProtection);
+
+// Active sessions manager for current administrator (no 2FA / Google Auth)
+app.get('/api/auth/sessions', (req: AuthedRequest, res) => {
+  const token = getSessionTokenFromRequest(req);
+  const list = listSessionsForAdmin(req.adminAccount!.id, token);
+  res.json({ sessions: list });
+});
+
+app.post('/api/auth/sessions/revoke-others', (req: AuthedRequest, res) => {
+  const token = getSessionTokenFromRequest(req);
+  const admin = req.adminAccount!;
+  revokeAllSessionsForAdmin(admin.id, token);
+  const list = listSessionsForAdmin(admin.id, token);
+  addAudit({
+    ...auditActor(req),
+    action: 'auth.sessions_revoked_others',
+    target: admin.username,
+    objectType: 'admin',
+    objectId: admin.id,
+    detail: 'Revoked all other active sessions',
+    outcome: 'success',
+  });
+  res.json({ ok: true, sessions: list });
+});
+
+app.delete('/api/auth/sessions/:id', (req: AuthedRequest, res) => {
+  const admin = req.adminAccount!;
+  const sessionId = String(req.params.id || '').trim();
+  const removed = revokeSessionById(admin.id, sessionId);
+  if (!removed) {
+    res.status(404).json({ error: 'Сессия не найдена или уже завершена.' });
+    return;
+  }
+  addAudit({
+    ...auditActor(req),
+    action: 'auth.session_revoked',
+    target: admin.username,
+    objectType: 'admin',
+    objectId: admin.id,
+    detail: `Revoked session ${sessionId}`,
+    outcome: 'success',
+  });
+  const token = getSessionTokenFromRequest(req);
+  res.json({ ok: true, sessions: listSessionsForAdmin(admin.id, token) });
+});
 
 app.post('/api/auth/change-password', (req: AuthedRequest, res) => {
   const parsed = changePasswordSchema.safeParse(req.body);
@@ -1554,6 +1932,10 @@ app.get('/api/dashboard', (req: AuthedRequest, res) => {
       trojan: visibleUsers.filter((u) => u.protocol === 'trojan').length,
       shadowsocks: visibleUsers.filter((u) => u.protocol === 'shadowsocks').length,
       hysteria2: visibleUsers.filter((u) => u.protocol === 'hysteria2').length,
+      tuic: visibleUsers.filter((u) => u.protocol === 'tuic').length,
+      wireguard: visibleUsers.filter((u) => u.protocol === 'wireguard').length,
+      socks: visibleUsers.filter((u) => u.protocol === 'socks').length,
+      http: visibleUsers.filter((u) => u.protocol === 'http').length,
     },
     xray: {
       binaryAvailable: xrayInfo.available,
@@ -1614,15 +1996,43 @@ app.post('/api/admins', requireOwner, (req: AuthedRequest, res) => {
     parsed.data.allowedServerIds === undefined
       ? db.servers.map((s) => s.id)
       : Array.from(new Set(parsed.data.allowedServerIds.filter((id) => db.servers.some((s) => s.id === id))));
+  const role = parsed.data.role || 'admin';
+  const basePerms: AdminPermissions =
+    role === 'owner'
+      ? {
+          canDeleteUsers: true,
+          canResetTraffic: true,
+          canManageSubscriptions: true,
+          canSyncServers: true,
+          canViewLogs: true,
+          canViewAudit: true,
+          canManageSquads: true,
+          canImportNodes: true,
+        }
+      : {
+          canDeleteUsers: false,
+          canResetTraffic: true,
+          canManageSubscriptions: true,
+          canSyncServers: false,
+          canViewLogs: false,
+          canViewAudit: true,
+          canManageSquads: false,
+          canImportNodes: false,
+        };
+  const permissions: AdminPermissions = {
+    ...basePerms,
+    ...(parsed.data.permissions || {}),
+  };
   const newAdmin: StoredAdmin = {
     id: `adm-${crypto.randomUUID().slice(0, 8)}`,
     username: parsed.data.username,
     passwordHash: hash,
     passwordSalt: salt,
-    role: parsed.data.role || 'admin',
+    role,
     enabled: parsed.data.enabled ?? true,
     mustChangePassword: parsed.data.mustChangePassword ?? Boolean(oneTimePassword),
     canManageAllUsers: parsed.data.canManageAllUsers ?? false,
+    permissions,
     maxUsers: parsed.data.maxUsers ?? null,
     maxTotalTrafficGb: parsed.data.maxTotalTrafficGb ?? null,
     allowedServerIds,
@@ -1683,6 +2093,21 @@ app.patch('/api/admins/:id', requireOwner, (req: AuthedRequest, res) => {
   if (parsed.data.canManageAllUsers !== undefined) {
     target.canManageAllUsers = parsed.data.canManageAllUsers;
     changes.push(`canManageAll=${target.canManageAllUsers}`);
+  }
+  if (parsed.data.permissions !== undefined) {
+    target.permissions = {
+      canDeleteUsers: false,
+      canResetTraffic: true,
+      canManageSubscriptions: true,
+      canSyncServers: false,
+      canViewLogs: false,
+      canViewAudit: true,
+      canManageSquads: false,
+      canImportNodes: false,
+      ...(target.permissions || {}),
+      ...parsed.data.permissions,
+    };
+    changes.push('permissions updated');
   }
   if (parsed.data.maxUsers !== undefined) {
     target.maxUsers = parsed.data.maxUsers;
@@ -1747,6 +2172,27 @@ app.patch('/api/admins/:id', requireOwner, (req: AuthedRequest, res) => {
   });
 
   res.json({ admin: toSafeAdmin(target), oneTimePassword });
+});
+
+app.post('/api/admins/:id/revoke-sessions', requireOwner, (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const target = db.admins.find((a) => a.id === req.params.id);
+  if (!target) {
+    res.status(404).json({ error: 'Admin not found' });
+    return;
+  }
+  const keepCurrent = target.id === req.adminRecord?.id ? getSessionTokenFromRequest(req) : null;
+  revokeAllSessionsForAdmin(target.id, keepCurrent);
+  addAudit({
+    ...auditActor(req),
+    action: 'admin.sessions_revoked',
+    target: target.username,
+    objectType: 'admin',
+    objectId: target.id,
+    detail: 'Owner revoked active sessions for administrator',
+    outcome: 'warning',
+  });
+  res.json({ ok: true });
 });
 
 app.delete('/api/admins/:id', requireOwner, (req: AuthedRequest, res) => {
@@ -1912,6 +2358,69 @@ app.post('/api/servers', requireOwner, async (req: AuthedRequest, res) => {
   res.status(201).json({ server: toSafeServer(newServer, baseUrl), share });
 });
 
+app.post('/api/servers/import', async (req: AuthedRequest, res) => {
+  const actorAccount = req.adminAccount!;
+  if (!hasAdminPermission(actorAccount, 'canImportNodes')) {
+    res.status(403).json({ error: 'Недостаточно прав для импорта узлов по ссылкам.' });
+    return;
+  }
+  const rawText = typeof req.body?.rawText === 'string' ? req.body.rawText : '';
+  const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : true;
+  if (!rawText.trim()) {
+    res.status(400).json({ error: 'Вставьте хотя бы одну ссылку сервера (ss://, vless://, vmess://, trojan://, hy2://, tuic://, wireguard://, socks5://, http://).' });
+    return;
+  }
+  if (rawText.length > 200_000) {
+    res.status(400).json({ error: 'Слишком большой список ссылок (максимум 200 КБ за один импорт).' });
+    return;
+  }
+
+  const { parsed, errors } = parseManyNodeUris(rawText);
+  if (parsed.length === 0) {
+    res.status(400).json({
+      error: errors[0]?.error || 'Не удалось распознать ни одной корректной ссылки.',
+      errors,
+    });
+    return;
+  }
+
+  const db = loadDb();
+  const nowIso = new Date().toISOString();
+  const createdRecords: StoredServer[] = [];
+  const baseUrl = resolvePublicBaseUrl(req);
+
+  for (const node of parsed) {
+    const newServer = createExternalStoredServer(node, { enabled, nowIso });
+    db.servers.push(newServer);
+    createdRecords.push(newServer);
+
+    // If a sub-admin imports a node, grant them access to the node they added
+    if (actorAccount.role !== 'owner') {
+      const admRecord = db.admins.find((a) => a.id === actorAccount.id);
+      if (admRecord && !admRecord.allowedServerIds.includes(newServer.id)) {
+        admRecord.allowedServerIds.push(newServer.id);
+      }
+    }
+  }
+
+  saveDb();
+
+  addAudit({
+    ...auditActor(req),
+    action: 'server.imported',
+    target: `${createdRecords.length} node(s)`,
+    objectType: 'server',
+    objectId: createdRecords.map((s) => s.id).join(',').slice(0, 64),
+    detail: `Imported ${createdRecords.length} external node(s) (${Array.from(new Set(createdRecords.map((s) => s.externalProtocol))).join(', ')}); errors: ${errors.length}`,
+    outcome: createdRecords.length > 0 ? 'success' : 'warning',
+  });
+
+  res.status(201).json({
+    created: createdRecords.map((s) => toSafeServer(s, baseUrl)),
+    errors,
+  });
+});
+
 app.patch('/api/servers/:id', requireOwner, (req: AuthedRequest, res) => {
   const parsed = updateServerSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -2036,6 +2545,1102 @@ app.delete('/api/servers/:id', requireOwner, (req: AuthedRequest, res) => {
   res.json({ ok: true });
 });
 
+// Helper to build a StoredServer from a parsed external node URI
+function createExternalStoredServer(
+  node: ParsedNodeUri,
+  opts: { enabled: boolean; nowIso: string; sourceSubId?: string | null; fingerprint?: string | null }
+): StoredServer {
+  return {
+    id: `srv-${crypto.randomUUID().slice(0, 8)}`,
+    name: node.name.slice(0, 64),
+    address: node.host,
+    country: node.countryCode || 'UN',
+    port: node.port,
+    endpointUrl: '',
+    credentialsEncrypted: '',
+    sni: node.sni || node.host,
+    serverNames: [node.sni || node.host],
+    dest: `${node.sni || node.host}:${node.port}`,
+    fingerprint: 'chrome',
+    flow: '',
+    networkType: 'tcp',
+    publicKey: '',
+    privateKeyEncrypted: '',
+    shortIds: [''],
+    statsApiPort: 10085,
+    maxUsers: null,
+    maxMonthlyTrafficGb: null,
+    monthlyUsedBytes: 0,
+    enabled: opts.enabled,
+    isPrimary: false,
+    healthStatus: 'unknown',
+    xrayRunning: false,
+    configValid: true,
+    cpuPercent: null,
+    ramPercent: null,
+    metricsSource: 'unavailable',
+    latencyMs: null,
+    lastProbeError: null,
+    lastCheckedAt: null,
+    lastSyncedAt: opts.nowIso,
+    nodeMode: 'external',
+    externalProtocol: node.protocol,
+    externalCipher: node.cipher || null,
+    externalUriEncrypted: encryptSecret(node.raw),
+    sourceSubId: opts.sourceSubId ?? null,
+    externalFingerprint: opts.fingerprint ?? computeNodeFingerprint(node),
+    ssEnabled: node.protocol === 'shadowsocks',
+    ssPort: node.protocol === 'shadowsocks' ? node.port : 8388,
+    ssCipher:
+      node.protocol === 'shadowsocks' &&
+      (node.cipher === '2022-blake3-aes-256-gcm' ||
+        node.cipher === '2022-blake3-aes-128-gcm' ||
+        node.cipher === '2022-blake3-chacha20-poly1305' ||
+        node.cipher === 'aes-256-gcm' ||
+        node.cipher === 'aes-128-gcm' ||
+        node.cipher === 'chacha20-poly1305')
+        ? node.cipher
+        : 'aes-256-gcm',
+    ssServerKeyEncrypted: '',
+    hy2Enabled: node.protocol === 'hysteria2',
+    hy2Port: node.protocol === 'hysteria2' ? node.port : 8443,
+    hy2Sni: node.sni || node.host,
+    hy2Insecure: Boolean(node.allowInsecure),
+    hy2ObfsPasswordEncrypted: '',
+    vmessEnabled: node.protocol === 'vmess',
+    vmessPort: node.protocol === 'vmess' ? node.port : 10086,
+    vmessNetwork: node.network === 'tcp' ? 'tcp' : 'ws',
+    vmessSecurity: 'auto',
+    vmessPath: node.path || '/vmess',
+    vmessHost: node.hostHeader || node.sni || '',
+    vmessTls: Boolean(node.tls),
+    trojanEnabled: node.protocol === 'trojan',
+    trojanPort: node.protocol === 'trojan' ? node.port : 8444,
+    trojanSni: node.sni || node.host,
+    trojanAllowInsecure: Boolean(node.allowInsecure),
+    shareEnabled: true,
+    shareToken: crypto.randomBytes(18).toString('base64url'),
+    shareUuid: crypto.randomUUID(),
+    shareSsPassword: '',
+    shareHy2Password: '',
+    shareTrojanPassword: '',
+    diskPercent: null,
+    tlsCertExpiresAt: null,
+    realityKeyRotatedAt: null,
+    realityKeyExpiresAt: null,
+    createdAt: opts.nowIso,
+    updatedAt: opts.nowIso,
+  };
+}
+
+function previewSubUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl.trim());
+    const p = u.pathname.length > 18 ? `${u.pathname.slice(0, 14)}…` : u.pathname;
+    return `${u.protocol}//${u.host}${p}`;
+  } catch {
+    return rawUrl.slice(0, 32);
+  }
+}
+
+async function syncSingleSubSource(
+  source: StoredSubscriptionSource,
+  rawUrl: string,
+  actorAdmin: AdminAccount
+): Promise<{ createdCount: number; updatedCount: number; removedCount: number; duplicatesRemoved: number; error: string | null }> {
+  const db = loadDb();
+  const nowIso = new Date().toISOString();
+  const result = await fetchAndParseSubscriptionUrl(rawUrl);
+
+  if (result.error) {
+    source.lastError = result.error;
+    source.lastSyncedAt = nowIso;
+    source.updatedAt = nowIso;
+    saveDb();
+    return {
+      createdCount: 0,
+      updatedCount: 0,
+      removedCount: 0,
+      duplicatesRemoved: result.duplicatesRemoved,
+      error: result.error,
+    };
+  }
+
+  // Existing nodes from THIS source
+  const sourceServers = db.servers.filter((s) => s.sourceSubId === source.id);
+  const existingByFp = new Map<string, StoredServer>();
+  for (const s of sourceServers) {
+    const fp = s.externalFingerprint || '';
+    if (fp) existingByFp.set(fp, s);
+  }
+
+  // Fingerprints already present on manual / other-source external nodes (for global dedup)
+  const otherFingerprints = new Set<string>();
+  for (const s of db.servers) {
+    if (s.nodeMode === 'external' && s.sourceSubId !== source.id && s.externalFingerprint) {
+      otherFingerprints.add(s.externalFingerprint);
+    }
+  }
+
+  const seenInFeed = new Set<string>();
+  let createdCount = 0;
+  let updatedCount = 0;
+  let duplicatesSkipped = result.duplicatesRemoved;
+
+  for (const node of result.nodes) {
+    const fp = computeNodeFingerprint(node);
+    if (otherFingerprints.has(fp)) {
+      duplicatesSkipped++;
+      continue;
+    }
+    seenInFeed.add(fp);
+    const existing = existingByFp.get(fp);
+    if (existing) {
+      existing.name = node.name.slice(0, 64);
+      existing.address = node.host;
+      existing.port = node.port;
+      existing.country = node.countryCode || existing.country;
+      existing.sni = node.sni || node.host;
+      existing.externalProtocol = node.protocol;
+      existing.externalCipher = node.cipher || null;
+      existing.externalUriEncrypted = encryptSecret(node.raw);
+      existing.enabled = source.enabled;
+      existing.lastSyncedAt = nowIso;
+      existing.updatedAt = nowIso;
+      updatedCount++;
+    } else {
+      const srv = createExternalStoredServer(node, {
+        enabled: source.enabled,
+        nowIso,
+        sourceSubId: source.id,
+        fingerprint: fp,
+      });
+      db.servers.push(srv);
+      if (actorAdmin.role !== 'owner') {
+        const admRecord = db.admins.find((a) => a.id === actorAdmin.id);
+        if (admRecord && !admRecord.allowedServerIds.includes(srv.id)) {
+          admRecord.allowedServerIds.push(srv.id);
+        }
+      }
+      createdCount++;
+    }
+  }
+
+  // Remove stale nodes belonging strictly to this source that vanished from the feed
+  const staleIds = new Set(
+    sourceServers
+      .filter((s) => !s.externalFingerprint || !seenInFeed.has(s.externalFingerprint))
+      .map((s) => s.id)
+  );
+  if (staleIds.size > 0) {
+    db.servers = db.servers.filter((s) => !staleIds.has(s.id));
+    for (const u of db.users) {
+      u.allowedServerIds = u.allowedServerIds.filter((id) => !staleIds.has(id));
+    }
+    for (const a of db.admins) {
+      a.allowedServerIds = a.allowedServerIds.filter((id) => !staleIds.has(id));
+    }
+  }
+
+  source.nodeCount = db.servers.filter((s) => s.sourceSubId === source.id).length;
+  source.lastDuplicatesRemoved = duplicatesSkipped;
+  source.lastError = null;
+  source.lastSyncedAt = nowIso;
+  source.updatedAt = nowIso;
+  saveDb();
+
+  return {
+    createdCount,
+    updatedCount,
+    removedCount: staleIds.size,
+    duplicatesRemoved: duplicatesSkipped,
+    error: null,
+  };
+}
+
+// External Subscription URL Aggregator API
+const subSourceCreateSchema = z.object({
+  name: z.string().trim().min(1).max(64),
+  url: z.string().trim().url().max(2048),
+  enabled: z.boolean().optional(),
+});
+
+const subSourceUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(64).optional(),
+  enabled: z.boolean().optional(),
+});
+
+app.get('/api/sub-sources', (req: AuthedRequest, res) => {
+  if (!hasAdminPermission(req.adminAccount!, 'canImportNodes')) {
+    res.status(403).json({ error: 'Недостаточно прав для просмотра источников подписок.' });
+    return;
+  }
+  const db = loadDb();
+  const sources = (db.subSources || []).map(toSafeSubSource);
+  res.json({ sources });
+});
+
+app.post('/api/sub-sources', async (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (!hasAdminPermission(actor, 'canImportNodes')) {
+    res.status(403).json({ error: 'Недостаточно прав для добавления источников подписок.' });
+    return;
+  }
+  const parsed = subSourceCreateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Укажите название и корректный URL подписки.' });
+    return;
+  }
+  const db = loadDb();
+  if (!Array.isArray(db.subSources)) db.subSources = [];
+  if (db.subSources.length >= 25) {
+    res.status(400).json({ error: 'Достигнут лимит источников подписок (макс. 25).' });
+    return;
+  }
+  const nowIso = new Date().toISOString();
+  const src: StoredSubscriptionSource = {
+    id: `subsrc-${crypto.randomUUID().slice(0, 8)}`,
+    name: parsed.data.name,
+    urlEncrypted: encryptSecret(parsed.data.url),
+    urlPreview: previewSubUrl(parsed.data.url),
+    enabled: parsed.data.enabled ?? true,
+    nodeCount: 0,
+    lastDuplicatesRemoved: 0,
+    lastError: null,
+    lastSyncedAt: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  db.subSources.push(src);
+  saveDb();
+
+  const syncResult = await syncSingleSubSource(src, parsed.data.url, actor);
+
+  addAudit({
+    ...auditActor(req),
+    action: 'sub_source.created',
+    target: src.name,
+    objectType: 'system',
+    objectId: src.id,
+    detail: syncResult.error
+      ? `Added source (${src.urlPreview}), initial sync failed: ${syncResult.error}`
+      : `Added source (${src.urlPreview}): +${syncResult.createdCount} nodes, dupes skipped: ${syncResult.duplicatesRemoved}`,
+    outcome: syncResult.error ? 'warning' : 'success',
+  });
+
+  res.status(201).json({
+    source: toSafeSubSource(src),
+    ...syncResult,
+  });
+});
+
+app.post('/api/sub-sources/sync-all', async (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (!hasAdminPermission(actor, 'canImportNodes')) {
+    res.status(403).json({ error: 'Недостаточно прав для синхронизации источников.' });
+    return;
+  }
+  const db = loadDb();
+  const enabledSources = (db.subSources || []).filter((s) => s.enabled);
+  let synced = 0;
+  let failed = 0;
+  let createdCount = 0;
+  let updatedCount = 0;
+  let removedCount = 0;
+  let duplicatesRemoved = 0;
+
+  for (const src of enabledSources) {
+    const rawUrl = decryptSecret(src.urlEncrypted);
+    if (!rawUrl) {
+      failed++;
+      continue;
+    }
+    const r = await syncSingleSubSource(src, rawUrl, actor);
+    if (r.error) {
+      failed++;
+    } else {
+      synced++;
+      createdCount += r.createdCount;
+      updatedCount += r.updatedCount;
+      removedCount += r.removedCount;
+    }
+    duplicatesRemoved += r.duplicatesRemoved;
+  }
+
+  addAudit({
+    ...auditActor(req),
+    action: 'sub_source.sync_all',
+    target: `${enabledSources.length} source(s)`,
+    objectType: 'system',
+    objectId: 'sub-sources',
+    detail: `Synced ${synced}/${enabledSources.length} (failed ${failed}): +${createdCount}, ~${updatedCount}, -${removedCount}, dupes ${duplicatesRemoved}`,
+    outcome: failed > 0 ? 'warning' : 'success',
+  });
+
+  res.json({
+    synced,
+    failed,
+    total: enabledSources.length,
+    createdCount,
+    updatedCount,
+    removedCount,
+    duplicatesRemoved,
+  });
+});
+
+app.post('/api/sub-sources/:id/sync', async (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (!hasAdminPermission(actor, 'canImportNodes')) {
+    res.status(403).json({ error: 'Недостаточно прав для синхронизации источников.' });
+    return;
+  }
+  const db = loadDb();
+  const src = (db.subSources || []).find((s) => s.id === req.params.id);
+  if (!src) {
+    res.status(404).json({ error: 'Источник подписки не найден.' });
+    return;
+  }
+  const rawUrl = decryptSecret(src.urlEncrypted);
+  if (!rawUrl) {
+    res.status(400).json({ error: 'Не удалось расшифровать URL источника.' });
+    return;
+  }
+  const syncResult = await syncSingleSubSource(src, rawUrl, actor);
+  addAudit({
+    ...auditActor(req),
+    action: 'sub_source.synced',
+    target: src.name,
+    objectType: 'system',
+    objectId: src.id,
+    detail: syncResult.error
+      ? `Sync failed: ${syncResult.error}`
+      : `Synced: +${syncResult.createdCount}, ~${syncResult.updatedCount}, -${syncResult.removedCount}, dupes: ${syncResult.duplicatesRemoved}`,
+    outcome: syncResult.error ? 'warning' : 'success',
+  });
+  res.json({
+    source: toSafeSubSource(src),
+    ...syncResult,
+  });
+});
+
+app.patch('/api/sub-sources/:id', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (!hasAdminPermission(actor, 'canImportNodes')) {
+    res.status(403).json({ error: 'Недостаточно прав для изменения источников.' });
+    return;
+  }
+  const parsed = subSourceUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Неверные параметры.' });
+    return;
+  }
+  const db = loadDb();
+  const src = (db.subSources || []).find((s) => s.id === req.params.id);
+  if (!src) {
+    res.status(404).json({ error: 'Источник подписки не найден.' });
+    return;
+  }
+  if (parsed.data.name !== undefined) src.name = parsed.data.name;
+  if (parsed.data.enabled !== undefined) {
+    src.enabled = parsed.data.enabled;
+    for (const s of db.servers) {
+      if (s.sourceSubId === src.id) {
+        s.enabled = parsed.data.enabled;
+        s.updatedAt = new Date().toISOString();
+      }
+    }
+  }
+  src.updatedAt = new Date().toISOString();
+  saveDb();
+  res.json({ source: toSafeSubSource(src) });
+});
+
+app.delete('/api/sub-sources/:id', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (!hasAdminPermission(actor, 'canImportNodes')) {
+    res.status(403).json({ error: 'Недостаточно прав для удаления источников.' });
+    return;
+  }
+  const db = loadDb();
+  const idx = (db.subSources || []).findIndex((s) => s.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Источник подписки не найден.' });
+    return;
+  }
+  const [removed] = db.subSources!.splice(idx, 1);
+  const removedServerIds = new Set(db.servers.filter((s) => s.sourceSubId === removed.id).map((s) => s.id));
+  db.servers = db.servers.filter((s) => s.sourceSubId !== removed.id);
+  for (const u of db.users) {
+    u.allowedServerIds = u.allowedServerIds.filter((id) => !removedServerIds.has(id));
+  }
+  for (const a of db.admins) {
+    a.allowedServerIds = a.allowedServerIds.filter((id) => !removedServerIds.has(id));
+  }
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: 'sub_source.deleted',
+    target: removed.name,
+    objectType: 'system',
+    objectId: removed.id,
+    detail: `Deleted source and ${removedServerIds.size} attached node(s)`,
+    outcome: 'warning',
+  });
+  res.json({ ok: true, removedNodes: removedServerIds.size });
+});
+
+// Remove duplicate external nodes across manual imports & subscription URL sources
+app.post('/api/servers/deduplicate', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (!hasAdminPermission(actor, 'canImportNodes')) {
+    res.status(403).json({ error: 'Недостаточно прав для очистки дубликатов узлов.' });
+    return;
+  }
+  const db = loadDb();
+  const score = (s: StoredServer): number => {
+    let pts = 0;
+    if (s.enabled) pts += 100;
+    if (s.healthStatus === 'healthy') pts += 50;
+    else if (s.healthStatus === 'degraded') pts += 20;
+    if (s.latencyMs !== null && Number.isFinite(s.latencyMs)) {
+      pts += Math.max(0, 10 - s.latencyMs / 200);
+    }
+    return pts;
+  };
+
+  const keptByFp = new Map<string, StoredServer>();
+  const toRemoveIds = new Set<string>();
+
+  for (const s of db.servers) {
+    if (s.nodeMode !== 'external' || !canAdminAccessServer(actor, s.id)) continue;
+    let fp = s.externalFingerprint || '';
+    if (!fp && s.externalUriEncrypted) {
+      const rawUri = decryptSecret(s.externalUriEncrypted);
+      const parsed = rawUri ? parseNodeUri(rawUri) : null;
+      if (parsed && !('error' in parsed)) {
+        fp = computeNodeFingerprint(parsed);
+        s.externalFingerprint = fp;
+      }
+    }
+    if (!fp) continue;
+
+    const prev = keptByFp.get(fp);
+    if (!prev) {
+      keptByFp.set(fp, s);
+      continue;
+    }
+    if (score(s) > score(prev)) {
+      toRemoveIds.add(prev.id);
+      keptByFp.set(fp, s);
+    } else {
+      toRemoveIds.add(s.id);
+    }
+  }
+
+  if (toRemoveIds.size > 0) {
+    db.servers = db.servers.filter((s) => !toRemoveIds.has(s.id));
+    for (const u of db.users) {
+      u.allowedServerIds = u.allowedServerIds.filter((id) => !toRemoveIds.has(id));
+    }
+    for (const a of db.admins) {
+      a.allowedServerIds = a.allowedServerIds.filter((id) => !toRemoveIds.has(id));
+    }
+    if (Array.isArray(db.subSources)) {
+      for (const src of db.subSources) {
+        src.nodeCount = db.servers.filter((s) => s.sourceSubId === src.id).length;
+      }
+    }
+    saveDb();
+    addAudit({
+      ...auditActor(req),
+      action: 'server.deduplicated',
+      target: `${toRemoveIds.size} duplicate(s)`,
+      objectType: 'server',
+      objectId: 'dedup',
+      detail: `Removed ${toRemoveIds.size} duplicate external node(s)`,
+      outcome: 'success',
+    });
+  }
+
+  res.json({
+    removed: toRemoveIds.size,
+    remaining: db.servers.filter((s) => s.nodeMode === 'external' && canAdminAccessServer(actor, s.id)).length,
+  });
+});
+
+// Remove all unreachable external nodes (never deletes managed VPS servers)
+app.post('/api/servers/prune-unreachable', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (!hasAdminPermission(actor, 'canImportNodes')) {
+    res.status(403).json({ error: 'Недостаточно прав для удаления недоступных узлов.' });
+    return;
+  }
+  const db = loadDb();
+  const toRemoveIds = new Set(
+    db.servers
+      .filter(
+        (s) =>
+          s.nodeMode === 'external' &&
+          s.healthStatus === 'unreachable' &&
+          canAdminAccessServer(actor, s.id)
+      )
+      .map((s) => s.id)
+  );
+
+  if (toRemoveIds.size > 0) {
+    db.servers = db.servers.filter((s) => !toRemoveIds.has(s.id));
+    for (const u of db.users) {
+      u.allowedServerIds = u.allowedServerIds.filter((id) => !toRemoveIds.has(id));
+    }
+    for (const a of db.admins) {
+      a.allowedServerIds = a.allowedServerIds.filter((id) => !toRemoveIds.has(id));
+    }
+    if (Array.isArray(db.subSources)) {
+      for (const src of db.subSources) {
+        src.nodeCount = db.servers.filter((s) => s.sourceSubId === src.id).length;
+      }
+    }
+    saveDb();
+    addAudit({
+      ...auditActor(req),
+      action: 'server.pruned_unreachable',
+      target: `${toRemoveIds.size} node(s)`,
+      objectType: 'server',
+      objectId: 'prune',
+      detail: `Removed ${toRemoveIds.size} unreachable external node(s)`,
+      outcome: 'warning',
+    });
+  }
+
+  res.json({
+    removed: toRemoveIds.size,
+    remaining: db.servers.filter((s) => canAdminAccessServer(actor, s.id)).length,
+  });
+});
+
+// Export all accessible external node URIs as plain text for backup or client import
+app.get('/api/servers/export-uri', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (!hasAdminPermission(actor, 'canImportNodes')) {
+    res.status(403).json({ error: 'Недостаточно прав для экспорта URI узлов.' });
+    return;
+  }
+  const db = loadDb();
+  const uris: string[] = [];
+  for (const s of db.servers) {
+    if (s.nodeMode !== 'external' || !canAdminAccessServer(actor, s.id)) continue;
+    if (!s.externalUriEncrypted) continue;
+    const raw = decryptSecret(s.externalUriEncrypted).trim();
+    if (raw) uris.push(raw);
+  }
+  res.json({
+    count: uris.length,
+    text: uris.join('\n'),
+  });
+});
+
+// Bulk rename / brand-tag external or selected servers
+const bulkRenameSchema = z.object({
+  scope: z.enum(['all_external', 'source', 'ids']),
+  sourceSubId: z.string().max(120).optional(),
+  serverIds: z.array(z.string().max(120)).max(500).optional(),
+  prefix: z.string().max(24).optional(),
+  suffix: z.string().max(24).optional(),
+  find: z.string().max(48).optional(),
+  replace: z.string().max(48).optional(),
+  trimSpaces: z.boolean().optional(),
+});
+
+app.post('/api/servers/bulk-rename', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (!hasAdminPermission(actor, 'canImportNodes')) {
+    res.status(403).json({ error: 'Недостаточно прав для массового переименования узлов.' });
+    return;
+  }
+  const parsed = bulkRenameSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Неверные параметры переименования.' });
+    return;
+  }
+  const { scope, sourceSubId, serverIds, prefix, suffix, find, replace, trimSpaces } = parsed.data;
+  if (!prefix && !suffix && !find) {
+    res.status(400).json({ error: 'Укажите префикс, суффикс или текст для замены.' });
+    return;
+  }
+
+  const db = loadDb();
+  const idSet = new Set(serverIds || []);
+  let updatedCount = 0;
+  const nowIso = new Date().toISOString();
+
+  for (const s of db.servers) {
+    if (!canAdminAccessServer(actor, s.id)) continue;
+    const matched =
+      scope === 'all_external'
+        ? s.nodeMode === 'external'
+        : scope === 'source'
+          ? s.nodeMode === 'external' && Boolean(sourceSubId) && s.sourceSubId === sourceSubId
+          : idSet.has(s.id);
+    if (!matched) continue;
+    const nextName = applyRenameTransform(s.name, { prefix, suffix, find, replace, trimSpaces });
+    if (nextName !== s.name) {
+      s.name = nextName;
+      s.updatedAt = nowIso;
+      updatedCount += 1;
+    }
+  }
+
+  if (updatedCount > 0) {
+    saveDb();
+    addAudit({
+      ...auditActor(req),
+      action: 'server.bulk_renamed',
+      target: `${updatedCount} server(s)`,
+      objectType: 'server',
+      objectId: scope,
+      detail: `Renamed ${updatedCount} server(s) (scope=${scope})`,
+      outcome: 'success',
+    });
+  }
+
+  res.json({ updatedCount });
+});
+
+// =========================================================================
+// v1.5 Service Plans & Invite/Promo Codes
+// =========================================================================
+
+const planSchema = z.object({
+  name: z.string().trim().min(2).max(48),
+  description: z.string().trim().max(180).optional(),
+  trafficLimitGb: z.number().min(0).max(100000).nullable().optional(),
+  durationDays: z.number().int().min(1).max(3650).nullable().optional(),
+  maxDevices: z.number().int().min(1).max(50).nullable().optional(),
+  onHold: z.boolean().optional(),
+  trafficResetStrategy: resetStrategyEnum.optional(),
+  protocol: protocolEnum.optional(),
+  serverIds: z.array(z.string().max(120)).max(200).optional(),
+});
+
+app.get('/api/plans', (_req: AuthedRequest, res) => {
+  const db = loadDb();
+  res.json({ plans: db.plans || [] });
+});
+
+app.post('/api/plans', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (actor.role !== 'owner' && !actor.permissions?.canManageSquads) {
+    res.status(403).json({ error: 'Недостаточно прав для создания тарифов.' });
+    return;
+  }
+  const parsed = planSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Проверьте параметры тарифа.' });
+    return;
+  }
+  const db = loadDb();
+  if (!Array.isArray(db.plans)) db.plans = [];
+  const nowIso = new Date().toISOString();
+  const plan: ServicePlan = {
+    id: `plan-${crypto.randomBytes(6).toString('hex')}`,
+    name: parsed.data.name,
+    description: parsed.data.description || '',
+    trafficLimitGb: parsed.data.trafficLimitGb && parsed.data.trafficLimitGb > 0 ? parsed.data.trafficLimitGb : null,
+    durationDays: parsed.data.durationDays ?? null,
+    maxDevices: parsed.data.maxDevices ?? null,
+    onHold: Boolean(parsed.data.onHold),
+    trafficResetStrategy: parsed.data.trafficResetStrategy || 'no_reset',
+    protocol: parsed.data.protocol || 'vless-reality',
+    serverIds: Array.from(new Set(parsed.data.serverIds || [])).filter((id) =>
+      db.servers.some((s) => s.id === id)
+    ),
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  db.plans.unshift(plan);
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: 'plan.created',
+    target: plan.name,
+    objectType: 'plan',
+    objectId: plan.id,
+    detail: `Traffic=${plan.trafficLimitGb ?? 'unlimited'}GB, Days=${plan.durationDays ?? 'unlimited'}`,
+    outcome: 'success',
+  });
+  res.status(201).json({ plan });
+});
+
+app.patch('/api/plans/:id', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (actor.role !== 'owner' && !actor.permissions?.canManageSquads) {
+    res.status(403).json({ error: 'Недостаточно прав для изменения тарифов.' });
+    return;
+  }
+  const parsed = planSchema.partial().safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Некорректные данные тарифа.' });
+    return;
+  }
+  const db = loadDb();
+  const plan = (db.plans || []).find((p) => p.id === req.params.id);
+  if (!plan) {
+    res.status(404).json({ error: 'Тариф не найден.' });
+    return;
+  }
+  if (parsed.data.name !== undefined) plan.name = parsed.data.name;
+  if (parsed.data.description !== undefined) plan.description = parsed.data.description;
+  if (parsed.data.trafficLimitGb !== undefined) {
+    plan.trafficLimitGb =
+      parsed.data.trafficLimitGb && parsed.data.trafficLimitGb > 0 ? parsed.data.trafficLimitGb : null;
+  }
+  if (parsed.data.durationDays !== undefined) plan.durationDays = parsed.data.durationDays ?? null;
+  if (parsed.data.maxDevices !== undefined) plan.maxDevices = parsed.data.maxDevices ?? null;
+  if (parsed.data.onHold !== undefined) plan.onHold = parsed.data.onHold;
+  if (parsed.data.trafficResetStrategy !== undefined) plan.trafficResetStrategy = parsed.data.trafficResetStrategy;
+  if (parsed.data.protocol !== undefined) plan.protocol = parsed.data.protocol;
+  if (parsed.data.serverIds !== undefined) {
+    plan.serverIds = Array.from(new Set(parsed.data.serverIds)).filter((id) =>
+      db.servers.some((s) => s.id === id)
+    );
+  }
+  plan.updatedAt = new Date().toISOString();
+  saveDb();
+  res.json({ plan });
+});
+
+app.delete('/api/plans/:id', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (actor.role !== 'owner' && !actor.permissions?.canManageSquads) {
+    res.status(403).json({ error: 'Недостаточно прав для удаления тарифов.' });
+    return;
+  }
+  const db = loadDb();
+  const before = (db.plans || []).length;
+  db.plans = (db.plans || []).filter((p) => p.id !== req.params.id);
+  if (db.plans.length === before) {
+    res.status(404).json({ error: 'Тариф не найден.' });
+    return;
+  }
+  saveDb();
+  res.json({ ok: true });
+});
+
+const createInvitesSchema = z.object({
+  planId: z.string().max(120).nullable().optional(),
+  planName: z.string().trim().max(48).optional(),
+  trafficLimitGb: z.number().min(0).max(100000).nullable().optional(),
+  durationDays: z.number().int().min(1).max(3650).nullable().optional(),
+  maxDevices: z.number().int().min(1).max(50).nullable().optional(),
+  onHold: z.boolean().optional(),
+  trafficResetStrategy: resetStrategyEnum.optional(),
+  protocol: protocolEnum.optional(),
+  serverIds: z.array(z.string().max(120)).max(200).optional(),
+  count: z.number().int().min(1).max(50).optional(),
+  prefix: z.string().trim().max(8).optional(),
+  maxUses: z.number().int().min(1).max(10000).optional(),
+  expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  note: z.string().trim().max(140).optional(),
+});
+
+app.get('/api/invites', (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const baseUrl = resolvePublicBaseUrl(req);
+  const invites = (db.invites || []).map((i) => ({
+    ...i,
+    redeemUrl: `${baseUrl}/redeem/${encodeURIComponent(i.code)}`,
+  }));
+  res.json({ invites });
+});
+
+app.post('/api/invites', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (actor.role !== 'owner' && !actor.permissions?.canManageSubscriptions) {
+    res.status(403).json({ error: 'Недостаточно прав для генерации промокодов.' });
+    return;
+  }
+  const parsed = createInvitesSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Проверьте параметры промокода.' });
+    return;
+  }
+  const db = loadDb();
+  if (!Array.isArray(db.invites)) db.invites = [];
+
+  const plan = parsed.data.planId ? (db.plans || []).find((p) => p.id === parsed.data.planId) : undefined;
+  const count = parsed.data.count ?? 1;
+  const prefix = parsed.data.prefix || 'VPN';
+  const maxUses = parsed.data.maxUses ?? 1;
+  const nowIso = new Date().toISOString();
+  const existingCodes = new Set(db.invites.map((i) => i.code.toUpperCase()));
+  const created: InviteCode[] = [];
+
+  for (let i = 0; i < count; i++) {
+    let code = generateInviteCode(prefix);
+    let guard = 0;
+    while (existingCodes.has(code.toUpperCase()) && guard < 10) {
+      code = generateInviteCode(prefix);
+      guard++;
+    }
+    existingCodes.add(code.toUpperCase());
+    const item: InviteCode = {
+      id: `inv-${crypto.randomBytes(6).toString('hex')}`,
+      code,
+      planId: plan?.id ?? null,
+      planName: plan?.name || parsed.data.planName || 'Индивидуальный доступ',
+      trafficLimitGb:
+        plan !== undefined
+          ? plan.trafficLimitGb
+          : parsed.data.trafficLimitGb && parsed.data.trafficLimitGb > 0
+            ? parsed.data.trafficLimitGb
+            : null,
+      durationDays: plan !== undefined ? plan.durationDays : (parsed.data.durationDays ?? 30),
+      maxDevices: plan !== undefined ? plan.maxDevices : (parsed.data.maxDevices ?? null),
+      onHold: plan !== undefined ? plan.onHold : Boolean(parsed.data.onHold),
+      trafficResetStrategy:
+        plan !== undefined ? plan.trafficResetStrategy : parsed.data.trafficResetStrategy || 'no_reset',
+      protocol: plan !== undefined ? plan.protocol : parsed.data.protocol || 'vless-reality',
+      serverIds:
+        plan !== undefined
+          ? [...plan.serverIds]
+          : Array.from(new Set(parsed.data.serverIds || [])).filter((id) =>
+              db.servers.some((s) => s.id === id)
+            ),
+      maxUses,
+      usedCount: 0,
+      expiresAt: parsed.data.expiresAt ?? null,
+      enabled: true,
+      createdBy: actor.username,
+      redeemedUserIds: [],
+      note: parsed.data.note || '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    db.invites.unshift(item);
+    created.push(item);
+  }
+
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: 'invite.created_batch',
+    target: `${created.length} code(s)`,
+    objectType: 'invite',
+    objectId: created[0]?.id || 'batch',
+    detail: `Generated ${created.length} invite code(s) for plan "${created[0]?.planName || ''}"`,
+    outcome: 'success',
+  });
+
+  const baseUrl = resolvePublicBaseUrl(req);
+  res.status(201).json({
+    invites: created.map((i) => ({ ...i, redeemUrl: `${baseUrl}/redeem/${encodeURIComponent(i.code)}` })),
+  });
+});
+
+app.post('/api/invites/:id/toggle', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (actor.role !== 'owner' && !actor.permissions?.canManageSubscriptions) {
+    res.status(403).json({ error: 'Недостаточно прав.' });
+    return;
+  }
+  const db = loadDb();
+  const invite = (db.invites || []).find((i) => i.id === req.params.id);
+  if (!invite) {
+    res.status(404).json({ error: 'Код не найден.' });
+    return;
+  }
+  invite.enabled = !invite.enabled;
+  invite.updatedAt = new Date().toISOString();
+  saveDb();
+  res.json({ invite });
+});
+
+app.delete('/api/invites/:id', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (actor.role !== 'owner' && !actor.permissions?.canManageSubscriptions) {
+    res.status(403).json({ error: 'Недостаточно прав.' });
+    return;
+  }
+  const db = loadDb();
+  const before = (db.invites || []).length;
+  db.invites = (db.invites || []).filter((i) => i.id !== req.params.id);
+  if (db.invites.length === before) {
+    res.status(404).json({ error: 'Код не найден.' });
+    return;
+  }
+  saveDb();
+  res.json({ ok: true });
+});
+
+// =========================================================================
+// v1.5 Real-Data Analytics Endpoint
+// =========================================================================
+
+app.get('/api/analytics', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  const db = loadDb();
+  const now = new Date();
+  const visibleUsers = db.users.filter((u) => canAdminAccessUser(actor, u));
+  const visibleServers = db.servers.filter((s) => canAdminAccessServer(actor, s.id));
+  const invites = db.invites || [];
+
+  const statusCounts = { active: 0, disabled: 0, expired: 0, over_limit: 0 };
+  let totalTrafficBytes = 0;
+  let expiringSoon = 0;
+  for (const u of visibleUsers) {
+    const st = getUserStatus(u, now);
+    statusCounts[st] += 1;
+    totalTrafficBytes += u.uploadBytes + u.downloadBytes;
+    if (u.expiresAt) {
+      const target = Date.parse(`${u.expiresAt}T23:59:59Z`);
+      if (!Number.isNaN(target) && target >= now.getTime() && target - now.getTime() <= 7 * 86400 * 1000) {
+        expiringSoon += 1;
+      }
+    }
+  }
+
+  const protoMap = new Map<string, number>();
+  const countryMap = new Map<string, { count: number; healthy: number }>();
+  const healthCounts = { healthy: 0, degraded: 0, unreachable: 0, unknown: 0 };
+  const latencies: number[] = [];
+
+  for (const s of visibleServers) {
+    healthCounts[s.healthStatus] += 1;
+    const proto = s.nodeMode === 'external' ? s.externalProtocol || 'other' : 'vless-reality';
+    protoMap.set(proto, (protoMap.get(proto) || 0) + 1);
+    const country = s.country?.trim() || '??';
+    const prev = countryMap.get(country) || { count: 0, healthy: 0 };
+    prev.count += 1;
+    if (s.healthStatus === 'healthy') prev.healthy += 1;
+    countryMap.set(country, prev);
+    if (typeof s.latencyMs === 'number' && Number.isFinite(s.latencyMs)) {
+      latencies.push(s.latencyMs);
+    }
+  }
+
+  const avgLatencyMs =
+    latencies.length > 0 ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : null;
+
+  const summary: AnalyticsSummary = {
+    generatedAt: now.toISOString(),
+    totals: {
+      users: visibleUsers.length,
+      activeUsers: statusCounts.active,
+      expiringSoon,
+      totalTrafficBytes,
+      servers: visibleServers.length,
+      healthyServers: healthCounts.healthy,
+      unreachableServers: healthCounts.unreachable,
+      avgLatencyMs,
+      plansCount: (db.plans || []).length,
+      invitesTotal: invites.length,
+      invitesActive: invites.filter((i) => isInviteRedeemable(i, now).ok).length,
+      invitesRedeemed: invites.reduce((acc, i) => acc + i.usedCount, 0),
+    },
+    userStatuses: [
+      { status: 'active', label: 'Активные', count: statusCounts.active },
+      { status: 'disabled', label: 'Отключены', count: statusCounts.disabled },
+      { status: 'expired', label: 'Истекли', count: statusCounts.expired },
+      { status: 'over_limit', label: 'Лимит', count: statusCounts.over_limit },
+    ],
+    serversByProtocol: Array.from(protoMap.entries())
+      .map(([protocol, count]) => ({ protocol, count }))
+      .sort((a, b) => b.count - a.count),
+    serversByCountry: Array.from(countryMap.entries())
+      .map(([country, v]) => ({ country, count: v.count, healthy: v.healthy }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10),
+    serverHealth: [
+      { status: 'healthy', label: 'Живые', count: healthCounts.healthy },
+      { status: 'degraded', label: 'Деградация', count: healthCounts.degraded },
+      { status: 'unreachable', label: 'Недоступны', count: healthCounts.unreachable },
+      { status: 'unknown', label: 'Не проверены', count: healthCounts.unknown },
+    ],
+    fastestServers: visibleServers
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        country: s.country || '??',
+        protocol: s.nodeMode === 'external' ? s.externalProtocol || 'other' : 'vless-reality',
+        healthStatus: s.healthStatus,
+        latencyMs: typeof s.latencyMs === 'number' && Number.isFinite(s.latencyMs) ? s.latencyMs : null,
+        activeUserCount: visibleUsers.filter(
+          (u) => u.allowedServerIds.includes(s.id) && isUserEligibleForConfig(u, now)
+        ).length,
+      }))
+      .sort((a, b) => (a.latencyMs ?? 999999) - (b.latencyMs ?? 999999))
+      .slice(0, 12),
+    topUsers: [...visibleUsers]
+      .map((u) => ({
+        id: u.id,
+        name: u.name,
+        status: getUserStatus(u, now),
+        usedBytes: u.uploadBytes + u.downloadBytes,
+        trafficLimitGb: u.trafficLimitGb,
+        protocol: u.protocol,
+      }))
+      .sort((a, b) => b.usedBytes - a.usedBytes)
+      .slice(0, 10),
+    admins: (actor.role === 'owner' ? db.admins : db.admins.filter((a) => a.id === actor.id)).map((a) => {
+      const owned = db.users.filter((u) => u.ownerAdminId === a.id);
+      return {
+        id: a.id,
+        username: a.username,
+        role: a.role,
+        userCount: owned.length,
+        maxUsers: a.role === 'owner' ? null : a.maxUsers,
+        totalTrafficBytes: owned.reduce((acc, u) => acc + u.uploadBytes + u.downloadBytes, 0),
+      };
+    }),
+  };
+
+  res.json(summary);
+});
+
+// Bulk ping health-check across all visible servers (bounded concurrency)
+app.post('/api/servers/health-check-all', async (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (!hasAdminPermission(actor, 'canSyncServers')) {
+    res.status(403).json({ error: 'Недостаточно прав для массовой проверки серверов.' });
+    return;
+  }
+  const db = loadDb();
+  const targets = db.servers.filter((s) => s.enabled && canAdminAccessServer(actor, s.id));
+  const batchSize = 6;
+  for (let i = 0; i < targets.length; i += batchSize) {
+    const batch = targets.slice(i, i + batchSize);
+    await Promise.all(batch.map((srv) => runServerHealthCheck(srv)));
+  }
+
+  let healthy = 0;
+  let degraded = 0;
+  let unreachable = 0;
+  for (const s of targets) {
+    if (s.healthStatus === 'healthy') healthy++;
+    else if (s.healthStatus === 'degraded') degraded++;
+    else if (s.healthStatus === 'unreachable') unreachable++;
+  }
+
+  addAudit({
+    ...auditActor(req),
+    action: 'server.health_check_all',
+    target: `${targets.length} server(s)`,
+    objectType: 'server',
+    objectId: 'bulk',
+    detail: `Checked ${targets.length}: healthy=${healthy}, degraded=${degraded}, unreachable=${unreachable}`,
+    outcome: unreachable > 0 ? 'warning' : 'success',
+  });
+
+  const baseUrl = resolvePublicBaseUrl(req);
+  res.json({
+    checked: targets.length,
+    healthy,
+    degraded,
+    unreachable,
+    servers: targets.map((s) => toSafeServer(s, baseUrl)),
+  });
+});
+
 app.post('/api/servers/:id/health-check', async (req: AuthedRequest, res) => {
   const db = loadDb();
   const srv = db.servers.find((s) => s.id === req.params.id);
@@ -2045,6 +3650,10 @@ app.post('/api/servers/:id/health-check', async (req: AuthedRequest, res) => {
   }
   if (!canAdminAccessServer(req.adminAccount!, srv.id)) {
     res.status(403).json({ error: 'Not allowed to inspect this server.' });
+    return;
+  }
+  if (!hasAdminPermission(req.adminAccount!, 'canSyncServers')) {
+    res.status(403).json({ error: 'Недостаточно прав для проверки серверов.' });
     return;
   }
   await runServerHealthCheck(srv);
@@ -2072,6 +3681,10 @@ app.post('/api/servers/:id/sync', (req: AuthedRequest, res) => {
   }
   if (!canAdminAccessServer(req.adminAccount!, srv.id)) {
     res.status(403).json({ error: 'Not allowed to sync this server.' });
+    return;
+  }
+  if (!hasAdminPermission(req.adminAccount!, 'canSyncServers')) {
+    res.status(403).json({ error: 'Недостаточно прав для синхронизации серверов.' });
     return;
   }
   const actor = auditActor(req);
@@ -2477,7 +4090,16 @@ app.post('/api/users/bulk', (req: AuthedRequest, res) => {
   }
   const db = loadDb();
   const actor = req.adminAccount!;
+  if (parsed.data.action === 'reset_traffic' && !hasAdminPermission(actor, 'canResetTraffic')) {
+    res.status(403).json({ error: 'Недостаточно прав для сброса трафика клиентов.' });
+    return;
+  }
+  if (parsed.data.action === 'delete' && !hasAdminPermission(actor, 'canDeleteUsers')) {
+    res.status(403).json({ error: 'Недостаточно прав для удаления клиентов.' });
+    return;
+  }
   const affectedServerIds: string[] = [];
+  const deletedUserIds = new Set<string>();
   let updatedCount = 0;
   let skippedCount = 0;
   const nowIso = new Date().toISOString();
@@ -2486,6 +4108,13 @@ app.post('/api/users/bulk', (req: AuthedRequest, res) => {
     const user = db.users.find((u) => u.id === id);
     if (!user || !canAdminAccessUser(actor, user)) {
       skippedCount++;
+      continue;
+    }
+
+    if (parsed.data.action === 'delete') {
+      deletedUserIds.add(user.id);
+      affectedServerIds.push(...user.allowedServerIds);
+      updatedCount++;
       continue;
     }
 
@@ -2519,6 +4148,17 @@ app.post('/api/users/bulk', (req: AuthedRequest, res) => {
     updatedCount++;
   }
 
+  if (deletedUserIds.size > 0) {
+    db.users = db.users.filter((u) => !deletedUserIds.has(u.id));
+    db.subscriptions = db.subscriptions.filter((sub) => !deletedUserIds.has(sub.userId));
+    for (const key of Object.keys(db.userServerTraffic)) {
+      const [uid] = key.split(':');
+      if (deletedUserIds.has(uid)) {
+        delete db.userServerTraffic[key];
+      }
+    }
+  }
+
   saveDb();
   if (affectedServerIds.length > 0) syncAffectedServers(affectedServerIds, req);
 
@@ -2528,8 +4168,8 @@ app.post('/api/users/bulk', (req: AuthedRequest, res) => {
     target: `${updatedCount} user(s)`,
     objectType: 'user_batch',
     objectId: parsed.data.action,
-    detail: `Updated ${updatedCount}, skipped ${skippedCount}${parsed.data.days ? ` (+${parsed.data.days} days)` : ''}`,
-    outcome: updatedCount > 0 ? 'success' : 'warning',
+    detail: `${parsed.data.action === 'delete' ? 'Deleted' : 'Updated'} ${updatedCount}, skipped ${skippedCount}${parsed.data.days ? ` (+${parsed.data.days} days)` : ''}`,
+    outcome: updatedCount > 0 ? (parsed.data.action === 'delete' ? 'warning' : 'success') : 'warning',
   });
 
   res.json({ ok: true, updatedCount, skippedCount });
@@ -2630,6 +4270,10 @@ app.patch('/api/users/:id', (req: AuthedRequest, res) => {
     changes.push(`squads=${user.squadIds.length}`);
   }
   if (parsed.data.resetTraffic) {
+    if (!hasAdminPermission(actor, 'canResetTraffic')) {
+      res.status(403).json({ error: 'Недостаточно прав для сброса трафика клиентов.' });
+      return;
+    }
     user.uploadBytes = 0;
     user.downloadBytes = 0;
     user.disabledReason = null;
@@ -2683,6 +4327,10 @@ app.delete('/api/users/:id', (req: AuthedRequest, res) => {
   const target = db.users[idx];
   if (!canAdminAccessUser(actor, target)) {
     res.status(403).json({ error: 'You do not have permission to delete this user.' });
+    return;
+  }
+  if (!hasAdminPermission(actor, 'canDeleteUsers')) {
+    res.status(403).json({ error: 'Недостаточно прав для удаления клиентов.' });
     return;
   }
 
@@ -2746,6 +4394,7 @@ app.get('/api/users/:id/config', async (req: AuthedRequest, res) => {
     trojanLinks[0]?.link ||
     ssLinks[0]?.link ||
     hy2Links[0]?.link ||
+    allLinks[0]?.link ||
     '';
   const sub = getOrCreateSubscription(user);
   const subscriptionUrl = `${baseUrl}/api/sub/${user.subToken}`;
@@ -2856,6 +4505,10 @@ app.post('/api/users/:id/subscription/rotate', (req: AuthedRequest, res) => {
     res.status(403).json({ error: 'You do not have permission to rotate this subscription.' });
     return;
   }
+  if (!hasAdminPermission(req.adminAccount!, 'canManageSubscriptions')) {
+    res.status(403).json({ error: 'Недостаточно прав для управления подписками.' });
+    return;
+  }
   const nextSub = rotateUserSubscriptionToken(user);
   addAudit({
     ...auditActor(req),
@@ -2880,6 +4533,10 @@ app.delete('/api/users/:id/subscription', (req: AuthedRequest, res) => {
     res.status(403).json({ error: 'You do not have permission to revoke this subscription.' });
     return;
   }
+  if (!hasAdminPermission(req.adminAccount!, 'canManageSubscriptions')) {
+    res.status(403).json({ error: 'Недостаточно прав для отзыва подписок.' });
+    return;
+  }
   const sub = revokeUserSubscriptionToken(user);
   addAudit({
     ...auditActor(req),
@@ -2902,6 +4559,10 @@ app.delete('/api/users/:id/devices/:deviceId', (req: AuthedRequest, res) => {
   }
   if (!canAdminAccessUser(req.adminAccount!, user)) {
     res.status(403).json({ error: 'You do not have permission to manage devices for this user.' });
+    return;
+  }
+  if (!hasAdminPermission(req.adminAccount!, 'canManageSubscriptions')) {
+    res.status(403).json({ error: 'Недостаточно прав для управления устройствами.' });
     return;
   }
   const { removed, sub } = removeSubscriptionDevice(user, req.params.deviceId);
@@ -2932,6 +4593,10 @@ app.post('/api/users/:id/devices/reset', (req: AuthedRequest, res) => {
     res.status(403).json({ error: 'You do not have permission to reset devices for this user.' });
     return;
   }
+  if (!hasAdminPermission(req.adminAccount!, 'canManageSubscriptions')) {
+    res.status(403).json({ error: 'Недостаточно прав для сброса устройств.' });
+    return;
+  }
   const { clearedCount, sub } = resetSubscriptionDevices(user);
   addAudit({
     ...auditActor(req),
@@ -2949,7 +4614,11 @@ app.post('/api/users/:id/devices/reset', (req: AuthedRequest, res) => {
 // Access Squads (Remnawave-style Internal Groups) & Scheduled Resets
 // =========================================================================
 
-app.post('/api/users/reset-due-traffic', requireOwner, (req: AuthedRequest, res) => {
+app.post('/api/users/reset-due-traffic', (req: AuthedRequest, res) => {
+  if (!hasAdminPermission(req.adminAccount!, 'canResetTraffic')) {
+    res.status(403).json({ error: 'Недостаточно прав для сброса трафика.' });
+    return;
+  }
   const resetUsers = applyScheduledTrafficResets(new Date(), getClientIp(req));
   res.json({ ok: true, resetCount: resetUsers.length, resetUsers });
 });
@@ -2963,7 +4632,11 @@ app.get('/api/squads', (_req, res) => {
   res.json({ squads: list });
 });
 
-app.post('/api/squads', requireOwner, (req: AuthedRequest, res) => {
+app.post('/api/squads', (req: AuthedRequest, res) => {
+  if (!hasAdminPermission(req.adminAccount!, 'canManageSquads')) {
+    res.status(403).json({ error: 'Недостаточно прав для управления группами (Squads).' });
+    return;
+  }
   const parsed = squadSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid squad payload' });
@@ -2999,7 +4672,11 @@ app.post('/api/squads', requireOwner, (req: AuthedRequest, res) => {
   res.status(201).json({ squad: { ...squad, memberCount: 0 } });
 });
 
-app.patch('/api/squads/:id', requireOwner, (req: AuthedRequest, res) => {
+app.patch('/api/squads/:id', (req: AuthedRequest, res) => {
+  if (!hasAdminPermission(req.adminAccount!, 'canManageSquads')) {
+    res.status(403).json({ error: 'Недостаточно прав для управления группами (Squads).' });
+    return;
+  }
   const parsed = squadSchema.partial().safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid squad update' });
@@ -3027,7 +4704,11 @@ app.patch('/api/squads/:id', requireOwner, (req: AuthedRequest, res) => {
   res.json({ squad: { ...sq, memberCount } });
 });
 
-app.delete('/api/squads/:id', requireOwner, (req: AuthedRequest, res) => {
+app.delete('/api/squads/:id', (req: AuthedRequest, res) => {
+  if (!hasAdminPermission(req.adminAccount!, 'canManageSquads')) {
+    res.status(403).json({ error: 'Недостаточно прав для управления группами (Squads).' });
+    return;
+  }
   const db = loadDb();
   if (!Array.isArray(db.squads)) db.squads = [];
   const idx = db.squads.findIndex((item) => item.id === req.params.id);
@@ -3101,7 +4782,7 @@ app.patch('/api/settings', requireOwner, (req: AuthedRequest, res) => {
   }
   saveDb();
 
-  if (updates.statsIntervalSeconds !== undefined && !process.env.PANEL_API_ONLY) {
+  if (updates.statsIntervalSeconds !== undefined) {
     startBackgroundScheduler();
   }
 
@@ -3246,6 +4927,10 @@ app.post('/api/xray/apply', (req: AuthedRequest, res) => {
     res.status(403).json({ error: 'Not allowed to apply config to this server.' });
     return;
   }
+  if (!hasAdminPermission(req.adminAccount!, 'canSyncServers')) {
+    res.status(403).json({ error: 'Недостаточно прав для применения конфигурации.' });
+    return;
+  }
   const actor = auditActor(req);
   const result = syncConfigForServer(srv, actor.actor, actor.actorAdminId, actor.actorRole, actor.ip);
   if (!result.ok) {
@@ -3315,7 +5000,11 @@ app.post('/api/xray/sync-stats', (req: AuthedRequest, res) => {
   res.json(result);
 });
 
-app.get('/api/xray/logs', (req, res) => {
+app.get('/api/xray/logs', (req: AuthedRequest, res) => {
+  if (!hasAdminPermission(req.adminAccount!, 'canViewLogs')) {
+    res.status(403).json({ error: 'Недостаточно прав для просмотра системных логов.' });
+    return;
+  }
   const db = loadDb();
   const linesParam = Math.max(10, Math.min(1000, Number(req.query.lines || 200)));
   const level = typeof req.query.level === 'string' ? req.query.level.toLowerCase() : 'all';
@@ -3334,7 +5023,28 @@ app.get('/api/xray/logs', (req, res) => {
   res.json({ lines: sliced, totalStored: db.logs.length });
 });
 
+app.delete('/api/xray/logs', requireOwner, (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const clearedCount = db.logs.length;
+  db.logs = [];
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: 'logs.cleared',
+    target: 'xray-logs',
+    objectType: 'system',
+    objectId: 'logs',
+    detail: `Cleared ${clearedCount} log line(s)`,
+    outcome: 'warning',
+  });
+  res.json({ ok: true, clearedCount });
+});
+
 app.get('/api/audit', (req: AuthedRequest, res) => {
+  if (!hasAdminPermission(req.adminAccount!, 'canViewAudit')) {
+    res.status(403).json({ error: 'Недостаточно прав для просмотра журнала аудита.' });
+    return;
+  }
   const db = loadDb();
   const actor = req.adminAccount!;
   const limit = Math.max(10, Math.min(500, Number(req.query.limit || 150)));
@@ -3580,9 +5290,7 @@ app.get('/api/export/python-repo', async (req: AuthedRequest, res) => {
 // =========================================================================
 
 async function startServer() {
-  if (process.env.PANEL_API_ONLY) {
-    // Frontend is served as static files by the hosting CDN; only the API runs here.
-  } else if (process.env.NODE_ENV === 'production') {
+  if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
@@ -3607,7 +5315,11 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Fatal startup error:', err);
-  process.exit(1);
-});
+export { app };
+
+if (!IS_SERVERLESS) {
+  startServer().catch((err) => {
+    console.error('Fatal startup error:', err);
+    process.exit(1);
+  });
+}

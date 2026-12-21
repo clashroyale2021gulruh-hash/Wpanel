@@ -20,7 +20,7 @@ const TABS: Array<{
     id: 'settings',
     label: 'Система',
     icon: Settings,
-    matches: ['settings', 'backups', 'config', 'logs', 'audit', 'vps'],
+    matches: ['settings', 'backups', 'config', 'logs', 'audit', 'vps', 'plans', 'analytics'],
   },
 ];
 
