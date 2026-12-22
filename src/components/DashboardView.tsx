@@ -8,7 +8,22 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertCircle, BarChart3, Check, CheckCircle2, Copy, Gift, Link2, RefreshCw, Search, Sparkles } from 'lucide-react';
+import {
+  AlertCircle,
+  BarChart3,
+  Bell,
+  Check,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  Gift,
+  Link2,
+  Palette,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Zap,
+} from 'lucide-react';
 import { api } from '../api';
 import type { DashboardData, LinkDiagnosticReport, NavSection } from '../types';
 import { ChangelogV15Sheet } from './ChangelogV15Sheet';
@@ -68,6 +83,7 @@ interface DashboardViewProps {
   onOpenUser: (userId: string) => void;
   onOpenServer: (serverId: string) => void;
   onOpenExpiringUsers: () => void;
+  onQuickRenewUser?: (userId: string) => Promise<void>;
 }
 
 export function DashboardView({
@@ -82,6 +98,7 @@ export function DashboardView({
   onOpenUser,
   onOpenServer,
   onOpenExpiringUsers,
+  onQuickRenewUser,
 }: DashboardViewProps) {
   const [usersTab, setUsersTab] = useState<'recent' | 'top' | 'expiring'>('recent');
   const [diagOpen, setDiagOpen] = useState(false);
@@ -90,10 +107,45 @@ export function DashboardView({
   const [diagReport, setDiagReport] = useState<LinkDiagnosticReport | null>(null);
   const [diagCopied, setDiagCopied] = useState<string | null>(null);
   const [v15Open, setV15Open] = useState(false);
+  const [checklistDismissed, setChecklistDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('v15-checklist-dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [autoRefresh, setAutoRefresh] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('dash-auto-refresh') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [renewBusyId, setRenewBusyId] = useState<string | null>(null);
   const activeCount = useCountUp(data?.users.active ?? 0);
   const onlineCount = useCountUp(data?.users.onlineNow ?? 0);
   const healthyServers = useCountUp(data?.servers.healthy ?? 0);
   const expiringCount = useCountUp(expiringSoonCount);
+
+  useEffect(() => {
+    if (!autoRefresh) return;
+    const id = window.setInterval(() => {
+      onSyncStats();
+    }, 30000);
+    return () => window.clearInterval(id);
+  }, [autoRefresh, onSyncStats]);
+
+  const toggleAutoRefresh = () => {
+    setAutoRefresh((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('dash-auto-refresh', next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
     if (!diagOpen) return;
@@ -165,12 +217,21 @@ export function DashboardView({
         <div className="flex items-center gap-2">
           <button
             type="button"
+            onClick={toggleAutoRefresh}
+            className={`liquid-chip cursor-pointer ${autoRefresh ? 'on' : ''}`}
+            title="Автообновление метрик каждые 30 секунд"
+          >
+            <RefreshCw className={`mr-1 inline h-3 w-3 ${autoRefresh && syncing ? 'animate-spin' : ''}`} />
+            {autoRefresh ? 'Live 30с' : 'Авто'}
+          </button>
+          <button
+            type="button"
             onClick={() => setV15Open(true)}
             className="liquid-chip on"
-            title="Что нового в v1.5"
+            title="Что нового в v1.5 Max"
           >
             <Sparkles className="mr-1 inline h-3 w-3" />
-            v1.5
+            v1.5 Max
           </button>
           <button
             type="button"
@@ -192,7 +253,7 @@ export function DashboardView({
         </div>
       </div>
 
-      {/* v1.5 Quick launch row */}
+      {/* v1.5 Mega Quick launch row */}
       <div className="flex gap-2 overflow-x-auto pb-0.5">
         <button
           type="button"
@@ -200,7 +261,7 @@ export function DashboardView({
           className="liquid-chip whitespace-nowrap"
         >
           <Gift className="mr-1.5 inline h-3.5 w-3.5" />
-          Тарифы и промокоды
+          Тарифы
         </button>
         <button
           type="button"
@@ -212,11 +273,44 @@ export function DashboardView({
         </button>
         <button
           type="button"
+          onClick={() => onNavigate('notifications')}
+          className="liquid-chip whitespace-nowrap"
+        >
+          <Bell className="mr-1.5 inline h-3.5 w-3.5" />
+          Вебхуки
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigate('automation')}
+          className="liquid-chip whitespace-nowrap"
+        >
+          <Zap className="mr-1.5 inline h-3.5 w-3.5" />
+          Автоматизация
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigate('branding')}
+          className="liquid-chip whitespace-nowrap"
+        >
+          <Palette className="mr-1.5 inline h-3.5 w-3.5" />
+          Брендинг
+        </button>
+        <a
+          href="/status"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="liquid-chip whitespace-nowrap"
+        >
+          <ExternalLink className="mr-1.5 inline h-3.5 w-3.5" />
+          Статус
+        </a>
+        <button
+          type="button"
           onClick={() => setV15Open(true)}
           className="liquid-chip on whitespace-nowrap"
         >
           <Sparkles className="mr-1.5 inline h-3.5 w-3.5" />
-          Что нового в v1.5
+          v1.5 Max
         </button>
       </div>
 
@@ -225,7 +319,76 @@ export function DashboardView({
         onClose={() => setV15Open(false)}
         onOpenPlans={() => onNavigate('plans')}
         onOpenAnalytics={() => onNavigate('analytics')}
+        onOpenNotifications={() => onNavigate('notifications')}
+        onOpenAutomation={() => onNavigate('automation')}
+        onOpenBranding={() => onNavigate('branding')}
       />
+
+      {/* Smart Onboarding Checklist (auto-hides once complete or dismissed) */}
+      {!checklistDismissed && (servers.total === 0 || users.total === 0) && (
+        <div className="glass p-[18px] space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="liquid-section-title">Быстрый старт</h2>
+              <p className="liquid-muted text-[12px]">
+                Запустите панель за пару минут — отмечено автоматически по реальным данным.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="liquid-chip cursor-pointer"
+              onClick={() => {
+                setChecklistDismissed(true);
+                try {
+                  localStorage.setItem('v15-checklist-dismissed', '1');
+                } catch {
+                  // ignore storage errors
+                }
+              }}
+            >
+              Скрыть
+            </button>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {[
+              {
+                done: servers.total > 0,
+                label: 'Добавить первый сервер или URI',
+                target: 'servers' as NavSection,
+              },
+              {
+                done: users.total > 0,
+                label: 'Создать первого клиента или импорт CSV',
+                target: 'users' as NavSection,
+              },
+              {
+                done: false,
+                label: 'Создать тариф или промокод /redeem',
+                target: 'plans' as NavSection,
+              },
+              {
+                done: false,
+                label: 'Подключить Telegram / Discord вебхук',
+                target: 'notifications' as NavSection,
+              },
+            ].map((step) => (
+              <button
+                key={step.label}
+                type="button"
+                onClick={() => onNavigate(step.target)}
+                className="glass small flex items-center gap-2.5 px-3.5 py-2.5 text-left text-[13px] transition-transform active:scale-[0.98]"
+              >
+                <span className={`liquid-check shrink-0 ${step.done ? '' : 'opacity-40'}`}>
+                  {step.done ? '✓' : '·'}
+                </span>
+                <span className={step.done ? 'line-through opacity-70' : 'font-medium'}>
+                  {step.label}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Hero traffic meter card */}
       <div className="glass p-[18px]">
@@ -248,7 +411,25 @@ export function DashboardView({
               {system.loadAvg1m.toFixed(2)}
             </div>
           </div>
-          <span className="liquid-chip">{monthLabel}</span>
+          <div className="flex flex-wrap items-center gap-2">
+            {(() => {
+              const serverPts = servers.total > 0 ? Math.round((servers.healthy / servers.total) * 40) : 0;
+              const userPts = users.total > 0 ? Math.round((users.active / users.total) * 25) : 25;
+              const syncPts = xray.pendingChanges ? 0 : 20;
+              const backupPts = (backups?.count ?? 0) > 0 ? 15 : 0;
+              const score = Math.min(100, serverPts + userPts + syncPts + backupPts);
+              const label = score >= 85 ? 'Отлично' : score >= 60 ? 'Норма' : 'Внимание';
+              return (
+                <span
+                  className={`liquid-chip tabular-nums ${score >= 85 ? 'on' : ''}`}
+                  title={`Серверы: ${serverPts}/40 · Клиенты: ${userPts}/25 · Синк Xray: ${syncPts}/20 · Копии: ${backupPts}/15`}
+                >
+                  Индекс: {score}% · {label}
+                </span>
+              );
+            })()}
+            <span className="liquid-chip">{monthLabel}</span>
+          </div>
         </div>
         <div className="liquid-meter mt-3">
           <i style={{ width: `${Math.max(2, quotaPct)}%` }} />
@@ -422,8 +603,8 @@ export function DashboardView({
                 <AreaChart data={traffic.series} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
                   <defs>
                     <linearGradient id="mintDl" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#5ee6c1" stopOpacity={0.38} />
-                      <stop offset="95%" stopColor="#5ee6c1" stopOpacity={0.02} />
+                      <stop offset="5%" stopColor="var(--accent)" stopOpacity={0.38} />
+                      <stop offset="95%" stopColor="var(--accent)" stopOpacity={0.02} />
                     </linearGradient>
                     <linearGradient id="mintUl" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="5%" stopColor="#eef2f6" stopOpacity={0.22} />
@@ -447,7 +628,7 @@ export function DashboardView({
                     type="monotone"
                     dataKey="downloadMb"
                     name="Скачивание (МБ)"
-                    stroke="#5ee6c1"
+                    stroke="var(--accent)"
                     strokeWidth={2}
                     fillOpacity={1}
                     fill="url(#mintDl)"
@@ -594,10 +775,30 @@ export function DashboardView({
                           </div>
                         )}
                       </div>
-                      <span className="liquid-status">
-                        <span className={`liquid-dot ${u.status === 'active' ? '' : 'off'}`} />
-                        {getStatusLabel(u.status)}
-                      </span>
+                      {usersTab === 'expiring' && onQuickRenewUser ? (
+                        <button
+                          type="button"
+                          disabled={renewBusyId === u.id}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            setRenewBusyId(u.id);
+                            try {
+                              await onQuickRenewUser(u.id);
+                            } finally {
+                              setRenewBusyId(null);
+                            }
+                          }}
+                          className="liquid-chip on cursor-pointer shrink-0"
+                          title="Продлить на 30 дней"
+                        >
+                          {renewBusyId === u.id ? '…' : '+30д'}
+                        </button>
+                      ) : (
+                        <span className="liquid-status">
+                          <span className={`liquid-dot ${u.status === 'active' ? '' : 'off'}`} />
+                          {getStatusLabel(u.status)}
+                        </span>
+                      )}
                     </div>
                   );
                 })}

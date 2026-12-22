@@ -1,5 +1,6 @@
-import type { ProtocolLinkItem, UserStatus } from '../src/types.ts';
+import type { AccentPreset, ProtocolLinkItem, UserStatus } from '../src/types.ts';
 import { formatBytes } from './xrayCore.ts';
+import { ACCENT_PALETTES } from './v15Mega.ts';
 
 function escapeHtml(raw: string): string {
   return String(raw)
@@ -31,6 +32,13 @@ export interface SubPageData {
   singboxUrl: string;
   qrDataUrl: string;
   links: ProtocolLinkItem[];
+  accentPreset?: AccentPreset;
+  logoGlyph?: string;
+  footerText?: string;
+  showStatusLink?: boolean;
+  maintenanceMode?: boolean;
+  maintenanceMessage?: string;
+  announcements?: Array<{ title: string; message: string; linkUrl?: string; pinned?: boolean }>;
 }
 
 export function renderPublicSubPage(data: SubPageData): string {
@@ -86,10 +94,44 @@ export function renderPublicSubPage(data: SubPageData): string {
     return allowed.test(href) ? escapeHtml(href) : '#';
   };
 
+  const uniqueCountries = Array.from(
+    new Set(data.links.map((item) => (item.country || '').trim()).filter(Boolean))
+  ).slice(0, 12);
+
+  const uniqueProtos = Array.from(
+    new Set(data.links.map((item) => item.protocol).filter(Boolean))
+  );
+
+  const protoChipsHtml =
+    uniqueProtos.length > 1
+      ? `<div class="chips" id="proto-tabs">
+          <button type="button" class="chip on" data-proto="all" onclick="filterProto('all')">Все</button>
+          ${uniqueProtos
+            .map(
+              (p) =>
+                `<button type="button" class="chip" data-proto="${escapeHtml(p)}" onclick="filterProto('${escapeHtml(p)}')">${escapeHtml(protoLabel(p))}</button>`
+            )
+            .join('')}
+        </div>`
+      : '';
+
+  const countryChipsHtml =
+    uniqueCountries.length > 1
+      ? `<div class="chips" id="country-tabs">
+          <button type="button" class="chip on" data-country="all" onclick="filterCountry('all')">Все страны</button>
+          ${uniqueCountries
+            .map(
+              (c) =>
+                `<button type="button" class="chip" data-country="${escapeHtml(c)}" onclick="filterCountry('${escapeHtml(c)}')">${escapeHtml(c)}</button>`
+            )
+            .join('')}
+        </div>`
+      : '';
+
   const linksHtml = data.links
     .map(
       (item, idx) => `
-      <div class="item" data-proto="${escapeHtml(item.protocol)}">
+      <div class="item" data-proto="${escapeHtml(item.protocol)}" data-country="${escapeHtml((item.country || '').trim())}" data-search="${escapeHtml(`${item.serverName} ${item.country || ''} ${item.protocol}`.toLowerCase())}">
         <div class="grow">
           <div class="link-meta">
             <span class="name">${escapeHtml(item.country ? `${item.country} · ` : '')}${escapeHtml(item.serverName)}</span>
@@ -114,6 +156,8 @@ export function renderPublicSubPage(data: SubPageData): string {
     }
   }
 
+  const palette = ACCENT_PALETTES[data.accentPreset || 'mint'] || ACCENT_PALETTES.mint;
+
   return `<!doctype html>
 <html lang="ru" data-theme="dark">
 <head>
@@ -123,8 +167,8 @@ export function renderPublicSubPage(data: SubPageData): string {
   <title>${escapeHtml(data.profileTitle)} — ${escapeHtml(data.userName)}</title>
   <style>
     :root {
-      --accent: #5EE6C1;
-      --accent-ink: #04221A;
+      --accent: ${palette.accent};
+      --accent-ink: ${palette.ink};
       --ink: #EEF2F6;
       --ink-2: rgba(238, 242, 246, .62);
       --ink-3: rgba(238, 242, 246, .38);
@@ -134,7 +178,7 @@ export function renderPublicSubPage(data: SubPageData): string {
       --edge: rgba(255, 255, 255, .18);
       --edge-soft: rgba(255, 255, 255, .08);
       --shine: rgba(255, 255, 255, .28);
-      --orb: rgba(94, 230, 193, .22);
+      --orb: ${palette.orb};
       --shadow: 0 20px 50px rgba(0, 0, 0, .45);
     }
     html[data-theme="light"] {
@@ -190,7 +234,7 @@ export function renderPublicSubPage(data: SubPageData): string {
     .logo {
       width: 44px; height: 44px; border-radius: 15px; display: grid; place-items: center; flex: none;
       background: var(--accent); color: var(--accent-ink); font-weight: 800; font-size: 20px;
-      box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 20px rgba(94,230,193,.28);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 20px color-mix(in srgb, var(--accent) 28%, transparent);
     }
     h1 { font-size: 20px; font-weight: 700; letter-spacing: -.02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .sub { font-size: 13px; color: var(--ink-2); margin-top: 2px; }
@@ -222,7 +266,7 @@ export function renderPublicSubPage(data: SubPageData): string {
     .btn:active { transform: scale(.97); }
     .btn.primary {
       background: var(--accent); color: var(--accent-ink); border-color: transparent;
-      box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 22px rgba(94,230,193,.28);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 22px color-mix(in srgb, var(--accent) 28%, transparent);
     }
     .btn.hidden { display: none; }
 
@@ -259,6 +303,15 @@ export function renderPublicSubPage(data: SubPageData): string {
     }
     .toast.show { transform: translate(-50%, 0); opacity: 1; }
     .check { width: 18px; height: 18px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; font-size: 11px; }
+    .qr-zoom-btn { cursor: zoom-in; transition: transform .15s ease; }
+    .qr-zoom-btn:active { transform: scale(.97); }
+    .qr-modal {
+      position: fixed; inset: 0; z-index: 90; background: rgba(4, 7, 11, .82);
+      display: none; place-items: center; padding: 24px; backdrop-filter: blur(10px);
+    }
+    .qr-modal.show { display: grid; }
+    .qr-modal-box { background: #fff; padding: 18px; border-radius: 26px; display: grid; gap: 10px; justify-items: center; max-width: 340px; width: 100%; }
+    .qr-modal-box img { width: 100%; height: auto; display: block; border-radius: 14px; }
     .foot { text-align: center; font-size: 12px; color: var(--ink-2); padding-top: 4px; }
     .foot a { color: var(--accent); text-decoration: none; font-weight: 600; }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
@@ -266,12 +319,18 @@ export function renderPublicSubPage(data: SubPageData): string {
 </head>
 <body>
   <div class="glass toast" id="toast"><span class="check">✓</span><span id="toast-text">Скопировано</span></div>
+  <div class="qr-modal" id="qr-modal" onclick="toggleQrModal(false)">
+    <div class="qr-modal-box" onclick="event.stopPropagation()">
+      <img src="${escapeHtml(data.qrDataUrl)}" alt="Увеличенный QR подписки" />
+      <button type="button" class="chip on" onclick="toggleQrModal(false)">Закрыть</button>
+    </div>
+  </div>
 
   <div class="wrap">
     <div class="glass card">
       <div class="head">
         <div class="brand">
-          <div class="logo">V</div>
+          <div class="logo">${escapeHtml((data.logoGlyph || 'V').slice(0, 2))}</div>
           <div style="min-width:0">
             <h1>${escapeHtml(data.profileTitle)}</h1>
             <div class="sub">${escapeHtml(data.userName)}</div>
@@ -285,7 +344,20 @@ export function renderPublicSubPage(data: SubPageData): string {
       ${limitBytes > 0 ? `<div class="meter"><i></i></div><div class="sub" style="margin-top:8px;font-variant-numeric:tabular-nums">Использовано ${escapeHtml(formatBytes(usedBytes))} из ${escapeHtml(String(data.trafficLimitGb))} ГБ · осталось ${escapeHtml(formatBytes(remainingBytes))}</div>` : ''}
     </div>
 
+    ${data.maintenanceMode ? `<div class="glass card" style="font-size:13px;line-height:1.5;border-color:rgba(251,191,36,.45);background:rgba(251,191,36,.12)"><strong>Технические работы</strong><div style="margin-top:3px">${escapeHtml(data.maintenanceMessage || 'Скоро работа сервисов полностью восстановится.')}</div></div>` : ''}
+
     ${data.announceText ? `<div class="glass card" style="font-size:13px;line-height:1.5">${escapeHtml(data.announceText)}</div>` : ''}
+
+    ${
+      data.announcements && data.announcements.length > 0
+        ? data.announcements
+            .map(
+              (a) =>
+                `<div class="glass card" style="font-size:13px;line-height:1.5"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px"><strong>${escapeHtml(a.title)}</strong>${a.pinned ? '<span class="chip on">Важно</span>' : ''}</div><div class="sub" style="margin-top:0;color:var(--ink)">${escapeHtml(a.message)}</div>${a.linkUrl && /^https?:/i.test(a.linkUrl) ? `<a class="chip" style="margin-top:8px" href="${safeLinkAttr(a.linkUrl)}" target="_blank" rel="noopener noreferrer">Подробнее</a>` : ''}</div>`
+            )
+            .join('')
+        : ''
+    }
 
     <div class="stats">
       <div class="glass stat">
@@ -339,14 +411,14 @@ export function renderPublicSubPage(data: SubPageData): string {
         </div>
       </div>
       <div class="qr-row">
-        <img src="${escapeHtml(data.qrDataUrl)}" alt="QR подписки" />
+        <img src="${escapeHtml(data.qrDataUrl)}" alt="QR подписки" class="qr-zoom-btn" onclick="toggleQrModal(true)" title="Нажмите для увеличения" />
         <div class="url-box">
           <div class="link-actions">
             <input type="text" readonly value="${escapeHtml(data.subscriptionUrl)}" id="sub-url" />
             <button type="button" class="chip on" onclick="copyEl('sub-url', this)">Копировать</button>
           </div>
           <div class="sub" style="line-height:1.5">
-            Подписка автоматически обновляет серверы и ключи. Доступны форматы: Happ, VLESS, SS-2022, Hysteria2, Clash и sing-box.
+            Подписка автоматически обновляет серверы и ключи. Нажмите на QR, чтобы увеличить.
           </div>
         </div>
       </div>
@@ -354,18 +426,15 @@ export function renderPublicSubPage(data: SubPageData): string {
 
     <div class="glass card">
       <div class="section-head">
-        <div class="section-title">Прямые ссылки (${data.links.length})</div>
-        ${data.links.length > 0 ? `<button type="button" class="chip on" onclick="copyAllLinks(this)">Копировать все</button>` : ''}
+        <div class="section-title">Прямые ссылки (<span id="links-count">${data.links.length}</span>)</div>
+        ${data.links.length > 0 ? `<div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="chip" onclick="downloadAllLinks()">TXT</button><button type="button" class="chip on" onclick="copyAllLinks(this)">Копировать все</button></div>` : ''}
       </div>
       ${data.links.length > 0 ? `
-      <div class="chips" id="proto-tabs">
-        <button type="button" class="chip on" data-proto="all" onclick="filterProto('all')">Все</button>
-        <button type="button" class="chip" data-proto="vless-reality" onclick="filterProto('vless-reality')">VLESS</button>
-        <button type="button" class="chip" data-proto="vmess" onclick="filterProto('vmess')">VMess</button>
-        <button type="button" class="chip" data-proto="trojan" onclick="filterProto('trojan')">Trojan</button>
-        <button type="button" class="chip" data-proto="shadowsocks" onclick="filterProto('shadowsocks')">SS-2022</button>
-        <button type="button" class="chip" data-proto="hysteria2" onclick="filterProto('hysteria2')">Hysteria2</button>
-      </div>` : ''}
+      <div style="margin-bottom:10px">
+        <input type="text" id="node-search" placeholder="Поиск сервера по названию, стране или протоколу…" oninput="applyLinkFilters()" style="width:100%" />
+      </div>
+      ${protoChipsHtml}
+      ${countryChipsHtml}` : ''}
       <div class="list" id="links-list">
         ${linksHtml || '<div class="sub">Активные серверы пока не назначены.</div>'}
       </div>
@@ -373,7 +442,9 @@ export function renderPublicSubPage(data: SubPageData): string {
     </div>
 
     <div class="foot">
-      ${data.supportUrl ? `Нужна помощь? <a href="${safeLinkAttr(data.supportUrl)}" target="_blank" rel="noopener noreferrer">Поддержка</a>` : 'Никому не передавайте эту ссылку подписки.'}
+      ${data.footerText ? `${escapeHtml(data.footerText)} · ` : ''}
+      ${data.showStatusLink !== false ? `<a href="/status" target="_blank" rel="noopener noreferrer">Статус сети</a>${data.supportUrl ? ' · ' : ''}` : ''}
+      ${data.supportUrl ? `<a href="${safeLinkAttr(data.supportUrl)}" target="_blank" rel="noopener noreferrer">Поддержка</a>` : (!data.footerText && data.showStatusLink === false ? 'Никому не передавайте эту ссылку подписки.' : '')}
     </div>
   </div>
 
@@ -442,17 +513,65 @@ export function renderPublicSubPage(data: SubPageData): string {
         btns[j].classList.toggle('hidden', os !== 'all' && tags.indexOf(os) === -1);
       }
     }
+    var activeProto = 'all';
+    var activeCountry = 'all';
+    function toggleQrModal(show) {
+      var m = document.getElementById('qr-modal');
+      if (m) m.classList.toggle('show', Boolean(show));
+    }
+    function downloadAllLinks() {
+      var ta = document.getElementById('all-links-buf');
+      if (!ta || !ta.value) return;
+      var blob = new Blob([ta.value], { type: 'text/plain;charset=utf-8' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = 'vpn-links.txt';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('Файл vpn-links.txt сохранён');
+    }
+    function applyLinkFilters() {
+      var input = document.getElementById('node-search');
+      var q = input ? (input.value || '').trim().toLowerCase() : '';
+      var items = document.querySelectorAll('#links-list .item');
+      var shown = 0;
+      for (var j = 0; j < items.length; j++) {
+        var el = items[j];
+        var p = el.getAttribute('data-proto') || '';
+        var c = el.getAttribute('data-country') || '';
+        var s = el.getAttribute('data-search') || '';
+        var okProto = activeProto === 'all' || p === activeProto;
+        var okCountry = activeCountry === 'all' || c === activeCountry;
+        var okQuery = !q || s.indexOf(q) !== -1;
+        var visible = okProto && okCountry && okQuery;
+        el.classList.toggle('hidden', !visible);
+        if (visible) shown += 1;
+      }
+      var cnt = document.getElementById('links-count');
+      if (cnt) cnt.textContent = String(shown);
+    }
     function filterProto(proto) {
+      activeProto = proto;
       var tabs = document.querySelectorAll('#proto-tabs .chip');
       for (var i = 0; i < tabs.length; i++) {
         tabs[i].classList.toggle('on', tabs[i].getAttribute('data-proto') === proto);
       }
-      var items = document.querySelectorAll('#links-list .item');
-      for (var j = 0; j < items.length; j++) {
-        var p = items[j].getAttribute('data-proto') || '';
-        items[j].classList.toggle('hidden', proto !== 'all' && p !== proto);
-      }
+      applyLinkFilters();
     }
+    function filterCountry(country) {
+      activeCountry = country;
+      var tabs = document.querySelectorAll('#country-tabs .chip');
+      for (var i = 0; i < tabs.length; i++) {
+        tabs[i].classList.toggle('on', tabs[i].getAttribute('data-country') === country);
+      }
+      applyLinkFilters();
+    }
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape') toggleQrModal(false);
+    });
     (function detectOs() {
       var ua = (navigator.userAgent || '').toLowerCase();
       var label = '';

@@ -3,8 +3,10 @@ import type {
   AdminAccount,
   AdminPermissions,
   AnalyticsSummary,
+  Announcement,
   AuditEntry,
   AuthStatus,
+  AutomationRunResult,
   BackupRecord,
   BackupsOverview,
   DashboardData,
@@ -17,12 +19,17 @@ import type {
   ServerSharePayload,
   ServicePlan,
   SessionInfo,
+  SubProfile,
   TrafficResetStrategy,
   UserConfigPayload,
   UserStatus,
   UserSubscriptionInfo,
   VpnServer,
   VpnUser,
+  WebhookDelivery,
+  WebhookEventType,
+  WebhookKind,
+  WebhookRule,
   XrayConfigPreview,
 } from './types';
 
@@ -323,7 +330,150 @@ export const api = {
     }),
   deleteInvite: (id: string) =>
     request<{ ok: boolean }>(`/api/invites/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  pruneInvites: () =>
+    request<{ removed: number; remaining: number }>('/api/invites/prune', { method: 'POST' }),
   getAnalytics: () => request<AnalyticsSummary>('/api/analytics'),
+  listWebhooks: () =>
+    request<{ webhooks: WebhookRule[]; deliveries: WebhookDelivery[] }>('/api/webhooks'),
+  createWebhook: (payload: {
+    name: string;
+    kind: WebhookKind;
+    url: string;
+    telegramChatId?: string;
+    secret?: string;
+    events: WebhookEventType[];
+    enabled?: boolean;
+  }) =>
+    request<{ webhook: WebhookRule }>('/api/webhooks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateWebhook: (id: string, payload: Record<string, unknown>) =>
+    request<{ webhook: WebhookRule }>(`/api/webhooks/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteWebhook: (id: string) =>
+    request<{ ok: boolean }>(`/api/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testWebhook: (id: string) =>
+    request<{ ok: boolean; statusCode: number | null; error: string | null; webhook: WebhookRule }>(
+      `/api/webhooks/${encodeURIComponent(id)}/test`,
+      { method: 'POST' }
+    ),
+  testAllWebhooks: () =>
+    request<{
+      total: number;
+      ok: number;
+      failed: number;
+      results: Array<{ id: string; name: string; ok: boolean; statusCode: number | null; error: string | null }>;
+    }>('/api/webhooks/test-all', { method: 'POST' }),
+  retryWebhookDelivery: (id: string) =>
+    request<{ ok: boolean; statusCode: number | null; error: string | null; webhook: WebhookRule }>(
+      `/api/webhooks/deliveries/${encodeURIComponent(id)}/retry`,
+      { method: 'POST' }
+    ),
+  clearWebhookDeliveries: () =>
+    request<{ ok: boolean; removed: number }>('/api/webhooks/deliveries', { method: 'DELETE' }),
+  sendWebhookDigest: () =>
+    request<{ sent: number; ok: number; failed: number; summary: string }>('/api/webhooks/digest', {
+      method: 'POST',
+    }),
+  listAnnouncements: () => request<{ announcements: Announcement[] }>('/api/announcements'),
+  createAnnouncement: (payload: Omit<Announcement, 'id' | 'createdAt' | 'updatedAt'>) =>
+    request<{ announcement: Announcement }>('/api/announcements', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateAnnouncement: (id: string, payload: Partial<Omit<Announcement, 'id' | 'createdAt' | 'updatedAt'>>) =>
+    request<{ announcement: Announcement }>(`/api/announcements/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteAnnouncement: (id: string) =>
+    request<{ ok: boolean }>(`/api/announcements/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listSubProfiles: () => request<{ profiles: SubProfile[] }>('/api/sub-profiles'),
+  createSubProfile: (payload: Omit<SubProfile, 'id' | 'createdAt' | 'updatedAt'>) =>
+    request<{ profile: SubProfile }>('/api/sub-profiles', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateSubProfile: (id: string, payload: Partial<Omit<SubProfile, 'id' | 'createdAt' | 'updatedAt'>>) =>
+    request<{ profile: SubProfile }>(`/api/sub-profiles/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteSubProfile: (id: string) =>
+    request<{ ok: boolean }>(`/api/sub-profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  previewSubProfile: (id: string) =>
+    request<{
+      matchedCount: number;
+      totalEnabled: number;
+      servers: Array<{
+        id: string;
+        name: string;
+        country: string;
+        protocol: string;
+        latencyMs: number | null;
+        healthStatus: string;
+      }>;
+    }>(`/api/sub-profiles/${encodeURIComponent(id)}/preview`, { method: 'POST' }),
+  autoTagCountries: (dryRun: boolean) =>
+    request<{
+      dryRun: boolean;
+      updatedCount: number;
+      preview: Array<{ id: string; name: string; from: string; to: string }>;
+    }>('/api/servers/auto-tag-countries', {
+      method: 'POST',
+      body: JSON.stringify({ dryRun }),
+    }),
+  bulkFilterServers: (payload: {
+    action: 'enable' | 'disable' | 'delete';
+    dryRun?: boolean;
+    protocol?: string;
+    countryQuery?: string;
+    nameQuery?: string;
+    minLatencyMs?: number | null;
+    onlyUnreachable?: boolean;
+  }) =>
+    request<{
+      dryRun: boolean;
+      matchedCount: number;
+      sample: Array<{ id: string; name: string; country: string; latencyMs: number | null }>;
+    }>('/api/servers/bulk-filter-action', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateServerTags: (id: string, tags: string[]) =>
+    request<{ server: VpnServer }>(`/api/servers/${encodeURIComponent(id)}/tags`, {
+      method: 'PATCH',
+      body: JSON.stringify({ tags }),
+    }),
+  probeHostPort: (host: string, port: number) =>
+    request<{ host: string; port: number; reachable: boolean; latencyMs: number | null; error?: string }>(
+      '/api/tools/probe',
+      { method: 'POST', body: JSON.stringify({ host, port }) }
+    ),
+  importUsersBulk: (payload: {
+    rawText: string;
+    defaultTrafficLimitGb?: number | null;
+    defaultDurationDays?: number | null;
+    protocol?: ProtocolType;
+    serverIds?: string[];
+    onHold?: boolean;
+  }) =>
+    request<{
+      created: Array<{ name: string; subscriptionUrl: string }>;
+      errors: Array<{ line: number; input: string; error: string }>;
+    }>('/api/users/import', { method: 'POST', body: JSON.stringify(payload) }),
+  runAutomation: () => request<AutomationRunResult>('/api/automation/run', { method: 'POST' }),
+  exportPortableBundle: () => request<Record<string, unknown>>('/api/export/bundle'),
+  importPortableBundle: (payload: Record<string, unknown>) =>
+    request<{
+      ok: boolean;
+      importedPlans: number;
+      importedAnnouncements: number;
+      importedProfiles: number;
+    }>('/api/import/bundle', { method: 'POST', body: JSON.stringify(payload) }),
   listSessions: () => request<{ sessions: SessionInfo[] }>('/api/auth/sessions'),
   revokeOtherSessions: () =>
     request<{ ok: boolean; sessions: SessionInfo[] }>('/api/auth/sessions/revoke-others', {
@@ -521,6 +671,11 @@ export const api = {
     if (q) params.set('q', q);
     return request<{ entries: AuditEntry[] }>(`/api/audit?${params.toString()}`);
   },
+  pruneAudit: (keep = 200) =>
+    request<{ ok: boolean; removed: number; remaining: number }>('/api/audit/prune', {
+      method: 'POST',
+      body: JSON.stringify({ keep }),
+    }),
 
   // Encrypted Backups (Owner only)
   listBackups: () => request<BackupsOverview>('/api/backups'),

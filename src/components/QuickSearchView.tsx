@@ -2,9 +2,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Activity,
+  BarChart3,
+  Bell,
+  ExternalLink,
   FileCode2,
+  Gift,
   HardDriveDownload,
   Moon,
+  Palette,
   ScrollText,
   Search,
   Server,
@@ -15,6 +20,7 @@ import {
   UserCheck,
   Users,
   X,
+  Zap,
 } from 'lucide-react';
 import type { UserWithMeta } from '../api';
 import type { AdminAccount, AdminRole, NavSection, VpnServer } from '../types';
@@ -96,15 +102,20 @@ export function QuickSearchView({
       if (onNavigate) {
         actions.push(
           { key: 'nav-dash', title: 'Обзор панели', subtitle: 'Статистика, трафик и диагностика ссылок', keywords: 'обзор главная dashboard home трафик ссылки', icon: 'nav', navTarget: 'dashboard', badge: 'раздел', onRun: () => onNavigate('dashboard') },
-          { key: 'nav-users', title: 'Пользователи', subtitle: 'Управление клиентами, подписками и лимитами', keywords: 'пользователи клиенты юзеры users подписки', icon: 'nav', navTarget: 'users', badge: 'раздел', onRun: () => onNavigate('users') },
-          { key: 'nav-servers', title: 'Серверы', subtitle: 'VLESS Reality, VMess, SS-2022, Hysteria2', keywords: 'серверы ноды vps servers vless vmess ss hy2', icon: 'nav', navTarget: 'servers', badge: 'раздел', onRun: () => onNavigate('servers') },
+          { key: 'nav-users', title: 'Пользователи', subtitle: 'Управление клиентами, импорт CSV и лимиты', keywords: 'пользователи клиенты юзеры users подписки csv импорт', icon: 'nav', navTarget: 'users', badge: 'раздел', onRun: () => onNavigate('users') },
+          { key: 'nav-servers', title: 'Серверы', subtitle: 'VLESS Reality, VMess, SS-2022, Hysteria2, #теги', keywords: 'серверы ноды vps servers vless vmess ss hy2 теги', icon: 'nav', navTarget: 'servers', badge: 'раздел', onRun: () => onNavigate('servers') },
           { key: 'nav-subs', title: 'Подписки', subtitle: 'Ссылки, устройства (HWID), форматы и QR', keywords: 'подписки qr happ clash singbox subscriptions hwid', icon: 'nav', navTarget: 'subscriptions', badge: 'раздел', onRun: () => onNavigate('subscriptions') },
+          { key: 'nav-plans', title: 'Тарифы и промокоды', subtitle: 'Шаблоны тарифов, генератор /redeem и экспорт', keywords: 'тарифы промокоды инвайты plans invites redeem', icon: 'nav', navTarget: 'plans', badge: 'v1.5', onRun: () => onNavigate('plans') },
+          { key: 'nav-analytics', title: 'Аналитика и графики', subtitle: 'Диаграммы клиентов, пинг, трафик и CSV', keywords: 'аналитика графики отчет статистика analytics csv', icon: 'nav', navTarget: 'analytics', badge: 'v1.5', onRun: () => onNavigate('analytics') },
+          { key: 'nav-notif', title: 'Вебхуки и объявления', subtitle: 'Telegram, Discord, HTTPS алерты и баннеры /sub', keywords: 'вебхуки уведомления объявления telegram discord webhooks', icon: 'nav', navTarget: 'notifications', badge: 'v1.5', onRun: () => onNavigate('notifications') },
+          { key: 'nav-auto', title: 'Автоматизация и профили', subtitle: 'Пороги, фильтры ?profile=, TCP-проба и JSON', keywords: 'автоматизация профили пинг tcp json automation profiles', icon: 'nav', navTarget: 'automation', badge: 'v1.5', onRun: () => onNavigate('automation') },
           { key: 'nav-config', title: 'Конфиг Xray', subtitle: 'JSON предпросмотр, валидация и откат', keywords: 'конфиг xray json config apply', icon: 'nav', navTarget: 'config', badge: 'система', onRun: () => onNavigate('config') },
           { key: 'nav-logs', title: 'Логи Xray', subtitle: 'Журнал событий ядра', keywords: 'логи logs journal', icon: 'nav', navTarget: 'logs', badge: 'система', onRun: () => onNavigate('logs') },
           { key: 'nav-audit', title: 'Журнал аудита', subtitle: 'История действий администраторов', keywords: 'аудит история audit', icon: 'nav', navTarget: 'audit', badge: 'система', onRun: () => onNavigate('audit') },
         );
         if (role === 'owner') {
           actions.push(
+            { key: 'nav-branding', title: 'Брендинг и /status', subtitle: '5 цветовых тем, режим техработ, SVG-бейдж', keywords: 'брендинг тема цвет статус бейдж branding status svg', icon: 'nav', navTarget: 'branding', badge: 'v1.5', onRun: () => onNavigate('branding') },
             { key: 'nav-admins', title: 'Админы', subtitle: 'Квоты, права и доступ к серверам', keywords: 'админы доступ квоты admins', icon: 'nav', navTarget: 'admins', badge: 'система', onRun: () => onNavigate('admins') },
             { key: 'nav-backups', title: 'Резервные копии', subtitle: 'Шифрованные архивы базы и конфигов', keywords: 'бэкап резервные копии backups restore', icon: 'nav', navTarget: 'backups', badge: 'система', onRun: () => onNavigate('backups') },
             { key: 'nav-vps', title: 'Подключение VPS', subtitle: 'Установка на свой домен и сервер', keywords: 'vps домен установка deploy docker', icon: 'nav', navTarget: 'vps', badge: 'система', onRun: () => onNavigate('vps') },
@@ -178,13 +189,15 @@ export function QuickSearchView({
     }
 
     if (category === 'all' || category === 'servers') {
+      const tagNeedle = q.startsWith('#') ? q.slice(1) : q;
       servers
         .filter(
           (s) =>
             !q ||
             s.name.toLowerCase().includes(q) ||
             s.country.toLowerCase().includes(q) ||
-            s.address.toLowerCase().includes(q)
+            s.address.toLowerCase().includes(q) ||
+            (s.tags || []).some((t) => t.toLowerCase().includes(tagNeedle))
         )
         .slice(0, q ? 8 : 3)
         .forEach((s) => {
@@ -273,13 +286,18 @@ export function QuickSearchView({
     if (item.icon === 'admin') return <UserCheck className="h-4 w-4 text-[var(--accent)]" />;
     switch (item.navTarget) {
       case 'dashboard': return <Activity className="h-4 w-4 text-[var(--ink-2)]" />;
+      case 'plans': return <Gift className="h-4 w-4 text-[var(--accent)]" />;
+      case 'analytics': return <BarChart3 className="h-4 w-4 text-[var(--accent)]" />;
+      case 'notifications': return <Bell className="h-4 w-4 text-[var(--accent)]" />;
+      case 'automation': return <Zap className="h-4 w-4 text-[var(--accent)]" />;
+      case 'branding': return <Palette className="h-4 w-4 text-[var(--accent)]" />;
       case 'config': return <FileCode2 className="h-4 w-4 text-[var(--ink-2)]" />;
       case 'backups': return <HardDriveDownload className="h-4 w-4 text-[var(--ink-2)]" />;
       case 'logs': return <ScrollText className="h-4 w-4 text-[var(--ink-2)]" />;
       case 'audit': return <ShieldCheck className="h-4 w-4 text-[var(--ink-2)]" />;
       case 'vps': return <Terminal className="h-4 w-4 text-[var(--ink-2)]" />;
       case 'settings': return <Settings className="h-4 w-4 text-[var(--ink-2)]" />;
-      default: return <Server className="h-4 w-4 text-[var(--ink-2)]" />;
+      default: return <ExternalLink className="h-4 w-4 text-[var(--ink-2)]" />;
     }
   };
 

@@ -11,12 +11,14 @@ import {
   Search,
   Smartphone,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { api, type UserWithMeta } from '../api';
 import type {
   AccessSquad,
   ProtocolType,
   ServicePlan,
+  SubProfile,
   TrafficResetStrategy,
   UserConfigPayload,
   UserStatus,
@@ -44,6 +46,7 @@ interface UsersViewProps {
   onOpenSearch?: () => void;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
+  welcomeMessageTemplate?: string;
 }
 
 const STATUS_TABS: Array<{ id: 'all' | 'expiring' | UserStatus; label: string }> = [
@@ -107,6 +110,7 @@ export function UsersView({
   onOpenSearch,
   onRefresh,
   onNotify,
+  welcomeMessageTemplate,
 }: UsersViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'expiring' | UserStatus>('all');
@@ -156,11 +160,67 @@ export function UsersView({
   const [resetDevicesTarget, setResetDevicesTarget] = useState<UserWithMeta | null>(null);
   const [resettingDevices, setResettingDevices] = useState(false);
   const [servicePlans, setServicePlans] = useState<ServicePlan[]>([]);
+  const [subProfiles, setSubProfiles] = useState<SubProfile[]>([]);
+  const [bulkImportOpen, setBulkImportOpen] = useState(false);
+  const [bulkImportText, setBulkImportText] = useState('');
+  const [bulkImportLimitGb, setBulkImportLimitGb] = useState('100');
+  const [bulkImportDays, setBulkImportDays] = useState('30');
+  const [bulkImporting, setBulkImporting] = useState(false);
+  const [bulkImportResult, setBulkImportResult] = useState<{
+    created: Array<{ name: string; subscriptionUrl: string }>;
+    errors: Array<{ line: number; input: string; error: string }>;
+  } | null>(null);
+
+  const handleBulkImportSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!bulkImportText.trim()) {
+      onNotify('Вставьте хотя бы одну строку для импорта.', 'error');
+      return;
+    }
+    setBulkImporting(true);
+    try {
+      const res = await api.importUsersBulk({
+        rawText: bulkImportText,
+        defaultTrafficLimitGb: bulkImportLimitGb.trim() ? Number(bulkImportLimitGb) : null,
+        defaultDurationDays: bulkImportDays.trim() ? Number(bulkImportDays) : null,
+        protocol: allowedProtocols[0] || 'vless-reality',
+      });
+      setBulkImportResult(res);
+      await onRefresh();
+      onNotify(`Импортировано клиентов: ${res.created.length}${res.errors.length ? ` (ошибок: ${res.errors.length})` : ''}.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Ошибка массового импорта.', 'error');
+    } finally {
+      setBulkImporting(false);
+    }
+  };
+
+  const copyWelcomeMessage = async (u: UserWithMeta) => {
+    const subUrl = u.subscription?.subscriptionUrl || '';
+    const happUrl = subUrl ? `happ://add/${subUrl}` : '';
+    const template =
+      welcomeMessageTemplate ||
+      'Привет, {name}!\n\nТвой VPN-доступ готов:\n• Лимит трафика: {limit}\n• Срок: {expires}\n\nСсылка подписки:\n{sub_url}\n\nОткрыть в Happ:\n{happ_url}';
+    const text = template
+      .replaceAll('{name}', u.name)
+      .replaceAll('{limit}', u.trafficLimitGb ? `${u.trafficLimitGb} ГБ` : 'безлимит')
+      .replaceAll('{expires}', u.expiresAt || 'бессрочно')
+      .replaceAll('{sub_url}', subUrl)
+      .replaceAll('{happ_url}', happUrl);
+    await copyText('welcome-msg', text);
+    onNotify('Приветственное сообщение скопировано.');
+  };
 
   useEffect(() => {
     api
       .listPlans()
       .then((res) => setServicePlans(res.plans || []))
+      .catch(() => {
+        // non-blocking
+      });
+    api
+      .listSubProfiles()
+      .then((res) => setSubProfiles(res.profiles || []))
       .catch(() => {
         // non-blocking
       });
@@ -1506,7 +1566,43 @@ export function UsersView({
               <QrCode className="h-4 w-4" />
               QR и протоколы
             </button>
+            {detailUser.subscription?.subscriptionUrl && (
+              <button
+                type="button"
+                onClick={() => void copyWelcomeMessage(detailUser)}
+                className="liquid-btn ghost"
+                title="Скопировать готовое сообщение клиенту по шаблону"
+              >
+                <MessageSquare className="h-4 w-4" />
+                {copiedKey === 'welcome-msg' ? 'Скопировано' : 'Сообщение'}
+              </button>
+            )}
           </div>
+          {detailUser.subscription?.subscriptionUrl && subProfiles.length > 0 && (
+            <div className="mt-3 pt-3 border-t border-[var(--hairline)] space-y-1.5">
+              <div className="liquid-dim text-[11px] font-semibold uppercase tracking-wide">
+                Ссылки по профилям
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {subProfiles.map((p) => {
+                  const baseSubUrl = detailUser.subscription!.subscriptionUrl;
+                  const urlWithProfile = `${baseSubUrl}${baseSubUrl.includes('?') ? '&' : '?'}profile=${encodeURIComponent(p.id)}`;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => copyText(`prof-${p.id}`, urlWithProfile)}
+                      className="liquid-chip cursor-pointer"
+                      title={`Скопировать подписку для профиля «${p.name}»`}
+                    >
+                      <Copy className="mr-1 inline h-3 w-3" />
+                      {copiedKey === `prof-${p.id}` ? 'Скопировано' : p.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="glass p-[18px] space-y-3">
@@ -1619,6 +1715,18 @@ export function UsersView({
               <Search className="h-4 w-4" />
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => {
+              setBulkImportResult(null);
+              setBulkImportOpen(true);
+            }}
+            className="liquid-btn ghost sm"
+            title="Массовый импорт клиентов списком/CSV"
+          >
+            <Upload className="h-4 w-4" />
+            Импорт
+          </button>
           <button
             type="button"
             onClick={handleExportCsv}
@@ -1848,6 +1956,101 @@ export function UsersView({
       {renderFormSheet()}
       {renderBatchResultsSheet()}
       {renderConfigSheet()}
+
+      <Sheet
+        open={bulkImportOpen}
+        onClose={() => !bulkImporting && setBulkImportOpen(false)}
+        busy={bulkImporting}
+        title="Массовый импорт клиентов"
+        description="По одному клиенту на строку: Имя, ГБ, Дней, Заметка (поля после имени опциональны)."
+      >
+        <form onSubmit={handleBulkImportSubmit} className="space-y-3">
+          <div className="grid grid-cols-2 gap-2">
+            <label className="liquid-field">
+              <span>Лимит по умолчанию (ГБ)</span>
+              <input
+                type="number"
+                min={1}
+                value={bulkImportLimitGb}
+                onChange={(e) => setBulkImportLimitGb(e.target.value)}
+                placeholder="100"
+                className="liquid-input"
+              />
+            </label>
+            <label className="liquid-field">
+              <span>Срок по умолчанию (дней)</span>
+              <input
+                type="number"
+                min={1}
+                value={bulkImportDays}
+                onChange={(e) => setBulkImportDays(e.target.value)}
+                placeholder="30"
+                className="liquid-input"
+              />
+            </label>
+          </div>
+          <label className="liquid-field">
+            <span>Список клиентов (до 100 строк)</span>
+            <textarea
+              rows={6}
+              value={bulkImportText}
+              onChange={(e) => setBulkImportText(e.target.value)}
+              placeholder={'ivan, 100, 30, Telegram @ivan\nalina, 200, 90, Про-тариф\nartem'}
+              className="liquid-input font-mono text-[12px]"
+            />
+          </label>
+          {bulkImportResult && (
+            <div className="glass small p-3 space-y-2 text-[12px]">
+              <div className="font-semibold">
+                Создано: {bulkImportResult.created.length} · Ошибок: {bulkImportResult.errors.length}
+              </div>
+              {bulkImportResult.created.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const txt = bulkImportResult.created
+                      .map((c) => `${c.name}: ${c.subscriptionUrl}`)
+                      .join('\n');
+                    const blob = new Blob([txt], { type: 'text/plain;charset=utf-8' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `imported-clients-${new Date().toISOString().slice(0, 10)}.txt`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  }}
+                  className="liquid-chip on cursor-pointer"
+                >
+                  <Download className="mr-1 inline h-3.5 w-3.5" />
+                  Скачать ссылки (.txt)
+                </button>
+              )}
+              {bulkImportResult.errors.length > 0 && (
+                <div className="max-h-24 overflow-auto text-rose-300 space-y-0.5">
+                  {bulkImportResult.errors.map((errItem) => (
+                    <div key={`${errItem.line}-${errItem.input}`}>
+                      Строка {errItem.line}: {errItem.error}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          <div className="flex gap-2 pt-1">
+            <button
+              type="button"
+              disabled={bulkImporting}
+              onClick={() => setBulkImportOpen(false)}
+              className="liquid-btn ghost block"
+            >
+              Закрыть
+            </button>
+            <button type="submit" disabled={bulkImporting} className="liquid-btn block">
+              {bulkImporting ? 'Импортируем…' : 'Импортировать'}
+            </button>
+          </div>
+        </form>
+      </Sheet>
 
       <ConfirmModal
         open={Boolean(deleteTarget)}

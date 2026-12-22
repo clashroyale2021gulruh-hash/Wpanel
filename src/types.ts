@@ -149,6 +149,7 @@ export interface VpnServer {
   externalProtocol?: ProtocolType | null;
   externalCipher?: string | null;
   sourceSubId?: string | null;
+  tags?: string[];
   // Shadowsocks (SIP002 / SIP022)
   ssEnabled: boolean;
   ssPort: number;
@@ -331,6 +332,110 @@ export interface PanelSettings {
   warp?: WarpSettings;
   // Auto-filter dead/unreachable nodes out of Happ/Clash/sing-box subscriptions
   hideUnreachableInSub?: boolean;
+  // v1.5 Mega: custom branding, maintenance mode, automation & message template
+  branding?: PortalBranding;
+  maintenanceMode?: boolean;
+  maintenanceMessage?: string;
+  automation?: AutomationSettings;
+  welcomeMessageTemplate?: string;
+}
+
+export type AccentPreset = 'mint' | 'cyan' | 'violet' | 'amber' | 'rose';
+
+export interface PortalBranding {
+  accentPreset: AccentPreset;
+  logoGlyph: string;
+  footerText: string;
+  showStatusLink: boolean;
+}
+
+export type WebhookEventType =
+  | 'user.created'
+  | 'user.expired'
+  | 'user.over_limit'
+  | 'invite.redeemed'
+  | 'server.down'
+  | 'server.recovered'
+  | 'backup.created'
+  | 'admin.login'
+  | 'panel.digest'
+  | 'panel.test';
+
+export type WebhookKind = 'telegram' | 'discord' | 'generic';
+
+export interface WebhookRule {
+  id: string;
+  name: string;
+  kind: WebhookKind;
+  urlPreview: string;
+  telegramChatId?: string;
+  hasSecret: boolean;
+  events: WebhookEventType[];
+  enabled: boolean;
+  lastStatus: number | null;
+  lastSentAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WebhookDelivery {
+  id: string;
+  ruleId: string;
+  ruleName: string;
+  event: WebhookEventType;
+  ok: boolean;
+  statusCode: number | null;
+  error: string | null;
+  summary: string;
+  createdAt: string;
+}
+
+export interface Announcement {
+  id: string;
+  title: string;
+  message: string;
+  target: 'all' | 'active' | 'expiring_7d';
+  linkUrl: string;
+  pinned: boolean;
+  enabled: boolean;
+  expiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SubProfile {
+  id: string;
+  name: string;
+  description: string;
+  protocols: ProtocolType[];
+  countries: string[];
+  includeTags: string[];
+  maxLatencyMs: number | null;
+  sortByPing: boolean;
+  hideUnreachable: boolean;
+  maxNodes: number | null;
+  remarkTemplate: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AutomationSettings {
+  expiringWarningDays: number;
+  trafficAlertPercent: number;
+  autoDisableUnreachableNodes: boolean;
+  lastRunAt: string | null;
+}
+
+export interface AutomationRunResult {
+  ranAt: string;
+  disabledUsers: number;
+  resetUsers: number;
+  expiringSoonCount: number;
+  highTrafficUsersCount: number;
+  unreachableServersCount: number;
+  autoDisabledServersCount: number;
+  webhooksQueued: number;
 }
 
 export interface ExternalSubscriptionSource {
@@ -728,4 +833,7 @@ export type NavSection =
   | 'audit'
   | 'vps'
   | 'plans'
-  | 'analytics';
+  | 'analytics'
+  | 'notifications'
+  | 'automation'
+  | 'branding';

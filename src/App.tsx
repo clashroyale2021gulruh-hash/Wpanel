@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, ApiError, setMemorySessionToken, type UserWithMeta } from './api';
 import type {
+  AccentPreset,
   AccessSquad,
   AdminAccount,
   AuthStatus,
@@ -13,6 +14,14 @@ import type {
   VpnServer,
   XrayConfigPreview,
 } from './types';
+
+const ACCENT_UI_THEMES: Record<AccentPreset, { accent: string; ink: string; orbDark: string; orbLight: string }> = {
+  mint: { accent: '#5ee6c1', ink: '#04221a', orbDark: 'rgba(94, 230, 193, 0.15)', orbLight: 'rgba(94, 230, 193, 0.28)' },
+  cyan: { accent: '#38bdf8', ink: '#041c2b', orbDark: 'rgba(56, 189, 248, 0.16)', orbLight: 'rgba(56, 189, 248, 0.24)' },
+  violet: { accent: '#a78bfa', ink: '#180e33', orbDark: 'rgba(167, 139, 250, 0.16)', orbLight: 'rgba(167, 139, 250, 0.24)' },
+  amber: { accent: '#fbbf24', ink: '#291b02', orbDark: 'rgba(251, 191, 36, 0.14)', orbLight: 'rgba(251, 191, 36, 0.24)' },
+  rose: { accent: '#fb7185', ink: '#2b0710', orbDark: 'rgba(251, 113, 133, 0.15)', orbLight: 'rgba(251, 113, 133, 0.24)' },
+};
 import { AuthScreen } from './components/AuthScreen';
 import { Sidebar } from './components/Sidebar';
 import { DashboardView } from './components/DashboardView';
@@ -30,6 +39,10 @@ import { SystemHubView } from './components/SystemHubView';
 import { QuickSearchView } from './components/QuickSearchView';
 import { PlansInvitesView } from './components/PlansInvitesView';
 import { AnalyticsView } from './components/AnalyticsView';
+import { NotificationsView } from './components/NotificationsView';
+import { AutomationView } from './components/AutomationView';
+import { BrandingView } from './components/BrandingView';
+import { Sheet } from './components/ui';
 
 type NoticeItem = { id: number; msg: string; type: 'success' | 'error' };
 
@@ -38,6 +51,7 @@ export default function App() {
   const [active, setActive] = useState<NavSection>('dashboard');
   const [systemSubView, setSystemSubView] = useState<boolean>(false);
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState<boolean>(false);
   const [pendingUserId, setPendingUserId] = useState<string | null>(null);
   const [pendingUserFilter, setPendingUserFilter] = useState<'all' | 'expiring' | UserStatus | undefined>(undefined);
   const [pendingServerId, setPendingServerId] = useState<string | null>(null);
@@ -66,6 +80,8 @@ export default function App() {
   const [applying, setApplying] = useState(false);
   const [notices, setNotices] = useState<NoticeItem[]>([]);
 
+  const [accentPreview, setAccentPreview] = useState<AccentPreset | null>(null);
+
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', darkMode ? 'dark' : 'light');
     const metaTheme = document.querySelector('meta[name="theme-color"]');
@@ -78,6 +94,15 @@ export default function App() {
       // ignore storage errors
     }
   }, [darkMode]);
+
+  useEffect(() => {
+    const preset: AccentPreset = accentPreview || settings?.branding?.accentPreset || 'mint';
+    const pal = ACCENT_UI_THEMES[preset] || ACCENT_UI_THEMES.mint;
+    const root = document.documentElement.style;
+    root.setProperty('--accent', pal.accent);
+    root.setProperty('--accent-ink', pal.ink);
+    root.setProperty('--orb', darkMode ? pal.orbDark : pal.orbLight);
+  }, [accentPreview, settings?.branding?.accentPreset, darkMode]);
 
   const expiringSoonCount = useMemo(() => {
     const now = Date.now();
@@ -100,7 +125,7 @@ export default function App() {
     setSearchOpen(false);
     if (section === 'settings') {
       setSystemSubView(false);
-    } else if (['backups', 'config', 'logs', 'audit', 'vps', 'plans', 'analytics'].includes(section)) {
+    } else if (['backups', 'config', 'logs', 'audit', 'vps', 'plans', 'analytics', 'notifications', 'automation', 'branding'].includes(section)) {
       setSystemSubView(true);
     } else {
       setSystemSubView(false);
@@ -240,12 +265,40 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setShortcutsOpen(false);
         setSearchOpen((prev) => !prev);
+        return;
+      }
+      if (e.key === 'Escape' && shortcutsOpen) {
+        setShortcutsOpen(false);
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const key = e.key.toLowerCase();
+      if (e.key === '?' || (e.shiftKey && e.key === '/')) {
+        e.preventDefault();
+        setShortcutsOpen((prev) => !prev);
+      } else if (key === '1' || key === 'g') {
+        navigate('dashboard');
+      } else if (key === '2' || key === 'u') {
+        navigate('users');
+      } else if (key === '3' || key === 's') {
+        navigate('servers');
+      } else if (key === '4') {
+        navigate('admins');
+      } else if (key === '5') {
+        navigate('settings');
+      } else if (key === 'a') {
+        openSystemDetail('analytics');
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [auth?.authenticated, auth?.mustChangePassword]);
+  }, [auth?.authenticated, auth?.mustChangePassword, navigate, openSystemDetail, shortcutsOpen]);
 
   const handleLogout = async () => {
     try {
@@ -374,7 +427,7 @@ export default function App() {
   const role = auth.role || 'admin';
   const pendingChanges = Boolean(configPreview?.pendingChanges);
   const allowedProtocols: ProtocolType[] = auth.limits?.allowedProtocols || ['vless-reality'];
-  const isWide = !searchOpen && ['config', 'logs', 'vps', 'analytics'].includes(active);
+  const isWide = !searchOpen && ['config', 'logs', 'vps', 'analytics', 'automation'].includes(active);
 
   return (
     <>
@@ -417,7 +470,7 @@ export default function App() {
                 adminUsername={auth.adminUsername}
                 onSyncStats={handleSyncStats}
                 onNavigate={(sec) => {
-                  if (['backups', 'config', 'logs', 'audit', 'vps', 'plans', 'analytics'].includes(sec)) {
+                  if (['backups', 'config', 'logs', 'audit', 'vps', 'plans', 'analytics', 'notifications', 'automation', 'branding'].includes(sec)) {
                     openSystemDetail(sec);
                   } else {
                     navigate(sec);
@@ -427,6 +480,23 @@ export default function App() {
                 onOpenUser={openUserDetail}
                 onOpenServer={openServerDetail}
                 onOpenExpiringUsers={openExpiringUsers}
+                onQuickRenewUser={async (userId) => {
+                  try {
+                    const res = await api.bulkUsers({
+                      userIds: [userId],
+                      action: 'extend_expiry',
+                      days: 30,
+                    });
+                    if (res.updatedCount > 0) {
+                      notify('Срок подписки продлён на 30 дней.');
+                      await refreshCore();
+                    } else {
+                      notify('Не удалось продлить подписку.', 'error');
+                    }
+                  } catch (err) {
+                    notify(err instanceof Error ? err.message : 'Ошибка продления.', 'error');
+                  }
+                }}
               />
             )}
 
@@ -443,6 +513,7 @@ export default function App() {
                 onOpenSearch={() => setSearchOpen(true)}
                 onRefresh={() => refreshCore()}
                 onNotify={notify}
+                welcomeMessageTemplate={settings?.welcomeMessageTemplate}
               />
             )}
 
@@ -551,7 +622,9 @@ export default function App() {
               <LogsView isOwner={role === 'owner'} onNotify={notify} onBack={backToSystemHub} />
             )}
 
-            {active === 'audit' && <AuditLogView onNotify={notify} onBack={backToSystemHub} />}
+            {active === 'audit' && (
+              <AuditLogView isOwner={role === 'owner'} onNotify={notify} onBack={backToSystemHub} />
+            )}
 
             {active === 'vps' && role === 'owner' && (
               <VpsDeployView onNotify={notify} onBack={backToSystemHub} />
@@ -563,6 +636,8 @@ export default function App() {
                 allowedProtocols={allowedProtocols}
                 canManagePlans={role === 'owner' || Boolean(auth.permissions?.canManageSquads)}
                 canManageInvites={role === 'owner' || Boolean(auth.permissions?.canManageSubscriptions)}
+                welcomeMessageTemplate={settings?.welcomeMessageTemplate}
+                onRefreshCore={() => refreshCore()}
                 onNotify={notify}
                 onBack={backToSystemHub}
               />
@@ -571,10 +646,70 @@ export default function App() {
             {active === 'analytics' && (
               <AnalyticsView onNotify={notify} onBack={backToSystemHub} />
             )}
+
+            {active === 'notifications' && (
+              <NotificationsView
+                isOwner={role === 'owner'}
+                onNotify={notify}
+                onBack={backToSystemHub}
+              />
+            )}
+
+            {active === 'automation' && (
+              <AutomationView
+                settings={settings}
+                isOwner={role === 'owner'}
+                onSaveSettings={handleSaveSettings}
+                onNotify={notify}
+                onBack={backToSystemHub}
+              />
+            )}
+
+            {active === 'branding' && role === 'owner' && (
+              <BrandingView
+                settings={settings}
+                onSaveSettings={async (payload) => {
+                  await handleSaveSettings(payload);
+                  setAccentPreview(null);
+                }}
+                onPreviewAccent={setAccentPreview}
+                onNotify={notify}
+                onBack={backToSystemHub}
+              />
+            )}
         </>
       </main>
 
       <Sidebar active={active} onSelect={navigate} />
+
+      <Sheet
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
+        center
+        title="Горячие клавиши"
+        description="Быстрое управление панелью с клавиатуры."
+      >
+        <div className="glass small divide-y divide-[var(--hairline)] overflow-hidden text-[13px]">
+          {[
+            ['Ctrl / ⌘ + K', 'Быстрый поиск по людям, серверам и админам'],
+            ['1 или G', 'Обзор'],
+            ['2 или U', 'Люди (пользователи)'],
+            ['3 или S', 'Серверы'],
+            ['4', 'Доступ и подписки'],
+            ['5', 'Система'],
+            ['A', 'Аналитика и графики'],
+            ['?', 'Открыть или закрыть эту подсказку'],
+            ['Esc', 'Закрыть окно'],
+          ].map(([combo, label]) => (
+            <div key={combo} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+              <span className="liquid-muted">{label}</span>
+              <kbd className="rounded-lg border border-[var(--edge-soft)] bg-[var(--field-bg)] px-2 py-0.5 font-mono text-[11px] font-semibold">
+                {combo}
+              </kbd>
+            </div>
+          ))}
+        </div>
+      </Sheet>
     </>
   );
 }

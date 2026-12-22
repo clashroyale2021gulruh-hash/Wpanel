@@ -1,3 +1,6 @@
+import type { AccentPreset } from '../src/types.ts';
+import { ACCENT_PALETTES } from './v15Mega.ts';
+
 export function escapeHtml(raw: string): string {
   return String(raw)
     .replace(/&/g, '&amp;')
@@ -24,6 +27,12 @@ export interface RedeemPageData {
   error?: string | null;
   planSummary?: RedeemPagePlanSummary | null;
   supportUrl?: string | null;
+  accentPreset?: AccentPreset;
+  logoGlyph?: string;
+  footerText?: string;
+  showStatusLink?: boolean;
+  maintenanceMode?: boolean;
+  maintenanceMessage?: string;
 }
 
 function safeHref(url: string | null | undefined): string {
@@ -33,8 +42,13 @@ function safeHref(url: string | null | undefined): string {
 
 export function renderRedeemPage(data: RedeemPageData): string {
   const title = data.brandTitle?.trim() || 'Xray Reality VPN';
+  const palette = ACCENT_PALETTES[data.accentPreset || 'mint'] || ACCENT_PALETTES.mint;
   const safeCode = escapeHtml(data.code);
   const safeTitle = escapeHtml(title);
+  const safeLogo = escapeHtml((data.logoGlyph || 'V').trim().slice(0, 4) || 'V');
+  const safeFooter = escapeHtml(
+    data.footerText?.trim() || 'Сохраните ссылку подписки — повторно код может не понадобиться.'
+  );
   const plan = data.planSummary;
 
   const limitText = plan
@@ -62,8 +76,8 @@ export function renderRedeemPage(data: RedeemPageData): string {
   <title>${safeTitle} — Активация кода</title>
   <style>
     :root {
-      --accent: #5EE6C1;
-      --accent-ink: #04221A;
+      --accent: ${palette.accent};
+      --accent-ink: ${palette.ink};
       --ink: #EEF2F6;
       --ink-2: rgba(238, 242, 246, .64);
       --ink-3: rgba(238, 242, 246, .38);
@@ -72,7 +86,7 @@ export function renderRedeemPage(data: RedeemPageData): string {
       --glass-strong: rgba(255, 255, 255, .14);
       --edge: rgba(255, 255, 255, .18);
       --shine: rgba(255, 255, 255, .28);
-      --orb: rgba(94, 230, 193, .22);
+      --orb: ${palette.orb};
       --shadow: 0 20px 50px rgba(0, 0, 0, .45);
       --danger: #ff7b7b;
     }
@@ -195,7 +209,7 @@ export function renderRedeemPage(data: RedeemPageData): string {
     <div class="glass">
       <div class="head">
         <div class="brand">
-          <div class="logo">V</div>
+          <div class="logo">${safeLogo}</div>
           <div>
             <h1>${safeTitle}</h1>
             <div class="sub">Активация доступа по коду</div>
@@ -203,6 +217,12 @@ export function renderRedeemPage(data: RedeemPageData): string {
         </div>
         <button type="button" class="chip" id="theme-btn" onclick="toggleTheme()">Светлая</button>
       </div>
+
+      ${
+        data.maintenanceMode
+          ? `<div class="err" style="border-color:rgba(251,191,36,.45);background:rgba(251,191,36,.12);color:#fbbf24"><strong>Ведутся технические работы</strong><div style="margin-top:3px;color:var(--ink-2)">${escapeHtml(data.maintenanceMessage || 'Скоро всё вернётся в штатный режим.')}</div></div>`
+          : ''
+      }
 
       <div class="code-box">${safeCode}</div>
 
@@ -250,7 +270,7 @@ export function renderRedeemPage(data: RedeemPageData): string {
     </div>
 
     <div class="foot">
-      ${data.supportUrl ? `Нужна помощь? <a href="${safeHref(data.supportUrl)}" target="_blank" rel="noopener noreferrer">Поддержка</a>` : 'Сохраните ссылку подписки — повторно код может не понадобиться.'}
+      ${safeFooter}${data.supportUrl ? ` · <a href="${safeHref(data.supportUrl)}" target="_blank" rel="noopener noreferrer">Поддержка</a>` : ''}${data.showStatusLink !== false ? ` · <a href="/status" target="_blank" rel="noopener noreferrer">Статус сети</a>` : ''}
     </div>
   </div>
 

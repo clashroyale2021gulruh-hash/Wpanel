@@ -1,7 +1,8 @@
 // server.ts
 import "dotenv/config";
-import crypto7 from "node:crypto";
+import crypto8 from "node:crypto";
 import fs6 from "node:fs";
+import http from "node:http";
 import os5 from "node:os";
 import path5 from "node:path";
 import express from "express";
@@ -177,7 +178,7 @@ function buildVlessLink(user, settings) {
   return `vless://${user.uuid}@${host}:${settings.port}?${params.toString()}#${fragment}`;
 }
 function buildVmessLink(params) {
-  const net3 = params.network === "tcp" ? "tcp" : "ws";
+  const net4 = params.network === "tcp" ? "tcp" : "ws";
   const payload = {
     v: "2",
     ps: params.tag.trim() || "vmess",
@@ -186,10 +187,10 @@ function buildVmessLink(params) {
     id: params.uuid,
     aid: "0",
     scy: params.security || "auto",
-    net: net3,
+    net: net4,
     type: "none",
     host: params.host?.trim() || params.sni?.trim() || "",
-    path: net3 === "ws" ? params.path?.trim() || "/vmess" : "",
+    path: net4 === "ws" ? params.path?.trim() || "/vmess" : "",
     tls: params.tls ? "tls" : "",
     sni: params.tls ? params.sni?.trim() || params.host?.trim() || "" : ""
   };
@@ -1978,7 +1979,7 @@ async function probeRemoteAgent(endpointUrl, bearerToken, timeoutMs = 3500) {
 // server/store.ts
 var IS_SERVERLESS = process.env.NETLIFY === "true" || process.env.SERVERLESS === "true" || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
 function resolveDataDir(env = process.env) {
-  const custom = env.DATA_DIR?.trim();
+  const custom = env.PANEL_DATA_DIR?.trim() || env.DATA_DIR?.trim();
   if (custom) return path2.resolve(custom);
   const serverless = env.NETLIFY === "true" || env.SERVERLESS === "true" || Boolean(env.AWS_LAMBDA_FUNCTION_NAME);
   if (serverless) {
@@ -2000,6 +2001,7 @@ var sessions = [];
 var dbState = null;
 var lastDbMtimeMs = 0;
 var lastDbSize = 0;
+var persistHook = null;
 function ensureDirs() {
   fs3.mkdirSync(DATA_DIR, { recursive: true });
   fs3.mkdirSync(path2.dirname(XRAY_CONFIG_PATH), { recursive: true });
@@ -2219,7 +2221,28 @@ function createInitialState() {
     squads: [],
     plans: [],
     invites: [],
-    settings,
+    webhooks: [],
+    webhookDeliveries: [],
+    announcements: [],
+    subProfiles: [],
+    settings: {
+      ...settings,
+      branding: {
+        accentPreset: "mint",
+        logoGlyph: "V",
+        footerText: "",
+        showStatusLink: true
+      },
+      maintenanceMode: false,
+      maintenanceMessage: "",
+      automation: {
+        expiringWarningDays: 7,
+        trafficAlertPercent: 85,
+        autoDisableUnreachableNodes: false,
+        lastRunAt: null
+      },
+      welcomeMessageTemplate: "\u041F\u0440\u0438\u0432\u0435\u0442, {name}! \u0422\u0432\u043E\u0439 VPN \u0433\u043E\u0442\u043E\u0432.\n\u0422\u0430\u0440\u0438\u0444: {limit} \xB7 \u0434\u043E {expires}\n\u041F\u043E\u0434\u043F\u0438\u0441\u043A\u0430: {sub_url}\n\u041E\u0442\u043A\u0440\u044B\u0442\u044C \u0432 Happ: {happ_url}"
+    },
     users: [],
     userServerTraffic: {},
     subscriptions: [],
@@ -2507,6 +2530,52 @@ function migrateLegacyDb(state) {
     state.invites = [];
     dirty = true;
   }
+  if (!Array.isArray(state.webhooks)) {
+    state.webhooks = [];
+    dirty = true;
+  }
+  if (!Array.isArray(state.webhookDeliveries)) {
+    state.webhookDeliveries = [];
+    dirty = true;
+  }
+  if (!Array.isArray(state.announcements)) {
+    state.announcements = [];
+    dirty = true;
+  }
+  if (!Array.isArray(state.subProfiles)) {
+    state.subProfiles = [];
+    dirty = true;
+  }
+  if (!state.settings.branding) {
+    state.settings.branding = {
+      accentPreset: "mint",
+      logoGlyph: "V",
+      footerText: "",
+      showStatusLink: true
+    };
+    dirty = true;
+  }
+  if (state.settings.maintenanceMode === void 0) {
+    state.settings.maintenanceMode = false;
+    dirty = true;
+  }
+  if (state.settings.maintenanceMessage === void 0) {
+    state.settings.maintenanceMessage = "";
+    dirty = true;
+  }
+  if (!state.settings.automation) {
+    state.settings.automation = {
+      expiringWarningDays: 7,
+      trafficAlertPercent: 85,
+      autoDisableUnreachableNodes: false,
+      lastRunAt: null
+    };
+    dirty = true;
+  }
+  if (state.settings.welcomeMessageTemplate === void 0) {
+    state.settings.welcomeMessageTemplate = "\u041F\u0440\u0438\u0432\u0435\u0442, {name}! \u0422\u0432\u043E\u0439 VPN \u0433\u043E\u0442\u043E\u0432.\n\u0422\u0430\u0440\u0438\u0444: {limit} \xB7 \u0434\u043E {expires}\n\u041F\u043E\u0434\u043F\u0438\u0441\u043A\u0430: {sub_url}\n\u041E\u0442\u043A\u0440\u044B\u0442\u044C \u0432 Happ: {happ_url}";
+    dirty = true;
+  }
   const primaryServer = state.servers.find((s) => s.isPrimary) || state.servers[0];
   for (const user of state.users) {
     if (!user.ownerAdminId) {
@@ -2606,8 +2675,8 @@ function migrateLegacyDb(state) {
     state.fullBackups = [];
     dirty = true;
   }
-  if (state.schemaVersion !== 5) {
-    state.schemaVersion = 5;
+  if (state.schemaVersion !== 6) {
+    state.schemaVersion = 6;
     dirty = true;
   }
   return dirty;
@@ -2667,6 +2736,12 @@ function saveDb() {
   if (!dbState) return;
   atomicWriteJson(DB_FILE, dbState);
   recordDbFileStat();
+  if (persistHook) {
+    try {
+      persistHook("panel-db.json", JSON.stringify(dbState, null, 2));
+    } catch {
+    }
+  }
 }
 function replaceDbStateForRestore(restored, preserve) {
   const cloned = JSON.parse(JSON.stringify(restored));
@@ -2708,6 +2783,12 @@ function loadSessions() {
 }
 function saveSessions() {
   atomicWriteJson(SESSIONS_FILE, sessions);
+  if (persistHook) {
+    try {
+      persistHook("sessions.json", JSON.stringify(sessions, null, 2));
+    } catch {
+    }
+  }
 }
 function hashPassword(password, saltHex) {
   const salt = saltHex || crypto3.randomBytes(16).toString("hex");
@@ -2883,6 +2964,7 @@ function toSafeServer(srv, baseUrl = "") {
     externalProtocol: srv.externalProtocol ?? null,
     externalCipher: srv.externalCipher ?? null,
     sourceSubId: srv.sourceSubId ?? null,
+    tags: Array.isArray(srv.tags) ? srv.tags : [],
     ssEnabled: Boolean(srv.ssEnabled),
     ssPort: srv.ssPort || 8388,
     ssCipher: srv.ssCipher || "2022-blake3-aes-256-gcm",
@@ -3097,6 +3179,23 @@ function toSafeSubSource(src) {
     lastSyncedAt: src.lastSyncedAt ?? null,
     createdAt: src.createdAt,
     updatedAt: src.updatedAt
+  };
+}
+function toSafeWebhook(rule) {
+  return {
+    id: rule.id,
+    name: rule.name,
+    kind: rule.kind,
+    urlPreview: rule.urlPreview,
+    telegramChatId: rule.telegramChatId || "",
+    hasSecret: Boolean(rule.secretEncrypted),
+    events: Array.isArray(rule.events) ? rule.events : [],
+    enabled: Boolean(rule.enabled),
+    lastStatus: rule.lastStatus ?? null,
+    lastSentAt: rule.lastSentAt ?? null,
+    lastError: rule.lastError ?? null,
+    createdAt: rule.createdAt,
+    updatedAt: rule.updatedAt
   };
 }
 function addAudit(entry) {
@@ -4630,7 +4729,7 @@ function buildClashYaml(user, servers, remarkTemplate) {
     proxyEntries.push(vlessLines.join("\n"));
     if (srv.vmessEnabled && (srv.vmessPort || 0) > 0) {
       const vmessName = buildServerTag(user, srv, "VMess", remarkTemplate);
-      const net3 = srv.vmessNetwork === "tcp" ? "tcp" : "ws";
+      const net4 = srv.vmessNetwork === "tcp" ? "tcp" : "ws";
       proxyNames.push(vmessName);
       const vmLines = [
         `  - name: ${yamlStr(vmessName)}`,
@@ -4642,12 +4741,12 @@ function buildClashYaml(user, servers, remarkTemplate) {
         `    cipher: ${yamlStr(srv.vmessSecurity || "auto")}`,
         `    udp: true`,
         `    tls: ${srv.vmessTls ? "true" : "false"}`,
-        `    network: ${yamlStr(net3)}`
+        `    network: ${yamlStr(net4)}`
       ];
       if (srv.vmessTls && (srv.vmessHost || srv.sni)) {
         vmLines.push(`    servername: ${yamlStr(srv.vmessHost || srv.sni)}`);
       }
-      if (net3 === "ws") {
+      if (net4 === "ws") {
         vmLines.push(`    ws-opts:`);
         vmLines.push(`      path: ${yamlStr(srv.vmessPath || "/vmess")}`);
         if (srv.vmessHost || srv.sni) {
@@ -4778,7 +4877,7 @@ function buildSingboxJson(user, servers, remarkTemplate) {
     outbounds.push(vlessOut);
     if (srv.vmessEnabled && (srv.vmessPort || 0) > 0) {
       const vmessTag = buildServerTag(user, srv, "VMess", remarkTemplate);
-      const net3 = srv.vmessNetwork === "tcp" ? "tcp" : "ws";
+      const net4 = srv.vmessNetwork === "tcp" ? "tcp" : "ws";
       tags.push(vmessTag);
       const vmOut = {
         type: "vmess",
@@ -4795,7 +4894,7 @@ function buildSingboxJson(user, servers, remarkTemplate) {
           server_name: srv.vmessHost || srv.sni
         };
       }
-      if (net3 === "ws") {
+      if (net4 === "ws") {
         const transport = {
           type: "ws",
           path: srv.vmessPath || "/vmess"
@@ -4887,6 +4986,452 @@ function buildSingboxJson(user, servers, remarkTemplate) {
   return JSON.stringify(config, null, 2);
 }
 
+// server/v15Mega.ts
+import crypto7 from "node:crypto";
+import net3 from "node:net";
+var ACCENT_PALETTES = {
+  mint: { label: "\u041C\u044F\u0442\u0430", accent: "#5EE6C1", ink: "#04221A", orb: "rgba(94, 230, 193, .24)" },
+  cyan: { label: "\u041D\u0435\u043E\u043D", accent: "#38BDF8", ink: "#041C2B", orb: "rgba(56, 189, 248, .24)" },
+  violet: { label: "\u0410\u043C\u0435\u0442\u0438\u0441\u0442", accent: "#A78BFA", ink: "#180E33", orb: "rgba(167, 139, 250, .24)" },
+  amber: { label: "\u042F\u043D\u0442\u0430\u0440\u044C", accent: "#FBBF24", ink: "#291B02", orb: "rgba(251, 191, 36, .22)" },
+  rose: { label: "\u041A\u043E\u0440\u0430\u043B\u043B", accent: "#FB7185", ink: "#2B0710", orb: "rgba(251, 113, 133, .22)" }
+};
+function escapeHtmlSafe(raw) {
+  return String(raw).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+var COUNTRY_RULES = [
+  { code: "DE", flag: "\u{1F1E9}\u{1F1EA}", label: "\u0413\u0435\u0440\u043C\u0430\u043D\u0438\u044F", patterns: [/🇩🇪/, /\b(de|deu|germany|deutschland|frankfurt|berlin|munich|nuremberg|falkenstein)\b/i] },
+  { code: "NL", flag: "\u{1F1F3}\u{1F1F1}", label: "\u041D\u0438\u0434\u0435\u0440\u043B\u0430\u043D\u0434\u044B", patterns: [/🇳🇱/, /\b(nl|nld|netherlands|holland|amsterdam|rotterdam|dronten)\b/i] },
+  { code: "FI", flag: "\u{1F1EB}\u{1F1EE}", label: "\u0424\u0438\u043D\u043B\u044F\u043D\u0434\u0438\u044F", patterns: [/🇫🇮/, /\b(fi|fin|finland|helsinki|tuusula)\b/i] },
+  { code: "SE", flag: "\u{1F1F8}\u{1F1EA}", label: "\u0428\u0432\u0435\u0446\u0438\u044F", patterns: [/🇸🇪/, /\b(se|swe|sweden|stockholm|malmo|gothenburg)\b/i] },
+  { code: "US", flag: "\u{1F1FA}\u{1F1F8}", label: "\u0421\u0428\u0410", patterns: [/🇺🇸/, /\b(us|usa|united states|america|new york|nyc|los angeles|dallas|miami|chicago|seattle|ashburn|atlanta|san jose)\b/i] },
+  { code: "GB", flag: "\u{1F1EC}\u{1F1E7}", label: "\u0412\u0435\u043B\u0438\u043A\u043E\u0431\u0440\u0438\u0442\u0430\u043D\u0438\u044F", patterns: [/🇬🇧/, /\b(gb|uk|britain|england|london|manchester)\b/i] },
+  { code: "FR", flag: "\u{1F1EB}\u{1F1F7}", label: "\u0424\u0440\u0430\u043D\u0446\u0438\u044F", patterns: [/🇫🇷/, /\b(fr|fra|france|paris|marseille|strasbourg|gravelines)\b/i] },
+  { code: "PL", flag: "\u{1F1F5}\u{1F1F1}", label: "\u041F\u043E\u043B\u044C\u0448\u0430", patterns: [/🇵🇱/, /\b(pl|pol|poland|warsaw|krakow|gdansk)\b/i] },
+  { code: "TR", flag: "\u{1F1F9}\u{1F1F7}", label: "\u0422\u0443\u0440\u0446\u0438\u044F", patterns: [/🇹🇷/, /\b(tr|tur|turkey|turkiye|istanbul|ankara|izmir)\b/i] },
+  { code: "RU", flag: "\u{1F1F7}\u{1F1FA}", label: "\u0420\u043E\u0441\u0441\u0438\u044F", patterns: [/🇷🇺/, /\b(ru|rus|russia|moscow|spb|petersburg|novosibirsk|kazan)\b/i] },
+  { code: "KZ", flag: "\u{1F1F0}\u{1F1FF}", label: "\u041A\u0430\u0437\u0430\u0445\u0441\u0442\u0430\u043D", patterns: [/🇰🇿/, /\b(kz|kaz|kazakhstan|almaty|astana)\b/i] },
+  { code: "EE", flag: "\u{1F1EA}\u{1F1EA}", label: "\u042D\u0441\u0442\u043E\u043D\u0438\u044F", patterns: [/🇪🇪/, /\b(ee|est|estonia|tallinn)\b/i] },
+  { code: "LV", flag: "\u{1F1F1}\u{1F1FB}", label: "\u041B\u0430\u0442\u0432\u0438\u044F", patterns: [/🇱🇻/, /\b(lv|lva|latvia|riga)\b/i] },
+  { code: "LT", flag: "\u{1F1F1}\u{1F1F9}", label: "\u041B\u0438\u0442\u0432\u0430", patterns: [/🇱🇹/, /\b(lt|ltu|lithuania|vilnius|siauliai)\b/i] },
+  { code: "CH", flag: "\u{1F1E8}\u{1F1ED}", label: "\u0428\u0432\u0435\u0439\u0446\u0430\u0440\u0438\u044F", patterns: [/🇨🇭/, /\b(ch|che|switzerland|zurich|geneva)\b/i] },
+  { code: "AT", flag: "\u{1F1E6}\u{1F1F9}", label: "\u0410\u0432\u0441\u0442\u0440\u0438\u044F", patterns: [/🇦🇹/, /\b(at|aut|austria|vienna)\b/i] },
+  { code: "IT", flag: "\u{1F1EE}\u{1F1F9}", label: "\u0418\u0442\u0430\u043B\u0438\u044F", patterns: [/🇮🇹/, /\b(it|ita|italy|milan|rome|turin)\b/i] },
+  { code: "ES", flag: "\u{1F1EA}\u{1F1F8}", label: "\u0418\u0441\u043F\u0430\u043D\u0438\u044F", patterns: [/🇪🇸/, /\b(es|esp|spain|madrid|barcelona)\b/i] },
+  { code: "NO", flag: "\u{1F1F3}\u{1F1F4}", label: "\u041D\u043E\u0440\u0432\u0435\u0433\u0438\u044F", patterns: [/🇳🇴/, /\b(no|nor|norway|oslo)\b/i] },
+  { code: "CZ", flag: "\u{1F1E8}\u{1F1FF}", label: "\u0427\u0435\u0445\u0438\u044F", patterns: [/🇨🇿/, /\b(cz|cze|czech|prague)\b/i] },
+  { code: "RO", flag: "\u{1F1F7}\u{1F1F4}", label: "\u0420\u0443\u043C\u044B\u043D\u0438\u044F", patterns: [/🇷🇴/, /\b(ro|rou|romania|bucharest)\b/i] },
+  { code: "BG", flag: "\u{1F1E7}\u{1F1EC}", label: "\u0411\u043E\u043B\u0433\u0430\u0440\u0438\u044F", patterns: [/🇧🇬/, /\b(bg|bgr|bulgaria|sofia)\b/i] },
+  { code: "UA", flag: "\u{1F1FA}\u{1F1E6}", label: "\u0423\u043A\u0440\u0430\u0438\u043D\u0430", patterns: [/🇺🇦/, /\b(ua|ukr|ukraine|kyiv|kiev)\b/i] },
+  { code: "CA", flag: "\u{1F1E8}\u{1F1E6}", label: "\u041A\u0430\u043D\u0430\u0434\u0430", patterns: [/🇨🇦/, /\b(ca|can|canada|toronto|montreal|vancouver)\b/i] },
+  { code: "JP", flag: "\u{1F1EF}\u{1F1F5}", label: "\u042F\u043F\u043E\u043D\u0438\u044F", patterns: [/🇯🇵/, /\b(jp|jpn|japan|tokyo|osaka)\b/i] },
+  { code: "SG", flag: "\u{1F1F8}\u{1F1EC}", label: "\u0421\u0438\u043D\u0433\u0430\u043F\u0443\u0440", patterns: [/🇸🇬/, /\b(sg|sgp|singapore)\b/i] },
+  { code: "HK", flag: "\u{1F1ED}\u{1F1F0}", label: "\u0413\u043E\u043D\u043A\u043E\u043D\u0433", patterns: [/🇭🇰/, /\b(hk|hkg|hong ?kong)\b/i] },
+  { code: "KR", flag: "\u{1F1F0}\u{1F1F7}", label: "\u042E\u0436\u043D\u0430\u044F \u041A\u043E\u0440\u0435\u044F", patterns: [/🇰🇷/, /\b(kr|kor|korea|seoul)\b/i] },
+  { code: "IN", flag: "\u{1F1EE}\u{1F1F3}", label: "\u0418\u043D\u0434\u0438\u044F", patterns: [/🇮🇳/, /\b(in|ind|india|mumbai|bangalore)\b/i] },
+  { code: "AE", flag: "\u{1F1E6}\u{1F1EA}", label: "\u041E\u0410\u042D", patterns: [/🇦🇪/, /\b(ae|uae|dubai|abu dhabi)\b/i] },
+  { code: "BR", flag: "\u{1F1E7}\u{1F1F7}", label: "\u0411\u0440\u0430\u0437\u0438\u043B\u0438\u044F", patterns: [/🇧🇷/, /\b(br|bra|brazil|sao paulo)\b/i] },
+  { code: "AU", flag: "\u{1F1E6}\u{1F1FA}", label: "\u0410\u0432\u0441\u0442\u0440\u0430\u043B\u0438\u044F", patterns: [/🇦🇺/, /\b(au|aus|australia|sydney|melbourne)\b/i] },
+  { code: "AM", flag: "\u{1F1E6}\u{1F1F2}", label: "\u0410\u0440\u043C\u0435\u043D\u0438\u044F", patterns: [/🇦🇲/, /\b(am|arm|armenia|yerevan)\b/i] },
+  { code: "GE", flag: "\u{1F1EC}\u{1F1EA}", label: "\u0413\u0440\u0443\u0437\u0438\u044F", patterns: [/🇬🇪/, /\b(ge|geo|georgia|tbilisi)\b/i] },
+  { code: "AZ", flag: "\u{1F1E6}\u{1F1FF}", label: "\u0410\u0437\u0435\u0440\u0431\u0430\u0439\u0434\u0436\u0430\u043D", patterns: [/🇦🇿/, /\b(az|aze|azerbaijan|baku)\b/i] }
+];
+function detectCountryFromName(text) {
+  const input = String(text || "").trim();
+  if (!input) return null;
+  for (const rule of COUNTRY_RULES) {
+    if (rule.patterns.some((rx) => rx.test(input))) {
+      return { code: rule.code, flag: rule.flag, label: rule.label };
+    }
+  }
+  return null;
+}
+function parseBulkUsersInput(rawText, defaults) {
+  const lines = String(rawText || "").split(/\r?\n/);
+  const rows = [];
+  const errors = [];
+  lines.forEach((rawLine, idx) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) return;
+    const parts = trimmed.split(/[,;\t|]+/).map((p) => p.trim());
+    const name = (parts[0] || "").replace(/[^\p{L}\p{N}._\- ]/gu, "").trim().slice(0, 40);
+    if (!name || name.length < 2) {
+      errors.push({ line: idx + 1, input: trimmed, error: "\u0418\u043C\u044F \u0434\u043E\u043B\u0436\u043D\u043E \u0441\u043E\u0434\u0435\u0440\u0436\u0430\u0442\u044C \u043C\u0438\u043D\u0438\u043C\u0443\u043C 2 \u0441\u0438\u043C\u0432\u043E\u043B\u0430." });
+      return;
+    }
+    let trafficLimitGb = defaults.trafficLimitGb;
+    if (parts[1] !== void 0 && parts[1] !== "") {
+      if (/^(inf|unlimited|∞|0)$/i.test(parts[1])) {
+        trafficLimitGb = null;
+      } else {
+        const num = Number(parts[1]);
+        if (!Number.isFinite(num) || num < 0 || num > 1e5) {
+          errors.push({ line: idx + 1, input: trimmed, error: `\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u043B\u0438\u043C\u0438\u0442 \u0413\u0411: ${parts[1]}` });
+          return;
+        }
+        trafficLimitGb = num === 0 ? null : num;
+      }
+    }
+    let durationDays = defaults.durationDays;
+    if (parts[2] !== void 0 && parts[2] !== "") {
+      if (/^(inf|forever|∞|0)$/i.test(parts[2])) {
+        durationDays = null;
+      } else {
+        const days = Math.round(Number(parts[2]));
+        if (!Number.isFinite(days) || days < 1 || days > 3650) {
+          errors.push({ line: idx + 1, input: trimmed, error: `\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u0441\u0440\u043E\u043A (\u0434\u043D\u0435\u0439): ${parts[2]}` });
+          return;
+        }
+        durationDays = days;
+      }
+    }
+    const notes = (parts[3] || "").slice(0, 140);
+    rows.push({ line: idx + 1, name, trafficLimitGb, durationDays, notes });
+  });
+  return { rows, errors };
+}
+function isPrivateOrLocalIp(host) {
+  const lower = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!lower) return true;
+  if (lower === "localhost" || lower.endsWith(".local") || lower.endsWith(".internal")) return true;
+  if (lower === "::1" || lower === "0.0.0.0" || lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd")) {
+    return true;
+  }
+  if (net3.isIPv4(lower)) {
+    const [a, b] = lower.split(".").map(Number);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+function validateWebhookUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || "").trim());
+  } catch {
+    return { ok: false, error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 URL \u0432\u0435\u0431\u0445\u0443\u043A\u0430." };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { ok: false, error: "\u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u044B \u0442\u043E\u043B\u044C\u043A\u043E https:// \u0438\u043B\u0438 http:// \u0430\u0434\u0440\u0435\u0441\u0430." };
+  }
+  if (isPrivateOrLocalIp(parsed.hostname)) {
+    return { ok: false, error: "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0438 \u043F\u0440\u0438\u0432\u0430\u0442\u043D\u044B\u0435 \u0430\u0434\u0440\u0435\u0441\u0430 \u0437\u0430\u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u0430\u043D\u044B \u0432 \u0446\u0435\u043B\u044F\u0445 \u0431\u0435\u0437\u043E\u043F\u0430\u0441\u043D\u043E\u0441\u0442\u0438." };
+  }
+  return { ok: true, url: parsed };
+}
+function maskWebhookUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const parts = u.pathname.split("/").filter(Boolean);
+    if (parts.length === 0) return `${u.origin}/`;
+    const masked = parts.map((p) => p.length > 10 ? `${p.slice(0, 4)}\u2022\u2022\u2022\u2022${p.slice(-3)}` : p);
+    return `${u.origin}/${masked.join("/")}`;
+  } catch {
+    return "\u2022\u2022\u2022\u2022";
+  }
+}
+function signWebhookBody(body, secret) {
+  return crypto7.createHmac("sha256", secret).update(body, "utf8").digest("hex");
+}
+var EVENT_LABELS = {
+  "user.created": "\u0421\u043E\u0437\u0434\u0430\u043D \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C",
+  "user.expired": "\u0418\u0441\u0442\u0451\u043A \u0441\u0440\u043E\u043A \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044F",
+  "user.over_limit": "\u041F\u0440\u0435\u0432\u044B\u0448\u0435\u043D \u043B\u0438\u043C\u0438\u0442 \u0442\u0440\u0430\u0444\u0438\u043A\u0430",
+  "invite.redeemed": "\u0410\u043A\u0442\u0438\u0432\u0438\u0440\u043E\u0432\u0430\u043D \u043F\u0440\u043E\u043C\u043E\u043A\u043E\u0434",
+  "server.down": "\u0421\u0435\u0440\u0432\u0435\u0440 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D",
+  "server.recovered": "\u0421\u0435\u0440\u0432\u0435\u0440 \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D",
+  "backup.created": "\u0421\u043E\u0437\u0434\u0430\u043D \u0431\u044D\u043A\u0430\u043F",
+  "admin.login": "\u0412\u0445\u043E\u0434 \u0430\u0434\u043C\u0438\u043D\u0438\u0441\u0442\u0440\u0430\u0442\u043E\u0440\u0430",
+  "panel.digest": "\u0421\u0432\u043E\u0434\u043A\u0430 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u044F \u0441\u0435\u0442\u0438",
+  "panel.test": "\u0422\u0435\u0441\u0442\u043E\u0432\u043E\u0435 \u0443\u0432\u0435\u0434\u043E\u043C\u043B\u0435\u043D\u0438\u0435"
+};
+function buildPanelDigestText(input) {
+  const latencyPart = input.avgLatencyMs !== null ? `${input.avgLatencyMs} \u043C\u0441` : "\u2014";
+  const healthPct = input.serversTotal > 0 ? Math.round(input.serversHealthy / input.serversTotal * 100) : 100;
+  return [
+    `${input.brandTitle} \u2014 \u043E\u043F\u0435\u0440\u0430\u0442\u0438\u0432\u043D\u0430\u044F \u0441\u0432\u043E\u0434\u043A\u0430`,
+    `\u2022 \u041A\u043B\u0438\u0435\u043D\u0442\u044B: ${input.usersActive} \u0430\u043A\u0442\u0438\u0432. \u0438\u0437 ${input.usersTotal} (\u0438\u0441\u0442\u0435\u043A\u0430\u044E\u0442 \u22647 \u0434\u043D.: ${input.usersExpiringSoon}, \u043B\u0438\u043C\u0438\u0442: ${input.usersOverLimit})`,
+    `\u2022 \u0422\u0440\u0430\u0444\u0438\u043A: ${input.trafficLabel}`,
+    `\u2022 \u0423\u0437\u043B\u044B: ${input.serversHealthy}/${input.serversTotal} \u0436\u0438\u0432\u044B\u0445 (${healthPct}%), \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E: ${input.serversUnreachable}, \u0441\u0440. \u043F\u0438\u043D\u0433: ${latencyPart}`,
+    `\u2022 \u0410\u043A\u0442\u0438\u0432\u043D\u044B\u0435 \u043F\u0440\u043E\u043C\u043E\u043A\u043E\u0434\u044B: ${input.invitesActive}`
+  ].join("\n");
+}
+function getWebhookEventLabel(event) {
+  return EVENT_LABELS[event] || event;
+}
+function buildWebhookPayload(rule, event, summary, details = {}) {
+  const title = getWebhookEventLabel(event);
+  const ts = (/* @__PURE__ */ new Date()).toISOString();
+  if (rule.kind === "telegram") {
+    const lines = [
+      `<b>${escapeHtmlSafe(title)}</b>`,
+      escapeHtmlSafe(summary),
+      `<i>${escapeHtmlSafe(rule.name)} \xB7 ${escapeHtmlSafe(ts.slice(0, 19).replace("T", " "))} UTC</i>`
+    ];
+    return JSON.stringify({
+      chat_id: rule.telegramChatId || void 0,
+      text: lines.join("\n"),
+      parse_mode: "HTML",
+      disable_web_page_preview: true
+    });
+  }
+  if (rule.kind === "discord") {
+    return JSON.stringify({
+      embeds: [
+        {
+          title,
+          description: summary,
+          color: event.includes("down") || event.includes("expired") || event.includes("limit") ? 16216437 : 6219457,
+          footer: { text: rule.name },
+          timestamp: ts
+        }
+      ]
+    });
+  }
+  return JSON.stringify({
+    event,
+    title,
+    summary,
+    source: rule.name,
+    timestamp: ts,
+    data: details
+  });
+}
+function applySubProfileFilter(servers, profile) {
+  const protoSet = new Set((profile.protocols || []).map((p) => p.toLowerCase()));
+  const countrySet = new Set((profile.countries || []).map((c) => c.toUpperCase()));
+  const tagSet = new Set((profile.includeTags || []).map((t) => t.toLowerCase()));
+  let out = servers.filter((s) => {
+    if (profile.hideUnreachable && s.healthStatus === "unreachable") return false;
+    if (protoSet.size > 0) {
+      const p = (s.nodeMode === "external" ? s.externalProtocol || "other" : "vless-reality").toLowerCase();
+      if (!protoSet.has(p)) return false;
+    }
+    if (countrySet.size > 0) {
+      const c = (s.country || "").toUpperCase();
+      if (!countrySet.has(c)) return false;
+    }
+    if (tagSet.size > 0) {
+      const sTags = (s.tags || []).map((t) => t.toLowerCase());
+      if (!sTags.some((t) => tagSet.has(t))) return false;
+    }
+    if (profile.maxLatencyMs && profile.maxLatencyMs > 0) {
+      if (typeof s.latencyMs !== "number" || s.latencyMs > profile.maxLatencyMs) return false;
+    }
+    return true;
+  });
+  if (profile.sortByPing) {
+    out = [...out].sort((a, b) => (a.latencyMs ?? 999999) - (b.latencyMs ?? 999999));
+  }
+  if (profile.maxNodes && profile.maxNodes > 0) {
+    out = out.slice(0, profile.maxNodes);
+  }
+  return out;
+}
+function renderPublicStatusPage(data) {
+  const palette = ACCENT_PALETTES[data.accentPreset] || ACCENT_PALETTES.mint;
+  const safeTitle = escapeHtmlSafe(data.brandTitle || "Xray Reality VPN");
+  const safeLogo = escapeHtmlSafe((data.logoGlyph || "V").slice(0, 2));
+  const safeFooter = escapeHtmlSafe(data.footerText || "\u041C\u043E\u043D\u0438\u0442\u043E\u0440\u0438\u043D\u0433 \u0443\u0437\u043B\u043E\u0432 \u0432 \u0440\u0435\u0430\u043B\u044C\u043D\u043E\u043C \u0432\u0440\u0435\u043C\u0435\u043D\u0438.");
+  const safeSupport = data.supportUrl && /^https?:/i.test(data.supportUrl.trim()) ? escapeHtmlSafe(data.supportUrl.trim()) : "";
+  const statusText = data.maintenanceMode ? "\u0422\u0435\u0445\u043D\u0438\u0447\u0435\u0441\u043A\u0438\u0435 \u0440\u0430\u0431\u043E\u0442\u044B" : data.totalNodes === 0 ? "\u0423\u0437\u043B\u044B \u043D\u0435 \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u044B" : data.healthyNodes === data.totalNodes ? "\u0412\u0441\u0435 \u0441\u0438\u0441\u0442\u0435\u043C\u044B \u0440\u0430\u0431\u043E\u0442\u0430\u044E\u0442" : data.healthyNodes > 0 ? "\u0427\u0430\u0441\u0442\u0438\u0447\u043D\u0430\u044F \u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E\u0441\u0442\u044C" : "\u041F\u0440\u043E\u0431\u043B\u0435\u043C\u044B \u0441\u043E \u0441\u0432\u044F\u0437\u044C\u044E";
+  const regionRows = data.regions.map((r) => {
+    const pct = r.total > 0 ? Math.round(r.healthy / r.total * 100) : 0;
+    const badge = r.healthy === r.total ? "\u0420\u0430\u0431\u043E\u0442\u0430\u0435\u0442" : r.healthy > 0 ? "\u0427\u0430\u0441\u0442\u0438\u0447\u043D\u043E" : "\u041D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E";
+    return `<div class="region">
+        <div>
+          <div class="reg-name">${escapeHtmlSafe(r.country)}</div>
+          <div class="reg-sub">${escapeHtmlSafe(`${r.healthy} \u0438\u0437 ${r.total} \u0443\u0437\u043B\u043E\u0432`)} ${r.avgLatencyMs !== null ? `\xB7 ${escapeHtmlSafe(String(r.avgLatencyMs))} \u043C\u0441` : ""}</div>
+        </div>
+        <div class="reg-right">
+          <span class="chip ${r.healthy === r.total ? "on" : ""}">${badge}</span>
+          <div class="mini-bar"><i style="width:${Math.max(r.total > 0 ? 4 : 0, pct)}%"></i></div>
+        </div>
+      </div>`;
+  }).join("");
+  const annRows = data.announcements.map(
+    (a) => `<div class="ann">
+        <div class="ann-head">
+          <span class="ann-title">${escapeHtmlSafe(a.title)}</span>
+          ${a.pinned ? '<span class="chip on">\u0412\u0430\u0436\u043D\u043E</span>' : ""}
+        </div>
+        <div class="ann-msg">${escapeHtmlSafe(a.message)}</div>
+      </div>`
+  ).join("");
+  return `<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#0C0F13" />
+  <title>${safeTitle} \u2014 \u0421\u0442\u0430\u0442\u0443\u0441 \u0441\u0435\u0442\u0438</title>
+  <style>
+    :root {
+      --accent: ${palette.accent};
+      --accent-ink: ${palette.ink};
+      --orb: ${palette.orb};
+      --ink: #EEF2F6;
+      --ink-2: rgba(238,242,246,.64);
+      --bg: #0C0F13;
+      --glass: rgba(255,255,255,.08);
+      --glass-strong: rgba(255,255,255,.14);
+      --edge: rgba(255,255,255,.18);
+      --shadow: 0 20px 50px rgba(0,0,0,.45);
+    }
+    html[data-theme="light"] {
+      --ink: #0E1419;
+      --ink-2: rgba(14,20,25,.64);
+      --bg: #E7ECF1;
+      --glass: rgba(255,255,255,.64);
+      --glass-strong: rgba(255,255,255,.84);
+      --edge: rgba(255,255,255,.88);
+      --shadow: 0 18px 40px rgba(40,60,80,.14);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      background: var(--bg); color: var(--ink); min-height: 100dvh;
+      padding: 24px 16px 48px; -webkit-font-smoothing: antialiased;
+    }
+    body::before, body::after {
+      content: ""; position: fixed; width: 420px; height: 420px; border-radius: 50%;
+      filter: blur(72px); z-index: -1; pointer-events: none; background: var(--orb);
+    }
+    body::before { top: -150px; left: -120px; }
+    body::after { bottom: -170px; right: -120px; }
+    .wrap { max-width: 680px; margin: 0 auto; display: grid; gap: 14px; }
+    .glass {
+      background: var(--glass); backdrop-filter: blur(28px) saturate(180%);
+      -webkit-backdrop-filter: blur(28px) saturate(180%);
+      border: 1px solid var(--edge); border-radius: 26px; padding: 20px; box-shadow: var(--shadow);
+    }
+    .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .logo {
+      width: 44px; height: 44px; border-radius: 15px; display: grid; place-items: center;
+      background: var(--accent); color: var(--accent-ink); font-weight: 800; font-size: 20px;
+    }
+    h1 { font-size: 20px; font-weight: 750; letter-spacing: -.02em; }
+    .sub { font-size: 13px; color: var(--ink-2); margin-top: 2px; }
+    .hero-pct { font-size: 36px; font-weight: 800; letter-spacing: -.03em; margin-top: 8px; font-variant-numeric: tabular-nums; }
+    .chip {
+      display: inline-flex; align-items: center; font-size: 12px; padding: 5px 11px; border-radius: 99px;
+      border: 1px solid var(--edge); background: var(--glass-strong); color: var(--ink-2); cursor: pointer;
+    }
+    .chip.on { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 700; }
+    .maint {
+      border-color: rgba(251,191,36,.45); background: rgba(251,191,36,.12);
+      font-size: 13px; line-height: 1.5;
+    }
+    .region { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; }
+    .region + .region { border-top: 1px solid rgba(255,255,255,.08); }
+    .reg-name { font-size: 15px; font-weight: 650; }
+    .reg-sub { font-size: 12px; color: var(--ink-2); margin-top: 2px; }
+    .reg-right { display: grid; justify-items: end; gap: 6px; min-width: 110px; }
+    .mini-bar { width: 96px; height: 6px; border-radius: 99px; background: rgba(255,255,255,.12); overflow: hidden; }
+    .mini-bar > i { display: block; height: 100%; background: var(--accent); border-radius: 99px; }
+    .ann { padding: 12px 0; }
+    .ann + .ann { border-top: 1px solid rgba(255,255,255,.08); }
+    .ann-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .ann-title { font-size: 14px; font-weight: 700; }
+    .ann-msg { font-size: 13px; color: var(--ink-2); margin-top: 4px; line-height: 1.45; }
+    .foot { text-align: center; font-size: 12px; color: var(--ink-2); padding-top: 6px; }
+    .foot a { color: var(--accent); text-decoration: none; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="glass">
+      <div class="head">
+        <div class="brand">
+          <div class="logo">${safeLogo}</div>
+          <div>
+            <h1>${safeTitle}</h1>
+            <div class="sub">${escapeHtmlSafe(statusText)}</div>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" class="chip" onclick="toggleAutoRefresh()" id="auto-btn">\u0410\u0432\u0442\u043E: 60\u0441</button>
+          <button type="button" class="chip" onclick="toggleTheme()" id="theme-btn">\u0421\u0432\u0435\u0442\u043B\u0430\u044F</button>
+        </div>
+      </div>
+      <div class="hero-pct">${escapeHtmlSafe(String(data.uptimePercent))}%</div>
+      <div class="sub">\u0414\u043E\u0441\u0442\u0443\u043F\u043D\u043E \u0443\u0437\u043B\u043E\u0432: ${escapeHtmlSafe(`${data.healthyNodes} \u0438\u0437 ${data.totalNodes}`)} \xB7 \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u043E ${escapeHtmlSafe(new Date(data.checkedAt).toLocaleString("ru-RU"))}</div>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px">
+        <img src="/api/public/badge.svg" alt="\u0421\u0442\u0430\u0442\u0443\u0441" style="height:22px;border-radius:6px" />
+        <a class="chip" href="/api/public/status" target="_blank" rel="noopener noreferrer" style="text-decoration:none">JSON API</a>
+      </div>
+    </div>
+
+    ${data.maintenanceMode ? `<div class="glass maint"><strong>\u0412\u0435\u0434\u0443\u0442\u0441\u044F \u0442\u0435\u0445\u043D\u0438\u0447\u0435\u0441\u043A\u0438\u0435 \u0440\u0430\u0431\u043E\u0442\u044B</strong><div style="margin-top:4px">${escapeHtmlSafe(data.maintenanceMessage || "\u0421\u043A\u043E\u0440\u043E \u0432\u0441\u0451 \u0432\u0435\u0440\u043D\u0451\u0442\u0441\u044F \u0432 \u0448\u0442\u0430\u0442\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C.")}</div></div>` : ""}
+
+    ${data.announcements.length > 0 ? `<div class="glass"><div style="font-size:15px;font-weight:700;margin-bottom:4px">\u041E\u0431\u044A\u044F\u0432\u043B\u0435\u043D\u0438\u044F</div>${annRows}</div>` : ""}
+
+    <div class="glass">
+      <div style="font-size:15px;font-weight:700;margin-bottom:6px">\u0421\u0442\u0430\u0442\u0443\u0441 \u043F\u043E \u0440\u0435\u0433\u0438\u043E\u043D\u0430\u043C</div>
+      ${regionRows || '<div class="sub">\u0410\u043A\u0442\u0438\u0432\u043D\u044B\u0435 \u0440\u0435\u0433\u0438\u043E\u043D\u044B \u043F\u043E\u043A\u0430 \u043D\u0435 \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u044B.</div>'}
+    </div>
+
+    <div class="foot">
+      ${safeFooter}${safeSupport ? ` \xB7 <a href="${safeSupport}" target="_blank" rel="noopener noreferrer">\u041F\u043E\u0434\u0434\u0435\u0440\u0436\u043A\u0430</a>` : ""}
+    </div>
+  </div>
+  <script>
+    function toggleTheme() {
+      var next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', next);
+      document.getElementById('theme-btn').textContent = next === 'light' ? '\u0422\u0451\u043C\u043D\u0430\u044F' : '\u0421\u0432\u0435\u0442\u043B\u0430\u044F';
+    }
+    var autoOn = true;
+    var leftSec = 60;
+    try { autoOn = localStorage.getItem('status-auto-refresh') !== '0'; } catch (e) {}
+    function paintAuto() {
+      var btn = document.getElementById('auto-btn');
+      if (!btn) return;
+      btn.textContent = autoOn ? ('\u0410\u0432\u0442\u043E: ' + leftSec + '\u0441') : '\u0410\u0432\u0442\u043E: \u0432\u044B\u043A\u043B';
+      btn.classList.toggle('on', autoOn);
+    }
+    function toggleAutoRefresh() {
+      autoOn = !autoOn;
+      leftSec = 60;
+      try { localStorage.setItem('status-auto-refresh', autoOn ? '1' : '0'); } catch (e) {}
+      paintAuto();
+    }
+    paintAuto();
+    setInterval(function() {
+      if (!autoOn) return;
+      leftSec -= 1;
+      if (leftSec <= 0) { window.location.reload(); return; }
+      paintAuto();
+    }, 1000);
+  </script>
+</body>
+</html>`;
+}
+function renderStatusBadgeSvg(params) {
+  const palette = ACCENT_PALETTES[params.accentPreset] || ACCENT_PALETTES.mint;
+  const safeLabel = escapeHtmlSafe((params.label || "VPN").slice(0, 24));
+  const safeValue = escapeHtmlSafe((params.value || "online").slice(0, 32));
+  const valueBg = params.maintenanceMode || params.tone === "warn" ? "#F59E0B" : params.tone === "bad" ? "#EF4444" : palette.accent;
+  const valueInk = params.maintenanceMode || params.tone === "warn" || params.tone === "bad" ? "#111827" : palette.ink;
+  const labelW = Math.max(46, safeLabel.length * 7.4 + 18);
+  const valueW = Math.max(58, safeValue.length * 7.1 + 18);
+  const totalW = Math.round(labelW + valueW);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${totalW}" height="24" role="img" aria-label="${safeLabel}: ${safeValue}">
+  <title>${safeLabel}: ${safeValue}</title>
+  <rect width="${totalW}" height="24" rx="7" fill="#0C0F13"/>
+  <rect x="${Math.round(labelW)}" width="${Math.round(valueW)}" height="24" rx="7" fill="${valueBg}"/>
+  <rect x="${Math.round(labelW)}" width="7" height="24" fill="${valueBg}"/>
+  <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700" text-anchor="middle">
+    <text x="${Math.round(labelW / 2)}" y="16" fill="#EEF2F6">${safeLabel}</text>
+    <text x="${Math.round(labelW + valueW / 2)}" y="16" fill="${valueInk}">${safeValue}</text>
+  </g>
+</svg>`;
+}
+
 // server/subPage.ts
 function escapeHtml(raw) {
   return String(raw).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -4932,9 +5477,27 @@ function renderPublicSubPage(data) {
     const allowed = /^(https?:|happ:|v2rayng:|clash:|sing-box:|shadowrocket:|streisand:)/i;
     return allowed.test(href) ? escapeHtml(href) : "#";
   };
+  const uniqueCountries = Array.from(
+    new Set(data.links.map((item) => (item.country || "").trim()).filter(Boolean))
+  ).slice(0, 12);
+  const uniqueProtos = Array.from(
+    new Set(data.links.map((item) => item.protocol).filter(Boolean))
+  );
+  const protoChipsHtml = uniqueProtos.length > 1 ? `<div class="chips" id="proto-tabs">
+          <button type="button" class="chip on" data-proto="all" onclick="filterProto('all')">\u0412\u0441\u0435</button>
+          ${uniqueProtos.map(
+    (p) => `<button type="button" class="chip" data-proto="${escapeHtml(p)}" onclick="filterProto('${escapeHtml(p)}')">${escapeHtml(protoLabel(p))}</button>`
+  ).join("")}
+        </div>` : "";
+  const countryChipsHtml = uniqueCountries.length > 1 ? `<div class="chips" id="country-tabs">
+          <button type="button" class="chip on" data-country="all" onclick="filterCountry('all')">\u0412\u0441\u0435 \u0441\u0442\u0440\u0430\u043D\u044B</button>
+          ${uniqueCountries.map(
+    (c) => `<button type="button" class="chip" data-country="${escapeHtml(c)}" onclick="filterCountry('${escapeHtml(c)}')">${escapeHtml(c)}</button>`
+  ).join("")}
+        </div>` : "";
   const linksHtml = data.links.map(
     (item, idx) => `
-      <div class="item" data-proto="${escapeHtml(item.protocol)}">
+      <div class="item" data-proto="${escapeHtml(item.protocol)}" data-country="${escapeHtml((item.country || "").trim())}" data-search="${escapeHtml(`${item.serverName} ${item.country || ""} ${item.protocol}`.toLowerCase())}">
         <div class="grow">
           <div class="link-meta">
             <span class="name">${escapeHtml(item.country ? `${item.country} \xB7 ` : "")}${escapeHtml(item.serverName)}</span>
@@ -4956,6 +5519,7 @@ function renderPublicSubPage(data) {
       daysLeftLabel = d > 0 ? `\u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C ${d} \u0434\u043D.` : "\u0438\u0441\u0442\u0451\u043A";
     }
   }
+  const palette = ACCENT_PALETTES[data.accentPreset || "mint"] || ACCENT_PALETTES.mint;
   return `<!doctype html>
 <html lang="ru" data-theme="dark">
 <head>
@@ -4965,8 +5529,8 @@ function renderPublicSubPage(data) {
   <title>${escapeHtml(data.profileTitle)} \u2014 ${escapeHtml(data.userName)}</title>
   <style>
     :root {
-      --accent: #5EE6C1;
-      --accent-ink: #04221A;
+      --accent: ${palette.accent};
+      --accent-ink: ${palette.ink};
       --ink: #EEF2F6;
       --ink-2: rgba(238, 242, 246, .62);
       --ink-3: rgba(238, 242, 246, .38);
@@ -4976,7 +5540,7 @@ function renderPublicSubPage(data) {
       --edge: rgba(255, 255, 255, .18);
       --edge-soft: rgba(255, 255, 255, .08);
       --shine: rgba(255, 255, 255, .28);
-      --orb: rgba(94, 230, 193, .22);
+      --orb: ${palette.orb};
       --shadow: 0 20px 50px rgba(0, 0, 0, .45);
     }
     html[data-theme="light"] {
@@ -5032,7 +5596,7 @@ function renderPublicSubPage(data) {
     .logo {
       width: 44px; height: 44px; border-radius: 15px; display: grid; place-items: center; flex: none;
       background: var(--accent); color: var(--accent-ink); font-weight: 800; font-size: 20px;
-      box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 20px rgba(94,230,193,.28);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 20px color-mix(in srgb, var(--accent) 28%, transparent);
     }
     h1 { font-size: 20px; font-weight: 700; letter-spacing: -.02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .sub { font-size: 13px; color: var(--ink-2); margin-top: 2px; }
@@ -5064,7 +5628,7 @@ function renderPublicSubPage(data) {
     .btn:active { transform: scale(.97); }
     .btn.primary {
       background: var(--accent); color: var(--accent-ink); border-color: transparent;
-      box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 22px rgba(94,230,193,.28);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 22px color-mix(in srgb, var(--accent) 28%, transparent);
     }
     .btn.hidden { display: none; }
 
@@ -5101,6 +5665,15 @@ function renderPublicSubPage(data) {
     }
     .toast.show { transform: translate(-50%, 0); opacity: 1; }
     .check { width: 18px; height: 18px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; font-size: 11px; }
+    .qr-zoom-btn { cursor: zoom-in; transition: transform .15s ease; }
+    .qr-zoom-btn:active { transform: scale(.97); }
+    .qr-modal {
+      position: fixed; inset: 0; z-index: 90; background: rgba(4, 7, 11, .82);
+      display: none; place-items: center; padding: 24px; backdrop-filter: blur(10px);
+    }
+    .qr-modal.show { display: grid; }
+    .qr-modal-box { background: #fff; padding: 18px; border-radius: 26px; display: grid; gap: 10px; justify-items: center; max-width: 340px; width: 100%; }
+    .qr-modal-box img { width: 100%; height: auto; display: block; border-radius: 14px; }
     .foot { text-align: center; font-size: 12px; color: var(--ink-2); padding-top: 4px; }
     .foot a { color: var(--accent); text-decoration: none; font-weight: 600; }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
@@ -5108,12 +5681,18 @@ function renderPublicSubPage(data) {
 </head>
 <body>
   <div class="glass toast" id="toast"><span class="check">\u2713</span><span id="toast-text">\u0421\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u043D\u043E</span></div>
+  <div class="qr-modal" id="qr-modal" onclick="toggleQrModal(false)">
+    <div class="qr-modal-box" onclick="event.stopPropagation()">
+      <img src="${escapeHtml(data.qrDataUrl)}" alt="\u0423\u0432\u0435\u043B\u0438\u0447\u0435\u043D\u043D\u044B\u0439 QR \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438" />
+      <button type="button" class="chip on" onclick="toggleQrModal(false)">\u0417\u0430\u043A\u0440\u044B\u0442\u044C</button>
+    </div>
+  </div>
 
   <div class="wrap">
     <div class="glass card">
       <div class="head">
         <div class="brand">
-          <div class="logo">V</div>
+          <div class="logo">${escapeHtml((data.logoGlyph || "V").slice(0, 2))}</div>
           <div style="min-width:0">
             <h1>${escapeHtml(data.profileTitle)}</h1>
             <div class="sub">${escapeHtml(data.userName)}</div>
@@ -5127,7 +5706,13 @@ function renderPublicSubPage(data) {
       ${limitBytes > 0 ? `<div class="meter"><i></i></div><div class="sub" style="margin-top:8px;font-variant-numeric:tabular-nums">\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D\u043E ${escapeHtml(formatBytes(usedBytes))} \u0438\u0437 ${escapeHtml(String(data.trafficLimitGb))} \u0413\u0411 \xB7 \u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C ${escapeHtml(formatBytes(remainingBytes))}</div>` : ""}
     </div>
 
+    ${data.maintenanceMode ? `<div class="glass card" style="font-size:13px;line-height:1.5;border-color:rgba(251,191,36,.45);background:rgba(251,191,36,.12)"><strong>\u0422\u0435\u0445\u043D\u0438\u0447\u0435\u0441\u043A\u0438\u0435 \u0440\u0430\u0431\u043E\u0442\u044B</strong><div style="margin-top:3px">${escapeHtml(data.maintenanceMessage || "\u0421\u043A\u043E\u0440\u043E \u0440\u0430\u0431\u043E\u0442\u0430 \u0441\u0435\u0440\u0432\u0438\u0441\u043E\u0432 \u043F\u043E\u043B\u043D\u043E\u0441\u0442\u044C\u044E \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u0441\u044F.")}</div></div>` : ""}
+
     ${data.announceText ? `<div class="glass card" style="font-size:13px;line-height:1.5">${escapeHtml(data.announceText)}</div>` : ""}
+
+    ${data.announcements && data.announcements.length > 0 ? data.announcements.map(
+    (a) => `<div class="glass card" style="font-size:13px;line-height:1.5"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px"><strong>${escapeHtml(a.title)}</strong>${a.pinned ? '<span class="chip on">\u0412\u0430\u0436\u043D\u043E</span>' : ""}</div><div class="sub" style="margin-top:0;color:var(--ink)">${escapeHtml(a.message)}</div>${a.linkUrl && /^https?:/i.test(a.linkUrl) ? `<a class="chip" style="margin-top:8px" href="${safeLinkAttr(a.linkUrl)}" target="_blank" rel="noopener noreferrer">\u041F\u043E\u0434\u0440\u043E\u0431\u043D\u0435\u0435</a>` : ""}</div>`
+  ).join("") : ""}
 
     <div class="stats">
       <div class="glass stat">
@@ -5181,14 +5766,14 @@ function renderPublicSubPage(data) {
         </div>
       </div>
       <div class="qr-row">
-        <img src="${escapeHtml(data.qrDataUrl)}" alt="QR \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438" />
+        <img src="${escapeHtml(data.qrDataUrl)}" alt="QR \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438" class="qr-zoom-btn" onclick="toggleQrModal(true)" title="\u041D\u0430\u0436\u043C\u0438\u0442\u0435 \u0434\u043B\u044F \u0443\u0432\u0435\u043B\u0438\u0447\u0435\u043D\u0438\u044F" />
         <div class="url-box">
           <div class="link-actions">
             <input type="text" readonly value="${escapeHtml(data.subscriptionUrl)}" id="sub-url" />
             <button type="button" class="chip on" onclick="copyEl('sub-url', this)">\u041A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C</button>
           </div>
           <div class="sub" style="line-height:1.5">
-            \u041F\u043E\u0434\u043F\u0438\u0441\u043A\u0430 \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438 \u043E\u0431\u043D\u043E\u0432\u043B\u044F\u0435\u0442 \u0441\u0435\u0440\u0432\u0435\u0440\u044B \u0438 \u043A\u043B\u044E\u0447\u0438. \u0414\u043E\u0441\u0442\u0443\u043F\u043D\u044B \u0444\u043E\u0440\u043C\u0430\u0442\u044B: Happ, VLESS, SS-2022, Hysteria2, Clash \u0438 sing-box.
+            \u041F\u043E\u0434\u043F\u0438\u0441\u043A\u0430 \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438 \u043E\u0431\u043D\u043E\u0432\u043B\u044F\u0435\u0442 \u0441\u0435\u0440\u0432\u0435\u0440\u044B \u0438 \u043A\u043B\u044E\u0447\u0438. \u041D\u0430\u0436\u043C\u0438\u0442\u0435 \u043D\u0430 QR, \u0447\u0442\u043E\u0431\u044B \u0443\u0432\u0435\u043B\u0438\u0447\u0438\u0442\u044C.
           </div>
         </div>
       </div>
@@ -5196,18 +5781,15 @@ function renderPublicSubPage(data) {
 
     <div class="glass card">
       <div class="section-head">
-        <div class="section-title">\u041F\u0440\u044F\u043C\u044B\u0435 \u0441\u0441\u044B\u043B\u043A\u0438 (${data.links.length})</div>
-        ${data.links.length > 0 ? `<button type="button" class="chip on" onclick="copyAllLinks(this)">\u041A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0432\u0441\u0435</button>` : ""}
+        <div class="section-title">\u041F\u0440\u044F\u043C\u044B\u0435 \u0441\u0441\u044B\u043B\u043A\u0438 (<span id="links-count">${data.links.length}</span>)</div>
+        ${data.links.length > 0 ? `<div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="chip" onclick="downloadAllLinks()">TXT</button><button type="button" class="chip on" onclick="copyAllLinks(this)">\u041A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0432\u0441\u0435</button></div>` : ""}
       </div>
       ${data.links.length > 0 ? `
-      <div class="chips" id="proto-tabs">
-        <button type="button" class="chip on" data-proto="all" onclick="filterProto('all')">\u0412\u0441\u0435</button>
-        <button type="button" class="chip" data-proto="vless-reality" onclick="filterProto('vless-reality')">VLESS</button>
-        <button type="button" class="chip" data-proto="vmess" onclick="filterProto('vmess')">VMess</button>
-        <button type="button" class="chip" data-proto="trojan" onclick="filterProto('trojan')">Trojan</button>
-        <button type="button" class="chip" data-proto="shadowsocks" onclick="filterProto('shadowsocks')">SS-2022</button>
-        <button type="button" class="chip" data-proto="hysteria2" onclick="filterProto('hysteria2')">Hysteria2</button>
-      </div>` : ""}
+      <div style="margin-bottom:10px">
+        <input type="text" id="node-search" placeholder="\u041F\u043E\u0438\u0441\u043A \u0441\u0435\u0440\u0432\u0435\u0440\u0430 \u043F\u043E \u043D\u0430\u0437\u0432\u0430\u043D\u0438\u044E, \u0441\u0442\u0440\u0430\u043D\u0435 \u0438\u043B\u0438 \u043F\u0440\u043E\u0442\u043E\u043A\u043E\u043B\u0443\u2026" oninput="applyLinkFilters()" style="width:100%" />
+      </div>
+      ${protoChipsHtml}
+      ${countryChipsHtml}` : ""}
       <div class="list" id="links-list">
         ${linksHtml || '<div class="sub">\u0410\u043A\u0442\u0438\u0432\u043D\u044B\u0435 \u0441\u0435\u0440\u0432\u0435\u0440\u044B \u043F\u043E\u043A\u0430 \u043D\u0435 \u043D\u0430\u0437\u043D\u0430\u0447\u0435\u043D\u044B.</div>'}
       </div>
@@ -5215,7 +5797,9 @@ function renderPublicSubPage(data) {
     </div>
 
     <div class="foot">
-      ${data.supportUrl ? `\u041D\u0443\u0436\u043D\u0430 \u043F\u043E\u043C\u043E\u0449\u044C? <a href="${safeLinkAttr(data.supportUrl)}" target="_blank" rel="noopener noreferrer">\u041F\u043E\u0434\u0434\u0435\u0440\u0436\u043A\u0430</a>` : "\u041D\u0438\u043A\u043E\u043C\u0443 \u043D\u0435 \u043F\u0435\u0440\u0435\u0434\u0430\u0432\u0430\u0439\u0442\u0435 \u044D\u0442\u0443 \u0441\u0441\u044B\u043B\u043A\u0443 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438."}
+      ${data.footerText ? `${escapeHtml(data.footerText)} \xB7 ` : ""}
+      ${data.showStatusLink !== false ? `<a href="/status" target="_blank" rel="noopener noreferrer">\u0421\u0442\u0430\u0442\u0443\u0441 \u0441\u0435\u0442\u0438</a>${data.supportUrl ? " \xB7 " : ""}` : ""}
+      ${data.supportUrl ? `<a href="${safeLinkAttr(data.supportUrl)}" target="_blank" rel="noopener noreferrer">\u041F\u043E\u0434\u0434\u0435\u0440\u0436\u043A\u0430</a>` : !data.footerText && data.showStatusLink === false ? "\u041D\u0438\u043A\u043E\u043C\u0443 \u043D\u0435 \u043F\u0435\u0440\u0435\u0434\u0430\u0432\u0430\u0439\u0442\u0435 \u044D\u0442\u0443 \u0441\u0441\u044B\u043B\u043A\u0443 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438." : ""}
     </div>
   </div>
 
@@ -5284,17 +5868,65 @@ function renderPublicSubPage(data) {
         btns[j].classList.toggle('hidden', os !== 'all' && tags.indexOf(os) === -1);
       }
     }
+    var activeProto = 'all';
+    var activeCountry = 'all';
+    function toggleQrModal(show) {
+      var m = document.getElementById('qr-modal');
+      if (m) m.classList.toggle('show', Boolean(show));
+    }
+    function downloadAllLinks() {
+      var ta = document.getElementById('all-links-buf');
+      if (!ta || !ta.value) return;
+      var blob = new Blob([ta.value], { type: 'text/plain;charset=utf-8' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = 'vpn-links.txt';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('\u0424\u0430\u0439\u043B vpn-links.txt \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D');
+    }
+    function applyLinkFilters() {
+      var input = document.getElementById('node-search');
+      var q = input ? (input.value || '').trim().toLowerCase() : '';
+      var items = document.querySelectorAll('#links-list .item');
+      var shown = 0;
+      for (var j = 0; j < items.length; j++) {
+        var el = items[j];
+        var p = el.getAttribute('data-proto') || '';
+        var c = el.getAttribute('data-country') || '';
+        var s = el.getAttribute('data-search') || '';
+        var okProto = activeProto === 'all' || p === activeProto;
+        var okCountry = activeCountry === 'all' || c === activeCountry;
+        var okQuery = !q || s.indexOf(q) !== -1;
+        var visible = okProto && okCountry && okQuery;
+        el.classList.toggle('hidden', !visible);
+        if (visible) shown += 1;
+      }
+      var cnt = document.getElementById('links-count');
+      if (cnt) cnt.textContent = String(shown);
+    }
     function filterProto(proto) {
+      activeProto = proto;
       var tabs = document.querySelectorAll('#proto-tabs .chip');
       for (var i = 0; i < tabs.length; i++) {
         tabs[i].classList.toggle('on', tabs[i].getAttribute('data-proto') === proto);
       }
-      var items = document.querySelectorAll('#links-list .item');
-      for (var j = 0; j < items.length; j++) {
-        var p = items[j].getAttribute('data-proto') || '';
-        items[j].classList.toggle('hidden', proto !== 'all' && p !== proto);
-      }
+      applyLinkFilters();
     }
+    function filterCountry(country) {
+      activeCountry = country;
+      var tabs = document.querySelectorAll('#country-tabs .chip');
+      for (var i = 0; i < tabs.length; i++) {
+        tabs[i].classList.toggle('on', tabs[i].getAttribute('data-country') === country);
+      }
+      applyLinkFilters();
+    }
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape') toggleQrModal(false);
+    });
     (function detectOs() {
       var ua = (navigator.userAgent || '').toLowerCase();
       var label = '';
@@ -5321,8 +5953,13 @@ function safeHref(url) {
 }
 function renderRedeemPage(data) {
   const title = data.brandTitle?.trim() || "Xray Reality VPN";
+  const palette = ACCENT_PALETTES[data.accentPreset || "mint"] || ACCENT_PALETTES.mint;
   const safeCode = escapeHtml2(data.code);
   const safeTitle = escapeHtml2(title);
+  const safeLogo = escapeHtml2((data.logoGlyph || "V").trim().slice(0, 4) || "V");
+  const safeFooter = escapeHtml2(
+    data.footerText?.trim() || "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u0435 \u0441\u0441\u044B\u043B\u043A\u0443 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 \u2014 \u043F\u043E\u0432\u0442\u043E\u0440\u043D\u043E \u043A\u043E\u0434 \u043C\u043E\u0436\u0435\u0442 \u043D\u0435 \u043F\u043E\u043D\u0430\u0434\u043E\u0431\u0438\u0442\u044C\u0441\u044F."
+  );
   const plan = data.planSummary;
   const limitText = plan ? plan.trafficLimitGb ? `${plan.trafficLimitGb} \u0413\u0411` : "\u0411\u0435\u0437\u043B\u0438\u043C\u0438\u0442" : "";
   const durationText = plan ? plan.durationDays ? `${plan.durationDays} \u0434\u043D.` : "\u0411\u0435\u0441\u0441\u0440\u043E\u0447\u043D\u043E" : "";
@@ -5336,8 +5973,8 @@ function renderRedeemPage(data) {
   <title>${safeTitle} \u2014 \u0410\u043A\u0442\u0438\u0432\u0430\u0446\u0438\u044F \u043A\u043E\u0434\u0430</title>
   <style>
     :root {
-      --accent: #5EE6C1;
-      --accent-ink: #04221A;
+      --accent: ${palette.accent};
+      --accent-ink: ${palette.ink};
       --ink: #EEF2F6;
       --ink-2: rgba(238, 242, 246, .64);
       --ink-3: rgba(238, 242, 246, .38);
@@ -5346,7 +5983,7 @@ function renderRedeemPage(data) {
       --glass-strong: rgba(255, 255, 255, .14);
       --edge: rgba(255, 255, 255, .18);
       --shine: rgba(255, 255, 255, .28);
-      --orb: rgba(94, 230, 193, .22);
+      --orb: ${palette.orb};
       --shadow: 0 20px 50px rgba(0, 0, 0, .45);
       --danger: #ff7b7b;
     }
@@ -5469,7 +6106,7 @@ function renderRedeemPage(data) {
     <div class="glass">
       <div class="head">
         <div class="brand">
-          <div class="logo">V</div>
+          <div class="logo">${safeLogo}</div>
           <div>
             <h1>${safeTitle}</h1>
             <div class="sub">\u0410\u043A\u0442\u0438\u0432\u0430\u0446\u0438\u044F \u0434\u043E\u0441\u0442\u0443\u043F\u0430 \u043F\u043E \u043A\u043E\u0434\u0443</div>
@@ -5477,6 +6114,8 @@ function renderRedeemPage(data) {
         </div>
         <button type="button" class="chip" id="theme-btn" onclick="toggleTheme()">\u0421\u0432\u0435\u0442\u043B\u0430\u044F</button>
       </div>
+
+      ${data.maintenanceMode ? `<div class="err" style="border-color:rgba(251,191,36,.45);background:rgba(251,191,36,.12);color:#fbbf24"><strong>\u0412\u0435\u0434\u0443\u0442\u0441\u044F \u0442\u0435\u0445\u043D\u0438\u0447\u0435\u0441\u043A\u0438\u0435 \u0440\u0430\u0431\u043E\u0442\u044B</strong><div style="margin-top:3px;color:var(--ink-2)">${escapeHtml2(data.maintenanceMessage || "\u0421\u043A\u043E\u0440\u043E \u0432\u0441\u0451 \u0432\u0435\u0440\u043D\u0451\u0442\u0441\u044F \u0432 \u0448\u0442\u0430\u0442\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C.")}</div></div>` : ""}
 
       <div class="code-box">${safeCode}</div>
 
@@ -5520,7 +6159,7 @@ function renderRedeemPage(data) {
     </div>
 
     <div class="foot">
-      ${data.supportUrl ? `\u041D\u0443\u0436\u043D\u0430 \u043F\u043E\u043C\u043E\u0449\u044C? <a href="${safeHref(data.supportUrl)}" target="_blank" rel="noopener noreferrer">\u041F\u043E\u0434\u0434\u0435\u0440\u0436\u043A\u0430</a>` : "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u0435 \u0441\u0441\u044B\u043B\u043A\u0443 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 \u2014 \u043F\u043E\u0432\u0442\u043E\u0440\u043D\u043E \u043A\u043E\u0434 \u043C\u043E\u0436\u0435\u0442 \u043D\u0435 \u043F\u043E\u043D\u0430\u0434\u043E\u0431\u0438\u0442\u044C\u0441\u044F."}
+      ${safeFooter}${data.supportUrl ? ` \xB7 <a href="${safeHref(data.supportUrl)}" target="_blank" rel="noopener noreferrer">\u041F\u043E\u0434\u0434\u0435\u0440\u0436\u043A\u0430</a>` : ""}${data.showStatusLink !== false ? ` \xB7 <a href="/status" target="_blank" rel="noopener noreferrer">\u0421\u0442\u0430\u0442\u0443\u0441 \u0441\u0435\u0442\u0438</a>` : ""}
     </div>
   </div>
 
@@ -5648,7 +6287,17 @@ function listVpsBundleFiles() {
 }
 
 // server.ts
-var PORT = Number(process.env.PORT || 3e3);
+function readCliArg(flag) {
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && typeof process.argv[idx + 1] === "string") {
+    return process.argv[idx + 1];
+  }
+  const eq = process.argv.find((a) => a.startsWith(`${flag}=`));
+  return eq ? eq.slice(flag.length + 1) : void 0;
+}
+var cliPort = Number(readCliArg("--port"));
+var PORT = Number.isFinite(cliPort) && cliPort > 0 ? cliPort : Number(process.env.PORT || 3e3);
+var HOST = readCliArg("--host") || "0.0.0.0";
 var SESSION_COOKIE_NAME = "xray_panel_session";
 var IS_SERVERLESS2 = process.env.NETLIFY === "true" || process.env.SERVERLESS === "true" || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
 var app = express();
@@ -6075,7 +6724,22 @@ var updateSettingsSchema = z.object({
     publicKey: z.string().trim().max(128),
     addresses: z.array(z.string().trim().min(1).max(64)).max(6),
     mtu: z.number().int().min(1e3).max(1500)
-  }).optional()
+  }).optional(),
+  branding: z.object({
+    accentPreset: z.enum(["mint", "cyan", "violet", "amber", "rose"]),
+    logoGlyph: z.string().trim().min(1).max(2),
+    footerText: z.string().max(120),
+    showStatusLink: z.boolean()
+  }).optional(),
+  maintenanceMode: z.boolean().optional(),
+  maintenanceMessage: z.string().max(240).optional(),
+  automation: z.object({
+    expiringWarningDays: z.number().int().min(1).max(60),
+    trafficAlertPercent: z.number().int().min(10).max(100),
+    autoDisableUnreachableNodes: z.boolean(),
+    lastRunAt: z.string().nullable().optional()
+  }).optional(),
+  welcomeMessageTemplate: z.string().max(600).optional()
 });
 var squadSchema = z.object({
   name: z.string().trim().min(2).max(64),
@@ -6347,6 +7011,11 @@ app.post("/api/auth/login", verifyCsrfProtection, (req, res) => {
     ip,
     outcome: "success"
   });
+  void dispatchWebhooks(
+    "admin.login",
+    `\u0412\u0445\u043E\u0434: ${matchedAdmin.username} (${matchedAdmin.role}) \xB7 IP ${ip}`,
+    { username: matchedAdmin.username, role: matchedAdmin.role, ip }
+  );
   res.json({
     authenticated: true,
     adminId: safe.id,
@@ -6406,7 +7075,7 @@ function findUserBySubToken(token) {
   return db.users.find((u) => {
     const a = Buffer.from(u.subToken);
     const b = Buffer.from(token);
-    return a.length === b.length && crypto7.timingSafeEqual(a, b);
+    return a.length === b.length && crypto8.timingSafeEqual(a, b);
   });
 }
 function findServerByShareToken(token) {
@@ -6416,7 +7085,7 @@ function findServerByShareToken(token) {
     if (!s.shareToken) return false;
     const a = Buffer.from(s.shareToken);
     const b = Buffer.from(token);
-    return a.length === b.length && crypto7.timingSafeEqual(a, b);
+    return a.length === b.length && crypto8.timingSafeEqual(a, b);
   });
 }
 function buildHappMetaForServer(srv, baseUrl) {
@@ -6615,9 +7284,18 @@ app.get("/sub/:token", async (req, res) => {
   }
   const db = loadDb();
   const hideDead = Boolean(db.settings.hideUnreachableInSub);
-  const allowedServers = db.servers.filter((s) => s.enabled && user.allowedServerIds.includes(s.id) && (!hideDead || s.healthStatus !== "unreachable")).map(serverToSubTarget);
+  const rawProfileId = typeof req.query.profile === "string" ? req.query.profile.trim() : "";
+  const selectedProfile = rawProfileId ? (db.subProfiles || []).find((p) => p.id === rawProfileId) || null : null;
+  const candidateServers = db.servers.filter(
+    (s) => s.enabled && user.allowedServerIds.includes(s.id) && (!hideDead || s.healthStatus !== "unreachable")
+  );
+  const allowedServers = (selectedProfile ? applySubProfileFilter(candidateServers, selectedProfile) : candidateServers).map(serverToSubTarget);
   const baseUrl = resolvePublicBaseUrl(req);
-  const subscriptionUrl = `${baseUrl}/api/sub/${user.subToken}`;
+  const profileQuery = selectedProfile ? `?profile=${encodeURIComponent(selectedProfile.id)}` : "";
+  const subscriptionUrl = `${baseUrl}/api/sub/${user.subToken}${profileQuery}`;
+  const happFormatQuery = selectedProfile ? `?format=happ&profile=${encodeURIComponent(selectedProfile.id)}` : "?format=happ";
+  const clashFormatQuery = selectedProfile ? `?format=clash&profile=${encodeURIComponent(selectedProfile.id)}` : "?format=clash";
+  const singboxFormatQuery = selectedProfile ? `?format=singbox&profile=${encodeURIComponent(selectedProfile.id)}` : "?format=singbox";
   const happMeta = buildHappMetaForUser(user, baseUrl);
   const qrDataUrl = await QRCode.toDataURL(subscriptionUrl, {
     width: 240,
@@ -6625,10 +7303,24 @@ app.get("/sub/:token", async (req, res) => {
     color: { dark: "#0f172a", light: "#f8fafc" },
     errorCorrectionLevel: "M"
   });
+  const nowMs = Date.now();
+  const userStatus = getUserStatus(user);
+  const expMs = user.expiresAt ? Date.parse(`${user.expiresAt}T23:59:59Z`) : NaN;
+  const isExpiringSoon = !Number.isNaN(expMs) && expMs >= nowMs && expMs - nowMs <= 7 * 86400 * 1e3;
+  const activeAnnouncements = (db.announcements || []).filter((a) => {
+    if (!a.enabled) return false;
+    if (a.expiresAt) {
+      const ae = Date.parse(`${a.expiresAt}T23:59:59Z`);
+      if (!Number.isNaN(ae) && ae < nowMs) return false;
+    }
+    if (a.target === "active" && userStatus !== "active") return false;
+    if (a.target === "expiring_7d" && !isExpiringSoon) return false;
+    return true;
+  }).sort((a, b) => Number(b.pinned) - Number(a.pinned));
   const html = renderPublicSubPage({
     profileTitle: happMeta.profileTitle,
     userName: user.name,
-    status: getUserStatus(user),
+    status: userStatus,
     onHold: Boolean(user.onHold),
     onHoldDays: user.onHoldDays ?? null,
     maxDevices: user.maxDevices ?? null,
@@ -6640,12 +7332,24 @@ app.get("/sub/:token", async (req, res) => {
     announceText: happMeta.announceText,
     supportUrl: happMeta.supportUrl,
     subscriptionUrl,
-    happDeepLink: buildHappAddDeepLink(`${subscriptionUrl}?format=happ`),
+    happDeepLink: buildHappAddDeepLink(`${baseUrl}/api/sub/${user.subToken}${happFormatQuery}`),
     happRoutingDeepLink: buildHappRoutingDeepLink(happMeta.routingPreset),
-    clashUrl: `${subscriptionUrl}?format=clash`,
-    singboxUrl: `${subscriptionUrl}?format=singbox`,
+    clashUrl: `${baseUrl}/api/sub/${user.subToken}${clashFormatQuery}`,
+    singboxUrl: `${baseUrl}/api/sub/${user.subToken}${singboxFormatQuery}`,
     qrDataUrl,
-    links: isUserEligibleForConfig(user) ? buildAllProtocolLinks(user, allowedServers) : []
+    links: isUserEligibleForConfig(user) ? buildAllProtocolLinks(user, allowedServers) : [],
+    accentPreset: db.settings.branding?.accentPreset || "mint",
+    logoGlyph: db.settings.branding?.logoGlyph || "V",
+    footerText: db.settings.branding?.footerText || "",
+    showStatusLink: db.settings.branding?.showStatusLink !== false,
+    maintenanceMode: Boolean(db.settings.maintenanceMode),
+    maintenanceMessage: db.settings.maintenanceMessage || "",
+    announcements: activeAnnouncements.map((a) => ({
+      title: a.title,
+      message: a.message,
+      linkUrl: a.linkUrl,
+      pinned: a.pinned
+    }))
   });
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.send(html);
@@ -6667,7 +7371,12 @@ app.get("/api/sub/:token", (req, res) => {
   }
   const db = loadDb();
   const hideDead = Boolean(db.settings.hideUnreachableInSub);
-  const allowedServers = db.servers.filter((s) => s.enabled && user.allowedServerIds.includes(s.id) && (!hideDead || s.healthStatus !== "unreachable")).map(serverToSubTarget);
+  const rawProfileId = typeof req.query.profile === "string" ? req.query.profile.trim() : "";
+  const selectedProfile = rawProfileId ? (db.subProfiles || []).find((p) => p.id === rawProfileId) || null : null;
+  const candidateServers = db.servers.filter(
+    (s) => s.enabled && user.allowedServerIds.includes(s.id) && (!hideDead || s.healthStatus !== "unreachable")
+  );
+  const allowedServers = (selectedProfile ? applySubProfileFilter(candidateServers, selectedProfile) : candidateServers).map(serverToSubTarget);
   if (allowedServers.length === 0) {
     res.status(404).type("text/plain").send("No active servers assigned to this subscription");
     return;
@@ -6809,13 +7518,22 @@ app.get("/redeem/:code", (req, res) => {
   const invite = invites.find((i) => i.code.toUpperCase() === rawCode);
   const brandTitle = db.settings.subProfileTitle || "Xray Reality VPN";
   const supportUrl = db.settings.subSupportUrl || "";
+  const redeemBrand = {
+    accentPreset: db.settings.branding?.accentPreset || "mint",
+    logoGlyph: db.settings.branding?.logoGlyph || "V",
+    footerText: db.settings.branding?.footerText || "",
+    showStatusLink: db.settings.branding?.showStatusLink !== false,
+    maintenanceMode: Boolean(db.settings.maintenanceMode),
+    maintenanceMessage: db.settings.maintenanceMessage || ""
+  };
   if (!invite) {
     res.status(404).type("html").send(
       renderRedeemPage({
         brandTitle,
         code: rawCode || "\u2014",
         error: inviteFailureMessage("not_found"),
-        supportUrl
+        supportUrl,
+        ...redeemBrand
       })
     );
     return;
@@ -6827,7 +7545,8 @@ app.get("/redeem/:code", (req, res) => {
         brandTitle,
         code: invite.code,
         error: inviteFailureMessage(check.reason),
-        supportUrl
+        supportUrl,
+        ...redeemBrand
       })
     );
     return;
@@ -6837,6 +7556,7 @@ app.get("/redeem/:code", (req, res) => {
       brandTitle,
       code: invite.code,
       supportUrl,
+      ...redeemBrand,
       planSummary: {
         planName: invite.planName,
         trafficLimitGb: invite.trafficLimitGb,
@@ -6897,7 +7617,7 @@ app.post("/api/redeem/:code", async (req, res) => {
   }
   const bodyParsed = z.object({ userName: z.string().max(40).optional() }).safeParse(req.body || {});
   const cleanedName = bodyParsed.success ? (bodyParsed.data.userName || "").replace(/[^\p{L}\p{N}._\- ]/gu, "").trim().slice(0, 32) : "";
-  const suffix = crypto7.randomBytes(2).toString("hex");
+  const suffix = crypto8.randomBytes(2).toString("hex");
   const userName = cleanedName ? `${cleanedName}` : `guest-${suffix}`;
   const finalName = db.users.some((u) => u.name.toLowerCase() === userName.toLowerCase()) ? `${userName}-${suffix}`.slice(0, 36) : userName;
   const owner = getOwnerAdmin();
@@ -6906,10 +7626,10 @@ app.post("/api/redeem/:code", async (req, res) => {
   const nowIso = now.toISOString();
   const expiresAt = !invite.onHold && invite.durationDays && invite.durationDays > 0 ? new Date(now.getTime() + invite.durationDays * 86400 * 1e3).toISOString().slice(0, 10) : null;
   const newUser = {
-    id: crypto7.randomUUID(),
+    id: crypto8.randomUUID(),
     name: finalName,
-    uuid: crypto7.randomUUID(),
-    subToken: crypto7.randomBytes(18).toString("base64url"),
+    uuid: crypto8.randomUUID(),
+    subToken: crypto8.randomBytes(18).toString("base64url"),
     enabled: true,
     trafficLimitGb: invite.trafficLimitGb,
     uploadBytes: 0,
@@ -6962,6 +7682,11 @@ app.post("/api/redeem/:code", async (req, res) => {
     color: { dark: "#0f172a", light: "#f8fafc" },
     errorCorrectionLevel: "M"
   });
+  void dispatchWebhooks(
+    "invite.redeemed",
+    `\u041A\u043E\u0434 ${invite.code} \u0430\u043A\u0442\u0438\u0432\u0438\u0440\u043E\u0432\u0430\u043D \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u0435\u043C ${newUser.name} (${invite.usedCount}/${invite.maxUses})`,
+    { code: invite.code, userName: newUser.name, planName: invite.planName }
+  );
   res.status(201).json({
     ok: true,
     userName: newUser.name,
@@ -6971,6 +7696,188 @@ app.post("/api/redeem/:code", async (req, res) => {
     qrDataUrl
   });
 });
+function buildPublicStatusPayload() {
+  const db = loadDb();
+  const enabledServers = db.servers.filter((s) => s.enabled);
+  const healthyNodes = enabledServers.filter((s) => s.healthStatus === "healthy").length;
+  const uptimePercent = enabledServers.length > 0 ? Math.round(healthyNodes / enabledServers.length * 100) : 100;
+  const regionMap = /* @__PURE__ */ new Map();
+  for (const s of enabledServers) {
+    const country = (s.country || "\u0414\u0440\u0443\u0433\u0438\u0435").trim();
+    const row = regionMap.get(country) || {
+      total: 0,
+      healthy: 0,
+      degraded: 0,
+      unreachable: 0,
+      pings: []
+    };
+    row.total += 1;
+    if (s.healthStatus === "healthy") row.healthy += 1;
+    else if (s.healthStatus === "degraded") row.degraded += 1;
+    else if (s.healthStatus === "unreachable") row.unreachable += 1;
+    if (typeof s.latencyMs === "number" && Number.isFinite(s.latencyMs)) row.pings.push(s.latencyMs);
+    regionMap.set(country, row);
+  }
+  const regions = Array.from(regionMap.entries()).map(([country, r]) => ({
+    country,
+    total: r.total,
+    healthy: r.healthy,
+    degraded: r.degraded,
+    unreachable: r.unreachable,
+    avgLatencyMs: r.pings.length > 0 ? Math.round(r.pings.reduce((a, b) => a + b, 0) / r.pings.length) : null
+  })).sort((a, b) => b.total - a.total);
+  const nowMs = Date.now();
+  const announcements = (db.announcements || []).filter((a) => {
+    if (!a.enabled) return false;
+    if (a.expiresAt) {
+      const ae = Date.parse(`${a.expiresAt}T23:59:59Z`);
+      if (!Number.isNaN(ae) && ae < nowMs) return false;
+    }
+    return a.target === "all";
+  }).sort((a, b) => Number(b.pinned) - Number(a.pinned)).slice(0, 5).map((a) => ({ title: a.title, message: a.message, pinned: a.pinned, createdAt: a.createdAt }));
+  return {
+    brandTitle: db.settings.subProfileTitle || "Xray Reality VPN",
+    logoGlyph: db.settings.branding?.logoGlyph || "V",
+    accentPreset: db.settings.branding?.accentPreset || "mint",
+    footerText: db.settings.branding?.footerText || "",
+    supportUrl: db.settings.subSupportUrl || "",
+    maintenanceMode: Boolean(db.settings.maintenanceMode),
+    maintenanceMessage: db.settings.maintenanceMessage || "",
+    checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    uptimePercent,
+    totalNodes: enabledServers.length,
+    healthyNodes,
+    regions,
+    announcements
+  };
+}
+app.get("/status", (_req, res) => {
+  const html = renderPublicStatusPage(buildPublicStatusPayload());
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.send(html);
+});
+app.get("/api/public/status", (_req, res) => {
+  const payload = buildPublicStatusPayload();
+  res.setHeader("Cache-Control", "public, max-age=30");
+  res.json({
+    title: payload.brandTitle,
+    status: payload.maintenanceMode ? "maintenance" : payload.totalNodes === 0 ? "empty" : payload.healthyNodes === payload.totalNodes ? "operational" : payload.healthyNodes > 0 ? "degraded" : "outage",
+    maintenanceMode: payload.maintenanceMode,
+    maintenanceMessage: payload.maintenanceMessage,
+    uptimePercent: payload.uptimePercent,
+    totalNodes: payload.totalNodes,
+    healthyNodes: payload.healthyNodes,
+    checkedAt: payload.checkedAt,
+    regions: payload.regions,
+    announcements: payload.announcements
+  });
+});
+app.get("/api/public/badge.svg", (req, res) => {
+  const payload = buildPublicStatusPayload();
+  const label = typeof req.query.label === "string" && req.query.label.trim() ? req.query.label.trim().slice(0, 20) : "VPN";
+  let value = `${payload.uptimePercent}% online`;
+  let tone = "ok";
+  if (payload.maintenanceMode) {
+    value = "maintenance";
+    tone = "warn";
+  } else if (payload.totalNodes === 0) {
+    value = "ready";
+    tone = "ok";
+  } else if (payload.healthyNodes === 0) {
+    value = "offline";
+    tone = "bad";
+  } else if (payload.healthyNodes < payload.totalNodes) {
+    value = `${payload.healthyNodes}/${payload.totalNodes} online`;
+    tone = "warn";
+  }
+  const svg = renderStatusBadgeSvg({
+    label,
+    value,
+    accentPreset: payload.accentPreset,
+    maintenanceMode: payload.maintenanceMode,
+    tone
+  });
+  res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
+  res.setHeader("Cache-Control", "public, max-age=60");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.send(svg);
+});
+async function sendSingleWebhook(rule, event, summary, details = {}) {
+  const db = loadDb();
+  let rawUrl = "";
+  try {
+    rawUrl = decryptSecret(rule.urlEncrypted);
+  } catch {
+    return { ok: false, statusCode: null, error: "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0440\u0430\u0441\u0448\u0438\u0444\u0440\u043E\u0432\u0430\u0442\u044C URL \u0432\u0435\u0431\u0445\u0443\u043A\u0430." };
+  }
+  const urlCheck = validateWebhookUrl(rawUrl);
+  if (!urlCheck.ok) {
+    return { ok: false, statusCode: null, error: urlCheck.error };
+  }
+  const body = buildWebhookPayload(rule, event, summary, details);
+  const headers = { "Content-Type": "application/json" };
+  if (rule.secretEncrypted) {
+    try {
+      const secret = decryptSecret(rule.secretEncrypted);
+      if (secret) headers["X-Panel-Signature"] = `sha256=${signWebhookBody(body, secret)}`;
+    } catch {
+    }
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7e3);
+  let statusCode = null;
+  let error = null;
+  let ok = false;
+  try {
+    const resp = await fetch(urlCheck.url.toString(), {
+      method: "POST",
+      headers,
+      body,
+      redirect: "error",
+      signal: controller.signal
+    });
+    statusCode = resp.status;
+    ok = resp.ok;
+    if (!resp.ok) error = `HTTP ${resp.status}`;
+  } catch (err) {
+    error = err instanceof Error ? err.message : "\u041E\u0448\u0438\u0431\u043A\u0430 \u043E\u0442\u043F\u0440\u0430\u0432\u043A\u0438 \u0432\u0435\u0431\u0445\u0443\u043A\u0430";
+  } finally {
+    clearTimeout(timer);
+  }
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  rule.lastStatus = statusCode;
+  rule.lastSentAt = nowIso;
+  rule.lastError = error;
+  rule.updatedAt = nowIso;
+  if (!Array.isArray(db.webhookDeliveries)) db.webhookDeliveries = [];
+  db.webhookDeliveries.unshift({
+    id: `whd-${crypto8.randomBytes(5).toString("hex")}`,
+    ruleId: rule.id,
+    ruleName: rule.name,
+    event,
+    ok,
+    statusCode,
+    error,
+    summary: summary.slice(0, 180),
+    createdAt: nowIso
+  });
+  if (db.webhookDeliveries.length > 100) {
+    db.webhookDeliveries = db.webhookDeliveries.slice(0, 100);
+  }
+  saveDb();
+  return { ok, statusCode, error };
+}
+async function dispatchWebhooks(event, summary, details = {}) {
+  const db = loadDb();
+  const rules = (db.webhooks || []).filter((r) => r.enabled && r.events.includes(event));
+  let count = 0;
+  for (const r of rules) {
+    count += 1;
+    await sendSingleWebhook(r, event, summary, details).catch(() => {
+    });
+  }
+  return count;
+}
 app.use("/api", (req, res, next) => {
   if (req.path === "/health" || req.path === "/auth/status" || req.path === "/auth/setup" || req.path === "/auth/login" || req.path === "/auth/logout" || req.path.startsWith("/sub/") || req.path.startsWith("/redeem/")) {
     next();
@@ -7251,7 +8158,7 @@ app.post("/api/admins", requireOwner, (req, res) => {
     ...parsed.data.permissions || {}
   };
   const newAdmin = {
-    id: `adm-${crypto7.randomUUID().slice(0, 8)}`,
+    id: `adm-${crypto8.randomUUID().slice(0, 8)}`,
     username: parsed.data.username,
     passwordHash: hash,
     passwordSalt: salt,
@@ -7468,7 +8375,7 @@ app.post("/api/servers", requireOwner, async (req, res) => {
   const sid = parsed.data.shortIds?.[0] ? parsed.data.shortIds : [generateShortId(8)];
   const ssCipher = parsed.data.ssCipher || "2022-blake3-aes-256-gcm";
   const newServer = {
-    id: `srv-${crypto7.randomUUID().slice(0, 8)}`,
+    id: `srv-${crypto8.randomUUID().slice(0, 8)}`,
     name: parsed.data.name,
     address: parsed.data.address,
     country: parsed.data.country.toUpperCase(),
@@ -7523,8 +8430,8 @@ app.post("/api/servers", requireOwner, async (req, res) => {
     trojanSni: parsed.data.trojanSni?.trim() || parsed.data.sni,
     trojanAllowInsecure: parsed.data.trojanAllowInsecure ?? false,
     shareEnabled: true,
-    shareToken: crypto7.randomBytes(18).toString("base64url"),
-    shareUuid: crypto7.randomUUID(),
+    shareToken: crypto8.randomBytes(18).toString("base64url"),
+    shareUuid: crypto8.randomUUID(),
     shareSsPassword: generateShadowsocks2022Key(ssCipher),
     shareHy2Password: generateHysteriaPassword(18),
     shareTrojanPassword: generateTrojanPassword(20),
@@ -7723,7 +8630,7 @@ app.delete("/api/servers/:id", requireOwner, (req, res) => {
 });
 function createExternalStoredServer(node, opts) {
   return {
-    id: `srv-${crypto7.randomUUID().slice(0, 8)}`,
+    id: `srv-${crypto8.randomUUID().slice(0, 8)}`,
     name: node.name.slice(0, 64),
     address: node.host,
     country: node.countryCode || "UN",
@@ -7782,8 +8689,8 @@ function createExternalStoredServer(node, opts) {
     trojanSni: node.sni || node.host,
     trojanAllowInsecure: Boolean(node.allowInsecure),
     shareEnabled: true,
-    shareToken: crypto7.randomBytes(18).toString("base64url"),
-    shareUuid: crypto7.randomUUID(),
+    shareToken: crypto8.randomBytes(18).toString("base64url"),
+    shareUuid: crypto8.randomUUID(),
     shareSsPassword: "",
     shareHy2Password: "",
     shareTrojanPassword: "",
@@ -7938,7 +8845,7 @@ app.post("/api/sub-sources", async (req, res) => {
   }
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const src = {
-    id: `subsrc-${crypto7.randomUUID().slice(0, 8)}`,
+    id: `subsrc-${crypto8.randomUUID().slice(0, 8)}`,
     name: parsed.data.name,
     urlEncrypted: encryptSecret(parsed.data.url),
     urlPreview: previewSubUrl(parsed.data.url),
@@ -8330,7 +9237,7 @@ app.post("/api/plans", (req, res) => {
   if (!Array.isArray(db.plans)) db.plans = [];
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const plan = {
-    id: `plan-${crypto7.randomBytes(6).toString("hex")}`,
+    id: `plan-${crypto8.randomBytes(6).toString("hex")}`,
     name: parsed.data.name,
     description: parsed.data.description || "",
     trafficLimitGb: parsed.data.trafficLimitGb && parsed.data.trafficLimitGb > 0 ? parsed.data.trafficLimitGb : null,
@@ -8464,7 +9371,7 @@ app.post("/api/invites", (req, res) => {
     }
     existingCodes.add(code.toUpperCase());
     const item = {
-      id: `inv-${crypto7.randomBytes(6).toString("hex")}`,
+      id: `inv-${crypto8.randomBytes(6).toString("hex")}`,
       code,
       planId: plan?.id ?? null,
       planName: plan?.name || parsed.data.planName || "\u0418\u043D\u0434\u0438\u0432\u0438\u0434\u0443\u0430\u043B\u044C\u043D\u044B\u0439 \u0434\u043E\u0441\u0442\u0443\u043F",
@@ -8537,6 +9444,30 @@ app.delete("/api/invites/:id", (req, res) => {
   }
   saveDb();
   res.json({ ok: true });
+});
+app.post("/api/invites/prune", (req, res) => {
+  const actor = req.adminAccount;
+  if (actor.role !== "owner" && !actor.permissions?.canManageSubscriptions) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432." });
+    return;
+  }
+  const db = loadDb();
+  const before = (db.invites || []).length;
+  db.invites = (db.invites || []).filter((inv) => isInviteRedeemable(inv).ok);
+  const removed = before - db.invites.length;
+  if (removed > 0) {
+    saveDb();
+    addAudit({
+      ...auditActor(req),
+      action: "invite.pruned",
+      target: `${removed} code(s)`,
+      objectType: "invite",
+      objectId: "prune",
+      detail: `Removed ${removed} expired/used/disabled invite code(s)`,
+      outcome: "success"
+    });
+  }
+  res.json({ removed, remaining: db.invites.length });
 });
 app.get("/api/analytics", (req, res) => {
   const actor = req.adminAccount;
@@ -8640,6 +9571,824 @@ app.get("/api/analytics", (req, res) => {
   };
   res.json(summary);
 });
+var webhookEventEnum = z.enum([
+  "user.created",
+  "user.expired",
+  "user.over_limit",
+  "invite.redeemed",
+  "server.down",
+  "server.recovered",
+  "backup.created",
+  "admin.login",
+  "panel.digest",
+  "panel.test"
+]);
+var webhookCreateSchema = z.object({
+  name: z.string().trim().min(2).max(48),
+  kind: z.enum(["telegram", "discord", "generic"]),
+  url: z.string().trim().min(8).max(500),
+  telegramChatId: z.string().trim().max(64).optional(),
+  secret: z.string().max(128).optional(),
+  events: z.array(webhookEventEnum).min(1).max(12),
+  enabled: z.boolean().optional()
+});
+app.get("/api/webhooks", requireOwner, (_req, res) => {
+  const db = loadDb();
+  res.json({
+    webhooks: (db.webhooks || []).map(toSafeWebhook),
+    deliveries: (db.webhookDeliveries || []).slice(0, 50)
+  });
+});
+app.post("/api/webhooks", requireOwner, (req, res) => {
+  const parsed = webhookCreateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u044B \u0432\u0435\u0431\u0445\u0443\u043A\u0430." });
+    return;
+  }
+  const urlCheck = validateWebhookUrl(parsed.data.url);
+  if (!urlCheck.ok) {
+    res.status(400).json({ error: urlCheck.error });
+    return;
+  }
+  const db = loadDb();
+  if (!Array.isArray(db.webhooks)) db.webhooks = [];
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const rule = {
+    id: `wh-${crypto8.randomBytes(6).toString("hex")}`,
+    name: parsed.data.name,
+    kind: parsed.data.kind,
+    urlEncrypted: encryptSecret(urlCheck.url.toString()),
+    urlPreview: maskWebhookUrl(urlCheck.url.toString()),
+    telegramChatId: parsed.data.telegramChatId || "",
+    secretEncrypted: parsed.data.secret?.trim() ? encryptSecret(parsed.data.secret.trim()) : void 0,
+    events: Array.from(new Set(parsed.data.events)),
+    enabled: parsed.data.enabled ?? true,
+    lastStatus: null,
+    lastSentAt: null,
+    lastError: null,
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+  db.webhooks.unshift(rule);
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "webhook.created",
+    target: rule.name,
+    objectType: "webhook",
+    objectId: rule.id,
+    detail: `Kind=${rule.kind}, Events=${rule.events.join(",")}`,
+    outcome: "success"
+  });
+  res.status(201).json({ webhook: toSafeWebhook(rule) });
+});
+app.patch("/api/webhooks/:id", requireOwner, (req, res) => {
+  const db = loadDb();
+  const rule = (db.webhooks || []).find((w) => w.id === req.params.id);
+  if (!rule) {
+    res.status(404).json({ error: "\u0412\u0435\u0431\u0445\u0443\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
+    return;
+  }
+  const parsed = webhookCreateSchema.partial().safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0435 \u0434\u0430\u043D\u043D\u044B\u0435 \u0432\u0435\u0431\u0445\u0443\u043A\u0430." });
+    return;
+  }
+  if (parsed.data.name !== void 0) rule.name = parsed.data.name;
+  if (parsed.data.kind !== void 0) rule.kind = parsed.data.kind;
+  if (parsed.data.telegramChatId !== void 0) rule.telegramChatId = parsed.data.telegramChatId;
+  if (parsed.data.events !== void 0) rule.events = Array.from(new Set(parsed.data.events));
+  if (parsed.data.enabled !== void 0) rule.enabled = parsed.data.enabled;
+  if (parsed.data.url !== void 0) {
+    const check = validateWebhookUrl(parsed.data.url);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    rule.urlEncrypted = encryptSecret(check.url.toString());
+    rule.urlPreview = maskWebhookUrl(check.url.toString());
+  }
+  if (parsed.data.secret !== void 0 && parsed.data.secret.trim()) {
+    rule.secretEncrypted = encryptSecret(parsed.data.secret.trim());
+  }
+  rule.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveDb();
+  res.json({ webhook: toSafeWebhook(rule) });
+});
+app.delete("/api/webhooks/:id", requireOwner, (req, res) => {
+  const db = loadDb();
+  const before = (db.webhooks || []).length;
+  db.webhooks = (db.webhooks || []).filter((w) => w.id !== req.params.id);
+  if (db.webhooks.length === before) {
+    res.status(404).json({ error: "\u0412\u0435\u0431\u0445\u0443\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
+    return;
+  }
+  saveDb();
+  res.json({ ok: true });
+});
+app.post("/api/webhooks/:id/test", requireOwner, async (req, res) => {
+  const db = loadDb();
+  const rule = (db.webhooks || []).find((w) => w.id === req.params.id);
+  if (!rule) {
+    res.status(404).json({ error: "\u0412\u0435\u0431\u0445\u0443\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
+    return;
+  }
+  const result = await sendSingleWebhook(
+    rule,
+    "panel.test",
+    `\u0422\u0435\u0441\u0442\u043E\u0432\u0430\u044F \u043E\u0442\u043F\u0440\u0430\u0432\u043A\u0430 \u0438\u0437 \u043F\u0430\u043D\u0435\u043B\u0438 \u043E\u0442 ${req.adminAccount.username}.`,
+    { actor: req.adminAccount.username }
+  );
+  res.json({ ...result, webhook: toSafeWebhook(rule) });
+});
+app.post("/api/webhooks/test-all", requireOwner, async (req, res) => {
+  const db = loadDb();
+  const enabledRules = (db.webhooks || []).filter((w) => w.enabled);
+  if (enabledRules.length === 0) {
+    res.json({ total: 0, ok: 0, failed: 0, results: [] });
+    return;
+  }
+  const results = [];
+  let okCount = 0;
+  for (const rule of enabledRules) {
+    const r = await sendSingleWebhook(
+      rule,
+      "panel.test",
+      `\u041C\u0430\u0441\u0441\u043E\u0432\u044B\u0439 \u0442\u0435\u0441\u0442 \u0432\u0435\u0431\u0445\u0443\u043A\u043E\u0432 \u043E\u0442 ${req.adminAccount.username}.`,
+      { actor: req.adminAccount.username, batch: true }
+    );
+    if (r.ok) okCount += 1;
+    results.push({ id: rule.id, name: rule.name, ok: r.ok, statusCode: r.statusCode, error: r.error });
+  }
+  addAudit({
+    ...auditActor(req),
+    action: "webhooks.test_all",
+    target: "webhooks",
+    objectType: "system",
+    objectId: "webhooks",
+    detail: `\u041F\u0440\u043E\u0432\u0435\u0440\u0435\u043D\u043E: ${enabledRules.length}, \u0443\u0441\u043F\u0435\u0448\u043D\u043E: ${okCount}, \u043E\u0448\u0438\u0431\u043E\u043A: ${enabledRules.length - okCount}`,
+    outcome: okCount === enabledRules.length ? "success" : "error"
+  });
+  res.json({
+    total: enabledRules.length,
+    ok: okCount,
+    failed: enabledRules.length - okCount,
+    results
+  });
+});
+app.post("/api/webhooks/deliveries/:id/retry", requireOwner, async (req, res) => {
+  const db = loadDb();
+  const delivery = (db.webhookDeliveries || []).find((d) => d.id === req.params.id);
+  if (!delivery) {
+    res.status(404).json({ error: "\u0417\u0430\u043F\u0438\u0441\u044C \u0434\u043E\u0441\u0442\u0430\u0432\u043A\u0438 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430." });
+    return;
+  }
+  const rule = (db.webhooks || []).find((w) => w.id === delivery.ruleId);
+  if (!rule) {
+    res.status(404).json({ error: "\u041F\u0440\u0430\u0432\u0438\u043B\u043E \u0432\u0435\u0431\u0445\u0443\u043A\u0430 \u0443\u0436\u0435 \u0443\u0434\u0430\u043B\u0435\u043D\u043E." });
+    return;
+  }
+  const result = await sendSingleWebhook(
+    rule,
+    delivery.event,
+    delivery.summary || `\u041F\u043E\u0432\u0442\u043E\u0440\u043D\u0430\u044F \u043E\u0442\u043F\u0440\u0430\u0432\u043A\u0430 \u0441\u043E\u0431\u044B\u0442\u0438\u044F ${delivery.event}`,
+    { retriedFrom: delivery.id }
+  );
+  res.json({ ...result, webhook: toSafeWebhook(rule) });
+});
+app.delete("/api/webhooks/deliveries", requireOwner, (req, res) => {
+  const db = loadDb();
+  const removed = (db.webhookDeliveries || []).length;
+  db.webhookDeliveries = [];
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "webhook.deliveries_cleared",
+    target: "deliveries",
+    objectType: "webhook",
+    detail: `Cleared=${removed}`,
+    outcome: "success"
+  });
+  res.json({ ok: true, removed });
+});
+app.post("/api/webhooks/digest", requireOwner, async (req, res) => {
+  const db = loadDb();
+  const now = /* @__PURE__ */ new Date();
+  let activeUsers = 0;
+  let expiringSoon = 0;
+  let overLimit = 0;
+  let totalTrafficBytes = 0;
+  for (const u of db.users) {
+    const st = getUserStatus(u, now);
+    if (st === "active") activeUsers += 1;
+    if (st === "over_limit") overLimit += 1;
+    totalTrafficBytes += u.uploadBytes + u.downloadBytes;
+    if (u.expiresAt) {
+      const target = Date.parse(`${u.expiresAt}T23:59:59Z`);
+      if (!Number.isNaN(target) && target >= now.getTime() && target - now.getTime() <= 7 * 86400 * 1e3) {
+        expiringSoon += 1;
+      }
+    }
+  }
+  const healthyServers = db.servers.filter((s) => s.healthStatus === "healthy").length;
+  const unreachableServers = db.servers.filter((s) => s.healthStatus === "unreachable").length;
+  const latencies = db.servers.map((s) => s.latencyMs).filter((v) => typeof v === "number" && Number.isFinite(v));
+  const avgLatencyMs = latencies.length > 0 ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : null;
+  const invitesActive = (db.invites || []).filter((i) => isInviteRedeemable(i, now).ok).length;
+  const summary = buildPanelDigestText({
+    brandTitle: db.settings.subProfileTitle || "Xray Reality VPN",
+    usersTotal: db.users.length,
+    usersActive: activeUsers,
+    usersExpiringSoon: expiringSoon,
+    usersOverLimit: overLimit,
+    trafficLabel: formatBytes(totalTrafficBytes),
+    serversTotal: db.servers.length,
+    serversHealthy: healthyServers,
+    serversUnreachable: unreachableServers,
+    avgLatencyMs,
+    invitesActive
+  });
+  const enabledRules = (db.webhooks || []).filter((w) => w.enabled);
+  const digestRules = enabledRules.filter((w) => w.events.includes("panel.digest"));
+  const targets = digestRules.length > 0 ? digestRules : enabledRules;
+  let okCount = 0;
+  let failCount = 0;
+  for (const rule of targets) {
+    const result = await sendSingleWebhook(rule, "panel.digest", summary, {
+      actor: req.adminAccount.username,
+      activeUsers,
+      totalUsers: db.users.length,
+      healthyServers,
+      totalServers: db.servers.length,
+      avgLatencyMs
+    });
+    if (result.ok) okCount += 1;
+    else failCount += 1;
+  }
+  res.json({ sent: targets.length, ok: okCount, failed: failCount, summary });
+});
+var announcementSchema = z.object({
+  title: z.string().trim().min(2).max(80),
+  message: z.string().trim().min(2).max(400),
+  target: z.enum(["all", "active", "expiring_7d"]).optional(),
+  linkUrl: z.string().trim().max(255).refine((v) => v === "" || /^https?:\/\/.+/i.test(v), "URL \u0434\u043E\u043B\u0436\u0435\u043D \u043D\u0430\u0447\u0438\u043D\u0430\u0442\u044C\u0441\u044F \u0441 http:// \u0438\u043B\u0438 https://").optional(),
+  pinned: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+  expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional()
+});
+app.get("/api/announcements", (_req, res) => {
+  const db = loadDb();
+  res.json({ announcements: db.announcements || [] });
+});
+app.post("/api/announcements", requireOwner, (req, res) => {
+  const parsed = announcementSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0435 \u0434\u0430\u043D\u043D\u044B\u0435 \u043E\u0431\u044A\u044F\u0432\u043B\u0435\u043D\u0438\u044F." });
+    return;
+  }
+  const db = loadDb();
+  if (!Array.isArray(db.announcements)) db.announcements = [];
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const item = {
+    id: `ann-${crypto8.randomBytes(6).toString("hex")}`,
+    title: parsed.data.title,
+    message: parsed.data.message,
+    target: parsed.data.target || "all",
+    linkUrl: parsed.data.linkUrl || "",
+    pinned: Boolean(parsed.data.pinned),
+    enabled: parsed.data.enabled ?? true,
+    expiresAt: parsed.data.expiresAt ?? null,
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+  db.announcements.unshift(item);
+  saveDb();
+  res.status(201).json({ announcement: item });
+});
+app.patch("/api/announcements/:id", requireOwner, (req, res) => {
+  const parsed = announcementSchema.partial().safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0435 \u0434\u0430\u043D\u043D\u044B\u0435 \u043E\u0431\u044A\u044F\u0432\u043B\u0435\u043D\u0438\u044F." });
+    return;
+  }
+  const db = loadDb();
+  const item = (db.announcements || []).find((a) => a.id === req.params.id);
+  if (!item) {
+    res.status(404).json({ error: "\u041E\u0431\u044A\u044F\u0432\u043B\u0435\u043D\u0438\u0435 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E." });
+    return;
+  }
+  Object.assign(item, parsed.data);
+  item.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveDb();
+  res.json({ announcement: item });
+});
+app.delete("/api/announcements/:id", requireOwner, (req, res) => {
+  const db = loadDb();
+  const before = (db.announcements || []).length;
+  db.announcements = (db.announcements || []).filter((a) => a.id !== req.params.id);
+  if (db.announcements.length === before) {
+    res.status(404).json({ error: "\u041E\u0431\u044A\u044F\u0432\u043B\u0435\u043D\u0438\u0435 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E." });
+    return;
+  }
+  saveDb();
+  res.json({ ok: true });
+});
+var subProfileSchema = z.object({
+  name: z.string().trim().min(2).max(48),
+  description: z.string().trim().max(180).optional(),
+  protocols: z.array(protocolEnum).max(9).optional(),
+  countries: z.array(z.string().trim().max(32)).max(40).optional(),
+  includeTags: z.array(z.string().trim().max(24)).max(20).optional(),
+  maxLatencyMs: z.number().int().min(1).max(1e4).nullable().optional(),
+  sortByPing: z.boolean().optional(),
+  hideUnreachable: z.boolean().optional(),
+  maxNodes: z.number().int().min(1).max(500).nullable().optional(),
+  remarkTemplate: z.string().max(100).optional()
+});
+app.get("/api/sub-profiles", (_req, res) => {
+  const db = loadDb();
+  res.json({ profiles: db.subProfiles || [] });
+});
+app.post("/api/sub-profiles", requireOwner, (req, res) => {
+  const parsed = subProfileSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u044B \u043F\u0440\u043E\u0444\u0438\u043B\u044F \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438." });
+    return;
+  }
+  const db = loadDb();
+  if (!Array.isArray(db.subProfiles)) db.subProfiles = [];
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const profile = {
+    id: `prof-${crypto8.randomBytes(6).toString("hex")}`,
+    name: parsed.data.name,
+    description: parsed.data.description || "",
+    protocols: parsed.data.protocols || [],
+    countries: parsed.data.countries || [],
+    includeTags: parsed.data.includeTags || [],
+    maxLatencyMs: parsed.data.maxLatencyMs ?? null,
+    sortByPing: Boolean(parsed.data.sortByPing),
+    hideUnreachable: parsed.data.hideUnreachable ?? true,
+    maxNodes: parsed.data.maxNodes ?? null,
+    remarkTemplate: parsed.data.remarkTemplate || "",
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+  db.subProfiles.unshift(profile);
+  saveDb();
+  res.status(201).json({ profile });
+});
+app.patch("/api/sub-profiles/:id", requireOwner, (req, res) => {
+  const parsed = subProfileSchema.partial().safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u044B \u043F\u0440\u043E\u0444\u0438\u043B\u044F \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438." });
+    return;
+  }
+  const db = loadDb();
+  const profile = (db.subProfiles || []).find((p) => p.id === req.params.id);
+  if (!profile) {
+    res.status(404).json({ error: "\u041F\u0440\u043E\u0444\u0438\u043B\u044C \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
+    return;
+  }
+  if (parsed.data.name !== void 0) profile.name = parsed.data.name;
+  if (parsed.data.description !== void 0) profile.description = parsed.data.description;
+  if (parsed.data.protocols !== void 0) profile.protocols = parsed.data.protocols;
+  if (parsed.data.countries !== void 0) profile.countries = parsed.data.countries;
+  if (parsed.data.includeTags !== void 0) profile.includeTags = parsed.data.includeTags;
+  if (parsed.data.maxLatencyMs !== void 0) profile.maxLatencyMs = parsed.data.maxLatencyMs;
+  if (parsed.data.sortByPing !== void 0) profile.sortByPing = parsed.data.sortByPing;
+  if (parsed.data.hideUnreachable !== void 0) profile.hideUnreachable = parsed.data.hideUnreachable;
+  if (parsed.data.maxNodes !== void 0) profile.maxNodes = parsed.data.maxNodes;
+  if (parsed.data.remarkTemplate !== void 0) profile.remarkTemplate = parsed.data.remarkTemplate;
+  profile.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: "sub_profile.updated",
+    target: profile.name,
+    objectType: "system",
+    objectId: profile.id,
+    detail: `\u041E\u0431\u043D\u043E\u0432\u043B\u0451\u043D \u043F\u0440\u043E\u0444\u0438\u043B\u044C \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 \xAB${profile.name}\xBB`,
+    outcome: "success"
+  });
+  res.json({ profile });
+});
+app.delete("/api/sub-profiles/:id", requireOwner, (req, res) => {
+  const db = loadDb();
+  const before = (db.subProfiles || []).length;
+  db.subProfiles = (db.subProfiles || []).filter((p) => p.id !== req.params.id);
+  if (db.subProfiles.length === before) {
+    res.status(404).json({ error: "\u041F\u0440\u043E\u0444\u0438\u043B\u044C \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
+    return;
+  }
+  saveDb();
+  res.json({ ok: true });
+});
+app.post("/api/sub-profiles/:id/preview", (req, res) => {
+  const db = loadDb();
+  const profile = (db.subProfiles || []).find((p) => p.id === req.params.id);
+  if (!profile) {
+    res.status(404).json({ error: "\u041F\u0440\u043E\u0444\u0438\u043B\u044C \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
+    return;
+  }
+  const matched = applySubProfileFilter(
+    db.servers.filter((s) => s.enabled),
+    profile
+  );
+  res.json({
+    matchedCount: matched.length,
+    totalEnabled: db.servers.filter((s) => s.enabled).length,
+    servers: matched.slice(0, 20).map((s) => ({
+      id: s.id,
+      name: s.name,
+      country: s.country,
+      protocol: s.nodeMode === "external" ? s.externalProtocol || "other" : "vless-reality",
+      latencyMs: s.latencyMs,
+      healthStatus: s.healthStatus
+    }))
+  });
+});
+app.post("/api/servers/auto-tag-countries", (req, res) => {
+  const actor = req.adminAccount;
+  if (!hasAdminPermission(actor, "canImportNodes")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432." });
+    return;
+  }
+  const dryRun = Boolean(req.body?.dryRun);
+  const db = loadDb();
+  const changes = [];
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  for (const s of db.servers) {
+    if (!canAdminAccessServer(actor, s.id)) continue;
+    const hit = detectCountryFromName(s.name) || detectCountryFromName(s.country);
+    if (!hit) continue;
+    const target = `${hit.flag} ${hit.code}`;
+    if (s.country !== target) {
+      changes.push({ id: s.id, name: s.name, from: s.country || "\u2014", to: target });
+      if (!dryRun) {
+        s.country = target;
+        s.updatedAt = nowIso;
+      }
+    }
+  }
+  if (!dryRun && changes.length > 0) {
+    saveDb();
+    addAudit({
+      ...auditActor(req),
+      action: "server.auto_tagged_countries",
+      target: `${changes.length} server(s)`,
+      objectType: "server",
+      objectId: "auto-tag",
+      detail: `Updated country flags on ${changes.length} node(s)`,
+      outcome: "success"
+    });
+  }
+  res.json({ dryRun, updatedCount: changes.length, preview: changes.slice(0, 15) });
+});
+var bulkFilterSchema = z.object({
+  action: z.enum(["enable", "disable", "delete"]),
+  dryRun: z.boolean().optional(),
+  protocol: z.string().max(32).optional(),
+  countryQuery: z.string().max(32).optional(),
+  nameQuery: z.string().max(64).optional(),
+  minLatencyMs: z.number().int().min(1).max(1e4).nullable().optional(),
+  onlyUnreachable: z.boolean().optional()
+});
+app.post("/api/servers/bulk-filter-action", (req, res) => {
+  const actor = req.adminAccount;
+  if (!hasAdminPermission(actor, "canImportNodes")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432." });
+    return;
+  }
+  const parsed = bulkFilterSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0435 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u044B \u0444\u0438\u043B\u044C\u0442\u0440\u0430." });
+    return;
+  }
+  const f = parsed.data;
+  const db = loadDb();
+  const matched = db.servers.filter((s) => {
+    if (s.nodeMode !== "external" || !canAdminAccessServer(actor, s.id)) return false;
+    if (f.onlyUnreachable && s.healthStatus !== "unreachable") return false;
+    if (f.protocol && f.protocol !== "all" && (s.externalProtocol || "").toLowerCase() !== f.protocol.toLowerCase()) {
+      return false;
+    }
+    if (f.countryQuery && !(s.country || "").toLowerCase().includes(f.countryQuery.toLowerCase())) return false;
+    if (f.nameQuery && !s.name.toLowerCase().includes(f.nameQuery.toLowerCase())) return false;
+    if (f.minLatencyMs && f.minLatencyMs > 0) {
+      if (typeof s.latencyMs !== "number" || s.latencyMs < f.minLatencyMs) return false;
+    }
+    return true;
+  });
+  if (!f.dryRun && matched.length > 0) {
+    const ids = new Set(matched.map((m) => m.id));
+    if (f.action === "delete") {
+      db.servers = db.servers.filter((s) => !ids.has(s.id));
+      for (const u of db.users) {
+        u.allowedServerIds = u.allowedServerIds.filter((id) => !ids.has(id));
+      }
+    } else {
+      const nextEnabled = f.action === "enable";
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      for (const s of matched) {
+        s.enabled = nextEnabled;
+        s.updatedAt = nowIso;
+      }
+    }
+    saveDb();
+    addAudit({
+      ...auditActor(req),
+      action: `server.bulk_filter_${f.action}`,
+      target: `${matched.length} external node(s)`,
+      objectType: "server",
+      objectId: "filter",
+      detail: `Action=${f.action}, matched=${matched.length}`,
+      outcome: f.action === "delete" ? "warning" : "success"
+    });
+  }
+  res.json({
+    dryRun: Boolean(f.dryRun),
+    matchedCount: matched.length,
+    sample: matched.slice(0, 8).map((m) => ({ id: m.id, name: m.name, country: m.country, latencyMs: m.latencyMs }))
+  });
+});
+app.patch("/api/servers/:id/tags", (req, res) => {
+  const actor = req.adminAccount;
+  if (!hasAdminPermission(actor, "canImportNodes")) {
+    res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432." });
+    return;
+  }
+  const parsed = z.object({ tags: z.array(z.string().trim().min(1).max(24)).max(12) }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u0444\u043E\u0440\u043C\u0430\u0442 \u0442\u0435\u0433\u043E\u0432." });
+    return;
+  }
+  const db = loadDb();
+  const srv = db.servers.find((s) => s.id === req.params.id);
+  if (!srv || !canAdminAccessServer(actor, srv.id)) {
+    res.status(404).json({ error: "\u0421\u0435\u0440\u0432\u0435\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
+    return;
+  }
+  srv.tags = Array.from(new Set(parsed.data.tags.map((t) => t.trim())));
+  srv.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveDb();
+  res.json({ server: toSafeServer(srv, resolvePublicBaseUrl(req)) });
+});
+app.post("/api/tools/probe", async (req, res) => {
+  const parsed = z.object({
+    host: z.string().trim().min(1).max(255),
+    port: z.number().int().min(1).max(65535)
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 \u0445\u043E\u0441\u0442 \u0438 \u043F\u043E\u0440\u0442 (1\u201365535)." });
+    return;
+  }
+  const safety = validateWebhookUrl(`http://${parsed.data.host}:${parsed.data.port}`);
+  if (!safety.ok) {
+    res.status(400).json({ error: "\u041F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0445 \u0438 \u043F\u0440\u0438\u0432\u0430\u0442\u043D\u044B\u0445 \u0430\u0434\u0440\u0435\u0441\u043E\u0432 \u0437\u0430\u043F\u0440\u0435\u0449\u0435\u043D\u0430." });
+    return;
+  }
+  const tcp = await probeTcpPort(parsed.data.host, parsed.data.port, 3500);
+  res.json({ host: parsed.data.host, port: parsed.data.port, ...tcp });
+});
+var bulkImportUsersSchema = z.object({
+  rawText: z.string().min(1).max(5e4),
+  defaultTrafficLimitGb: z.number().min(0).max(1e5).nullable().optional(),
+  defaultDurationDays: z.number().int().min(1).max(3650).nullable().optional(),
+  protocol: protocolEnum.optional(),
+  serverIds: z.array(z.string().max(120)).max(200).optional(),
+  onHold: z.boolean().optional()
+});
+app.post("/api/users/import", (req, res) => {
+  const actor = req.adminAccount;
+  const parsed = bulkImportUsersSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0444\u043E\u0440\u043C\u0430\u0442 \u0441\u043F\u0438\u0441\u043A\u0430 \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u0435\u0439." });
+    return;
+  }
+  const db = loadDb();
+  const { rows, errors } = parseBulkUsersInput(parsed.data.rawText, {
+    trafficLimitGb: parsed.data.defaultTrafficLimitGb && parsed.data.defaultTrafficLimitGb > 0 ? parsed.data.defaultTrafficLimitGb : null,
+    durationDays: parsed.data.defaultDurationDays ?? 30
+  });
+  const serverIds = parsed.data.serverIds && parsed.data.serverIds.length > 0 ? parsed.data.serverIds.filter((id) => db.servers.some((s) => s.id === id)) : db.servers.filter((s) => s.enabled).map((s) => s.id);
+  const proto = parsed.data.protocol || "vless-reality";
+  const now = /* @__PURE__ */ new Date();
+  const nowIso = now.toISOString();
+  const baseUrl = resolvePublicBaseUrl(req);
+  const created = [];
+  for (const row of rows.slice(0, 100)) {
+    const suffix = crypto8.randomBytes(2).toString("hex");
+    const finalName = db.users.some((u) => u.name.toLowerCase() === row.name.toLowerCase()) ? `${row.name}-${suffix}`.slice(0, 40) : row.name;
+    const expiresAt = !parsed.data.onHold && row.durationDays ? new Date(now.getTime() + row.durationDays * 86400 * 1e3).toISOString().slice(0, 10) : null;
+    const user = {
+      id: crypto8.randomUUID(),
+      name: finalName,
+      uuid: crypto8.randomUUID(),
+      subToken: crypto8.randomBytes(18).toString("base64url"),
+      enabled: true,
+      trafficLimitGb: row.trafficLimitGb,
+      uploadBytes: 0,
+      downloadBytes: 0,
+      expiresAt,
+      notes: row.notes,
+      ownerAdminId: actor.id,
+      allowedServerIds: serverIds,
+      protocol: proto,
+      ssPassword: generateShadowsocks2022Key("2022-blake3-aes-256-gcm"),
+      hy2Password: generateHysteriaPassword(18),
+      trojanPassword: generateTrojanPassword(20),
+      maxDevices: null,
+      onHold: Boolean(parsed.data.onHold),
+      onHoldDays: parsed.data.onHold ? row.durationDays ?? 30 : null,
+      trafficResetStrategy: "no_reset",
+      lastTrafficResetAt: nowIso,
+      squadIds: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      lastSeenAt: null,
+      disabledReason: null
+    };
+    db.users.unshift(user);
+    getOrCreateSubscription(user);
+    created.push({ name: finalName, subscriptionUrl: `${baseUrl}/api/sub/${user.subToken}` });
+  }
+  if (created.length > 0) {
+    saveDb();
+    syncAffectedServers(serverIds, req);
+    addAudit({
+      ...auditActor(req),
+      action: "user.bulk_imported",
+      target: `${created.length} user(s)`,
+      objectType: "user",
+      objectId: "bulk-import",
+      detail: `Imported ${created.length} user(s), errors=${errors.length}`,
+      outcome: "success"
+    });
+    void dispatchWebhooks(
+      "user.created",
+      `\u041C\u0430\u0441\u0441\u043E\u0432\u044B\u0439 \u0438\u043C\u043F\u043E\u0440\u0442: \u0441\u043E\u0437\u0434\u0430\u043D\u043E ${created.length} \u043A\u043B\u0438\u0435\u043D\u0442\u043E\u0432 (${req.adminAccount.username})`,
+      { count: created.length, errors: errors.length }
+    );
+  }
+  res.status(201).json({ created, errors });
+});
+app.post("/api/automation/run", requireOwner, async (req, res) => {
+  const db = loadDb();
+  const cfg = db.settings.automation || {
+    expiringWarningDays: 7,
+    trafficAlertPercent: 85,
+    autoDisableUnreachableNodes: false,
+    lastRunAt: null
+  };
+  const syncRes = runTrafficSyncAndEnforcement(req.adminAccount.username, getClientIp(req));
+  const now = /* @__PURE__ */ new Date();
+  const warnMs = cfg.expiringWarningDays * 86400 * 1e3;
+  let expiringSoonCount = 0;
+  let highTrafficUsersCount = 0;
+  for (const u of db.users) {
+    if (!u.enabled) continue;
+    if (u.expiresAt) {
+      const target = Date.parse(`${u.expiresAt}T23:59:59Z`);
+      if (!Number.isNaN(target) && target >= now.getTime() && target - now.getTime() <= warnMs) {
+        expiringSoonCount += 1;
+      }
+    }
+    if (u.trafficLimitGb && u.trafficLimitGb > 0) {
+      const pct = (u.uploadBytes + u.downloadBytes) / (u.trafficLimitGb * 1024 ** 3) * 100;
+      if (pct >= cfg.trafficAlertPercent) highTrafficUsersCount += 1;
+    }
+  }
+  const unreachableExternal = db.servers.filter(
+    (s) => s.nodeMode === "external" && s.enabled && s.healthStatus === "unreachable"
+  );
+  let autoDisabledServersCount = 0;
+  if (cfg.autoDisableUnreachableNodes && unreachableExternal.length > 0) {
+    for (const s of unreachableExternal) {
+      s.enabled = false;
+      s.updatedAt = now.toISOString();
+      autoDisabledServersCount += 1;
+    }
+  }
+  db.settings.automation = { ...cfg, lastRunAt: now.toISOString() };
+  saveDb();
+  let webhooksQueued = 0;
+  if (syncRes.disabledUsers.length > 0) {
+    webhooksQueued += await dispatchWebhooks(
+      "user.expired",
+      `\u0410\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438 \u043E\u0442\u043A\u043B\u044E\u0447\u0435\u043D\u043E \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u0435\u0439: ${syncRes.disabledUsers.length}`
+    );
+  }
+  if (unreachableExternal.length > 0) {
+    webhooksQueued += await dispatchWebhooks(
+      "server.down",
+      `\u041D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B\u0445 \u0443\u0437\u043B\u043E\u0432: ${unreachableExternal.length} (\u043E\u0442\u043A\u043B\u044E\u0447\u0435\u043D\u043E \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438: ${autoDisabledServersCount})`
+    );
+  }
+  const result = {
+    ranAt: now.toISOString(),
+    disabledUsers: syncRes.disabledUsers.length,
+    resetUsers: syncRes.resetUsers.length,
+    expiringSoonCount,
+    highTrafficUsersCount,
+    unreachableServersCount: unreachableExternal.length,
+    autoDisabledServersCount,
+    webhooksQueued
+  };
+  res.json(result);
+});
+app.get("/api/export/bundle", requireOwner, (_req, res) => {
+  const db = loadDb();
+  res.json({
+    version: "1.5",
+    exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    plans: db.plans || [],
+    announcements: db.announcements || [],
+    subProfiles: db.subProfiles || [],
+    branding: db.settings.branding || null,
+    subProfileTitle: db.settings.subProfileTitle,
+    subSupportUrl: db.settings.subSupportUrl,
+    subAnnounceText: db.settings.subAnnounceText,
+    welcomeMessageTemplate: db.settings.welcomeMessageTemplate || ""
+  });
+});
+app.post("/api/import/bundle", requireOwner, (req, res) => {
+  const body = req.body;
+  if (!body || typeof body !== "object") {
+    res.status(400).json({ error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 JSON-\u0441\u043D\u0438\u043C\u043E\u043A." });
+    return;
+  }
+  const db = loadDb();
+  let importedPlans = 0;
+  let importedAnnouncements = 0;
+  let importedProfiles = 0;
+  if (Array.isArray(body.plans)) {
+    if (!Array.isArray(db.plans)) db.plans = [];
+    for (const raw of body.plans.slice(0, 50)) {
+      const parsed = planSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      db.plans.unshift({
+        id: `plan-${crypto8.randomBytes(6).toString("hex")}`,
+        name: parsed.data.name,
+        description: parsed.data.description || "",
+        trafficLimitGb: parsed.data.trafficLimitGb ?? null,
+        durationDays: parsed.data.durationDays ?? null,
+        maxDevices: parsed.data.maxDevices ?? null,
+        onHold: Boolean(parsed.data.onHold),
+        trafficResetStrategy: parsed.data.trafficResetStrategy || "no_reset",
+        protocol: parsed.data.protocol || "vless-reality",
+        serverIds: [],
+        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      });
+      importedPlans += 1;
+    }
+  }
+  if (Array.isArray(body.announcements)) {
+    if (!Array.isArray(db.announcements)) db.announcements = [];
+    for (const raw of body.announcements.slice(0, 30)) {
+      const parsed = announcementSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      db.announcements.unshift({
+        id: `ann-${crypto8.randomBytes(6).toString("hex")}`,
+        title: parsed.data.title,
+        message: parsed.data.message,
+        target: parsed.data.target || "all",
+        linkUrl: parsed.data.linkUrl || "",
+        pinned: Boolean(parsed.data.pinned),
+        enabled: parsed.data.enabled ?? true,
+        expiresAt: parsed.data.expiresAt ?? null,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      });
+      importedAnnouncements += 1;
+    }
+  }
+  if (Array.isArray(body.subProfiles)) {
+    if (!Array.isArray(db.subProfiles)) db.subProfiles = [];
+    for (const raw of body.subProfiles.slice(0, 30)) {
+      const parsed = subProfileSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      db.subProfiles.unshift({
+        id: `prof-${crypto8.randomBytes(6).toString("hex")}`,
+        name: parsed.data.name,
+        description: parsed.data.description || "",
+        protocols: parsed.data.protocols || [],
+        countries: parsed.data.countries || [],
+        includeTags: parsed.data.includeTags || [],
+        maxLatencyMs: parsed.data.maxLatencyMs ?? null,
+        sortByPing: Boolean(parsed.data.sortByPing),
+        hideUnreachable: parsed.data.hideUnreachable ?? true,
+        maxNodes: parsed.data.maxNodes ?? null,
+        remarkTemplate: parsed.data.remarkTemplate || "",
+        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      });
+      importedProfiles += 1;
+    }
+  }
+  saveDb();
+  res.json({ ok: true, importedPlans, importedAnnouncements, importedProfiles });
+});
 app.post("/api/servers/health-check-all", async (req, res) => {
   const actor = req.adminAccount;
   if (!hasAdminPermission(actor, "canSyncServers")) {
@@ -8648,6 +10397,7 @@ app.post("/api/servers/health-check-all", async (req, res) => {
   }
   const db = loadDb();
   const targets = db.servers.filter((s) => s.enabled && canAdminAccessServer(actor, s.id));
+  const prevHealth = new Map(targets.map((s) => [s.id, s.healthStatus]));
   const batchSize = 6;
   for (let i = 0; i < targets.length; i += batchSize) {
     const batch = targets.slice(i, i + batchSize);
@@ -8656,10 +10406,32 @@ app.post("/api/servers/health-check-all", async (req, res) => {
   let healthy = 0;
   let degraded = 0;
   let unreachable = 0;
+  const newlyDown = [];
+  const newlyRecovered = [];
   for (const s of targets) {
-    if (s.healthStatus === "healthy") healthy++;
-    else if (s.healthStatus === "degraded") degraded++;
-    else if (s.healthStatus === "unreachable") unreachable++;
+    const before = prevHealth.get(s.id);
+    if (s.healthStatus === "healthy") {
+      healthy++;
+      if (before === "unreachable") newlyRecovered.push(s.name);
+    } else if (s.healthStatus === "degraded") degraded++;
+    else if (s.healthStatus === "unreachable") {
+      unreachable++;
+      if (before && before !== "unreachable") newlyDown.push(s.name);
+    }
+  }
+  if (newlyDown.length > 0) {
+    void dispatchWebhooks(
+      "server.down",
+      `\u041D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B \u0443\u0437\u043B\u044B (${newlyDown.length}): ${newlyDown.slice(0, 5).join(", ")}`,
+      { servers: newlyDown }
+    );
+  }
+  if (newlyRecovered.length > 0) {
+    void dispatchWebhooks(
+      "server.recovered",
+      `\u0412\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u043B\u0438\u0441\u044C \u0443\u0437\u043B\u044B (${newlyRecovered.length}): ${newlyRecovered.slice(0, 5).join(", ")}`,
+      { servers: newlyRecovered }
+    );
   }
   addAudit({
     ...auditActor(req),
@@ -8694,7 +10466,20 @@ app.post("/api/servers/:id/health-check", async (req, res) => {
     res.status(403).json({ error: "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432 \u0434\u043B\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438 \u0441\u0435\u0440\u0432\u0435\u0440\u043E\u0432." });
     return;
   }
+  const beforeStatus = srv.healthStatus;
   await runServerHealthCheck(srv);
+  if (beforeStatus !== "unreachable" && srv.healthStatus === "unreachable") {
+    void dispatchWebhooks("server.down", `\u0421\u0435\u0440\u0432\u0435\u0440 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D: ${srv.name} (${srv.country})`, {
+      serverId: srv.id,
+      name: srv.name
+    });
+  } else if (beforeStatus === "unreachable" && srv.healthStatus === "healthy") {
+    void dispatchWebhooks("server.recovered", `\u0421\u0435\u0440\u0432\u0435\u0440 \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u043B\u0441\u044F: ${srv.name} (${srv.country})`, {
+      serverId: srv.id,
+      name: srv.name,
+      latencyMs: srv.latencyMs
+    });
+  }
   const cpuTxt = srv.cpuPercent !== null ? `${srv.cpuPercent}%` : "n/a";
   const ramTxt = srv.ramPercent !== null ? `${srv.ramPercent}%` : "n/a";
   const pingTxt = srv.latencyMs !== null ? `${srv.latencyMs}ms` : "n/a";
@@ -9006,10 +10791,10 @@ app.post("/api/users", (req, res) => {
   }
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const newUser = {
-    id: crypto7.randomUUID(),
+    id: crypto8.randomUUID(),
     name: parsed.data.name,
-    uuid: crypto7.randomUUID(),
-    subToken: crypto7.randomBytes(18).toString("base64url"),
+    uuid: crypto8.randomUUID(),
+    subToken: crypto8.randomBytes(18).toString("base64url"),
     enabled: parsed.data.enabled ?? true,
     trafficLimitGb,
     uploadBytes: 0,
@@ -9047,6 +10832,11 @@ app.post("/api/users", (req, res) => {
     detail: `Limit: ${newUser.trafficLimitGb ? `${newUser.trafficLimitGb} GB` : "unlimited"} \xB7 Expiry: ${newUser.expiresAt || "never"} \xB7 Servers: ${allowedServerIds.length}`,
     outcome: "success"
   });
+  void dispatchWebhooks(
+    "user.created",
+    `\u041D\u043E\u0432\u044B\u0439 \u043A\u043B\u0438\u0435\u043D\u0442: ${newUser.name} (${newUser.trafficLimitGb ? `${newUser.trafficLimitGb} \u0413\u0411` : "\u0431\u0435\u0437\u043B\u0438\u043C\u0438\u0442"})`,
+    { userId: newUser.id, name: newUser.name, protocol: newUser.protocol }
+  );
   res.status(201).json({ user: serializeUserWithStatus(newUser, resolvePublicBaseUrl(req)) });
 });
 app.post("/api/users/bulk", (req, res) => {
@@ -9234,7 +11024,7 @@ app.patch("/api/users/:id", (req, res) => {
     changes.push("traffic reset");
   }
   if (parsed.data.regenerateUuid) {
-    user.uuid = crypto7.randomUUID();
+    user.uuid = crypto8.randomUUID();
     user.ssPassword = generateShadowsocks2022Key("2022-blake3-aes-256-gcm");
     user.hy2Password = generateHysteriaPassword(18);
     rotateUserSubscriptionToken(user);
@@ -9545,7 +11335,7 @@ app.post("/api/squads", (req, res) => {
   if (!Array.isArray(db.squads)) db.squads = [];
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const squad = {
-    id: `sq-${crypto7.randomBytes(6).toString("hex")}`,
+    id: `sq-${crypto8.randomBytes(6).toString("hex")}`,
     name: parsed.data.name,
     description: parsed.data.description || "",
     serverIds: Array.from(new Set(parsed.data.serverIds)),
@@ -9923,6 +11713,32 @@ app.get("/api/audit", (req, res) => {
   }
   res.json({ entries: entries.slice(0, limit) });
 });
+app.post("/api/audit/prune", requireOwner, (req, res) => {
+  const schema = z.object({
+    keep: z.number().int().min(0).max(5e3).optional()
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({ error: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u043E\u0435 \u0437\u043D\u0430\u0447\u0435\u043D\u0438\u0435 keep." });
+    return;
+  }
+  const keep = parsed.data.keep ?? 200;
+  const db = loadDb();
+  const before = db.audits.length;
+  db.audits = db.audits.slice(0, keep);
+  const removed = Math.max(0, before - db.audits.length);
+  addAudit({
+    ...auditActor(req),
+    action: "audit.pruned",
+    target: "audit",
+    objectType: "system",
+    objectId: "audit",
+    detail: `\u0423\u0434\u0430\u043B\u0435\u043D\u043E \u0441\u0442\u0430\u0440\u044B\u0445 \u0437\u0430\u043F\u0438\u0441\u0435\u0439: ${removed} (\u043E\u0441\u0442\u0430\u0432\u043B\u0435\u043D\u043E: ${db.audits.length})`,
+    outcome: "success"
+  });
+  saveDb();
+  res.json({ ok: true, removed, remaining: db.audits.length });
+});
 app.get("/api/backups", requireOwner, (_req, res) => {
   const db = loadDb();
   const cfg = getBackupConfig();
@@ -9944,6 +11760,11 @@ app.post("/api/backups", requireOwner, async (req, res) => {
     res.status(500).json({ error: result.error });
     return;
   }
+  void dispatchWebhooks(
+    "backup.created",
+    `\u0421\u043E\u0437\u0434\u0430\u043D\u0430 \u0437\u0430\u0448\u0438\u0444\u0440\u043E\u0432\u0430\u043D\u043D\u0430\u044F \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F (${req.adminAccount.username})`,
+    { fileName: result.record.fileName, sizeBytes: result.record.sizeBytes }
+  );
   res.status(201).json(result);
 });
 app.get("/api/backups/:id/download", requireOwner, (req, res) => {
@@ -10115,26 +11936,50 @@ app.get("/api/export/python-repo", async (req, res) => {
   }
 });
 async function startServer() {
-  if (process.env.NODE_ENV === "production") {
-    const distDir = path5.resolve(process.cwd(), "dist");
-    app.use(express.static(distDir));
-    app.get("*", (_req, res) => {
-      const indexHtml = path5.join(distDir, "index.html");
-      if (fs6.existsSync(indexHtml)) {
-        res.sendFile(indexHtml);
-      } else {
-        res.status(500).send("Frontend build not found.");
-      }
-    });
-  } else {
-    const { createServer: createViteServer } = await import("vite");
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa"
-    });
-    app.use(vite.middlewares);
+  const httpServer = http.createServer(app);
+  let viteServer = null;
+  if (process.env.PANEL_API_ONLY !== "1") {
+    if (process.env.NODE_ENV === "production") {
+      const distDir = path5.resolve(process.cwd(), "dist");
+      app.use(express.static(distDir));
+      app.get("*", (_req, res) => {
+        const indexHtml = path5.join(distDir, "index.html");
+        if (fs6.existsSync(indexHtml)) {
+          res.sendFile(indexHtml);
+        } else {
+          res.status(500).send("Frontend build not found.");
+        }
+      });
+    } else {
+      const { createServer: createViteServer } = await import("vite");
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: process.env.DISABLE_HMR === "true" ? false : { server: httpServer }
+        },
+        appType: "spa"
+      });
+      viteServer = vite;
+      app.use(vite.middlewares);
+    }
   }
-  app.listen(PORT, "0.0.0.0", () => {
+  const shutdown = (signal) => {
+    console.log(`Received ${signal}, shutting down gracefully\u2026`);
+    const forceTimer = setTimeout(() => process.exit(0), 3e3);
+    forceTimer.unref?.();
+    const closeVite = viteServer ? viteServer.close().catch(() => {
+    }) : Promise.resolve();
+    void closeVite.finally(() => {
+      httpServer.close(() => process.exit(0));
+    });
+  };
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
+  httpServer.on("error", (err) => {
+    console.error("Fatal HTTP server error:", err);
+    process.exit(1);
+  });
+  httpServer.listen(PORT, HOST, () => {
     console.log(`Xray Reality Control server listening on http://localhost:${PORT}`);
   });
 }

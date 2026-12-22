@@ -62,5 +62,5 @@ onShutdown(async ({ drained }) => {
 await import('../../server.ts');
 
 export const config: Config = {
-  path: ['/api/*', '/sub/*'],
+  path: ['/api/*', '/sub/*', '/redeem/*', '/status'],
 };

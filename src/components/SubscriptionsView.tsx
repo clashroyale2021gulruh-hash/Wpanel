@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Check, Copy, Download, ExternalLink, Search, Smartphone, Trash2 } from 'lucide-react';
 import { api } from '../api';
-import type { UserConfigPayload, UserSubscriptionInfo } from '../types';
+import type { SubProfile, UserConfigPayload, UserSubscriptionInfo } from '../types';
 import { buildClientDeepLinks, detectClientApp, downloadTextFile, formatRelativeTime, getStatusLabel } from '../utils';
 import { ConfirmModal } from './ConfirmModal';
 import { Sheet } from './ui';
@@ -44,10 +44,29 @@ export function SubscriptionsView({
 
   const [previewPayload, setPreviewPayload] = useState<UserConfigPayload | null>(null);
   const [previewTab, setPreviewTab] = useState<PreviewTab>('happ');
+  const [selectedProfileId, setSelectedProfileId] = useState<string>('');
+  const [profiles, setProfiles] = useState<SubProfile[]>([]);
+  const [appFilter, setAppFilter] = useState<string>('all');
   const [showQr, setShowQr] = useState(true);
   const [devicesUserId, setDevicesUserId] = useState<string | null>(null);
   const [devicesBusy, setDevicesBusy] = useState(false);
   const [resetDevicesTarget, setResetDevicesTarget] = useState<UserSubscriptionInfo | null>(null);
+
+  useEffect(() => {
+    api
+      .listSubProfiles()
+      .then((res) => setProfiles(res.profiles || []))
+      .catch(() => {});
+  }, []);
+
+  const appCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const s of subscriptions) {
+      const app = detectClientApp(s.lastUserAgent);
+      if (app) map.set(app, (map.get(app) || 0) + 1);
+    }
+    return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
+  }, [subscriptions]);
 
   const devicesSub = devicesUserId
     ? subscriptions.find((s) => s.userId === devicesUserId) || null
@@ -75,9 +94,10 @@ export function SubscriptionsView({
       }
       if (filter === 'revoked' && !sub.revoked) return false;
       if (filter === 'never' && sub.fetchCount > 0) return false;
+      const client = detectClientApp(sub.lastUserAgent) || '';
+      if (appFilter !== 'all' && client !== appFilter) return false;
       const q = search.trim().toLowerCase();
       if (!q) return true;
-      const client = detectClientApp(sub.lastUserAgent) || '';
       return (
         (sub.userName || '').toLowerCase().includes(q) ||
         (sub.ownerUsername || '').toLowerCase().includes(q) ||
@@ -138,6 +158,7 @@ export function SubscriptionsView({
     try {
       const data = await api.getUserConfig(sub.userId);
       setPreviewTab('happ');
+      setSelectedProfileId('');
       setShowQr(true);
       setPreviewPayload(data);
     } catch (err) {
@@ -295,6 +316,28 @@ export function SubscriptionsView({
               ))}
             </div>
           </div>
+          {appCounts.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="liquid-dim text-[11px] mr-1">Приложения:</span>
+              <button
+                type="button"
+                onClick={() => setAppFilter('all')}
+                className={`liquid-chip py-0.5 text-[11px] ${appFilter === 'all' ? 'on' : ''}`}
+              >
+                Все
+              </button>
+              {appCounts.map(([appName, cnt]) => (
+                <button
+                  key={appName}
+                  type="button"
+                  onClick={() => setAppFilter(appFilter === appName ? 'all' : appName)}
+                  className={`liquid-chip py-0.5 text-[11px] tabular-nums ${appFilter === appName ? 'on' : ''}`}
+                >
+                  {appName} ({cnt})
+                </button>
+              ))}
+            </div>
+          )}
           {exportableSubs.length > 0 && (
             <div className="flex flex-wrap gap-2">
               <button
@@ -437,9 +480,39 @@ export function SubscriptionsView({
             : undefined
         }
       >
-        {previewPayload && (
+        {previewPayload && (() => {
+          const activeSubUrl = selectedProfileId
+            ? `${previewPayload.subscriptionUrl}${previewPayload.subscriptionUrl.includes('?') ? '&' : '?'}profile=${encodeURIComponent(selectedProfileId)}`
+            : previewPayload.subscriptionUrl;
+          const activePortalUrl = getPortalUrl(activeSubUrl);
+          const deepLinks = buildClientDeepLinks(activeSubUrl, previewPayload.name);
+          const activeHappLink = selectedProfileId
+            ? `happ://add/${encodeURIComponent(activeSubUrl)}`
+            : previewPayload.happDeepLink;
+          return (
           <div className="space-y-3">
-            <div className="flex justify-end">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {profiles.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedProfileId('')}
+                    className={`liquid-chip py-1 text-[11px] ${selectedProfileId === '' ? 'on' : ''}`}
+                  >
+                    Все узлы
+                  </button>
+                  {profiles.map((prof) => (
+                    <button
+                      key={prof.id}
+                      type="button"
+                      onClick={() => setSelectedProfileId(prof.id)}
+                      className={`liquid-chip py-1 text-[11px] ${selectedProfileId === prof.id ? 'on' : ''}`}
+                    >
+                      {prof.name}
+                    </button>
+                  ))}
+                </div>
+              ) : <span />}
               <button
                 type="button"
                 onClick={() => setShowQr((v) => !v)}
@@ -448,6 +521,20 @@ export function SubscriptionsView({
                 QR
               </button>
             </div>
+
+            {selectedProfileId && (
+              <div className="glass small flex items-center justify-between gap-2 px-3 py-2">
+                <span className="truncate font-mono text-[11px] liquid-muted">{activeSubUrl}</span>
+                <button
+                  type="button"
+                  onClick={() => void copyText('prof-sub', activeSubUrl)}
+                  className="liquid-chip on shrink-0 py-0.5 text-[11px]"
+                >
+                  {copiedId === 'prof-sub' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                  Копировать
+                </button>
+              </div>
+            )}
 
             {showQr && previewPayload.happQrDataUrl && (
               <div className="flex flex-col items-center rounded-[18px] border border-[var(--edge-soft)] bg-[var(--field-bg)] p-4">
@@ -463,14 +550,14 @@ export function SubscriptionsView({
             )}
 
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <a href={previewPayload.happDeepLink} className="liquid-btn sm block">
+              <a href={activeHappLink} className="liquid-btn sm block">
                 Открыть в Happ
               </a>
               <a href={previewPayload.happRoutingDeepLink} className="liquid-btn ghost sm block">
                 Роутинг Happ
               </a>
               <a
-                href={getPortalUrl(previewPayload.subscriptionUrl)}
+                href={activePortalUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="liquid-btn ghost sm block"
@@ -481,7 +568,7 @@ export function SubscriptionsView({
             </div>
 
             <div className="flex flex-wrap gap-1.5">
-              {buildClientDeepLinks(previewPayload.subscriptionUrl, previewPayload.name).clients.map((c) => (
+              {deepLinks.clients.map((c) => (
                 <a key={c.id} href={c.href} className="liquid-chip">
                   {c.label}
                 </a>
@@ -521,7 +608,8 @@ export function SubscriptionsView({
               {previewText || '# Нет активных узлов для этого формата'}
             </pre>
           </div>
-        )}
+          );
+        })()}
       </Sheet>
 
       <ConfirmModal

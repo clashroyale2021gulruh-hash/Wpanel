@@ -2,7 +2,9 @@ import { useState, type FormEvent } from 'react';
 import {
   Archive,
   BarChart3,
+  Bell,
   ChevronRight,
+  ExternalLink,
   FileCode2,
   Gift,
   History,
@@ -10,11 +12,13 @@ import {
   Link2,
   Lock,
   LogOut,
+  Palette,
   ScrollText,
   ShieldCheck,
   Sparkles,
   Terminal,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import { api } from '../api';
 import type { AdminRole, NavSection, SessionInfo } from '../types';
@@ -184,6 +188,65 @@ export function SystemHubView({
           </div>
           <span className="liquid-chip on">v1.5</span>
         </div>
+
+        <div className="liquid-item tappable" onClick={() => onNavigate('notifications')}>
+          <div className="liquid-avatar sm">
+            <Bell className="h-4 w-4" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-[15px] font-semibold">Уведомления и объявления</div>
+            <div className="liquid-muted truncate text-[13px]">
+              Вебхуки Telegram/Discord/HMAC и баннеры для клиентов
+            </div>
+          </div>
+          <span className="liquid-chip on">Max</span>
+        </div>
+
+        <div className="liquid-item tappable" onClick={() => onNavigate('automation')}>
+          <div className="liquid-avatar sm">
+            <Zap className="h-4 w-4" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-[15px] font-semibold">Автоматизация и профили</div>
+            <div className="liquid-muted truncate text-[13px]">
+              Авто-правила, конструктор профилей, TCP-проба и JSON-перенос
+            </div>
+          </div>
+          <span className="liquid-chip on">Max</span>
+        </div>
+
+        {isOwner && (
+          <div className="liquid-item tappable" onClick={() => onNavigate('branding')}>
+            <div className="liquid-avatar sm">
+              <Palette className="h-4 w-4" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-[15px] font-semibold">Брендинг и статус-страница</div>
+              <div className="liquid-muted truncate text-[13px]">
+                Цветовые темы, режим техработ, шаблоны сообщений и /status
+              </div>
+            </div>
+            <span className="liquid-chip on">Max</span>
+          </div>
+        )}
+
+        <a
+          href="/status"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="liquid-item tappable"
+        >
+          <div className="liquid-avatar sm">
+            <ExternalLink className="h-4 w-4" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-[15px] font-semibold">Публичная статус-страница</div>
+            <div className="liquid-muted truncate text-[13px]">
+              Открыть /status в новой вкладке (без IP и секретов)
+            </div>
+          </div>
+          <ChevronRight className="h-4 w-4 text-[var(--ink-3)]" />
+        </a>
         {isOwner && (
           <div className="liquid-item tappable" onClick={() => onNavigate('backups')}>
             <div className="liquid-avatar sm">
@@ -456,6 +519,9 @@ export function SystemHubView({
         onClose={() => setChangelogOpen(false)}
         onOpenPlans={() => onNavigate('plans')}
         onOpenAnalytics={() => onNavigate('analytics')}
+        onOpenNotifications={() => onNavigate('notifications')}
+        onOpenAutomation={() => onNavigate('automation')}
+        onOpenBranding={isOwner ? () => onNavigate('branding') : undefined}
       />
     </div>
   );

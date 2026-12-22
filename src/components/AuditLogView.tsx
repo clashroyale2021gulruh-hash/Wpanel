@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
-import { Download, RefreshCw, Search } from 'lucide-react';
+import { Download, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import type { AuditEntry } from '../types';
 import { csvCell, downloadTextFile, formatShortTime } from '../utils';
+import { ConfirmModal } from './ConfirmModal';
 
 interface AuditLogViewProps {
+  isOwner?: boolean;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   onBack?: () => void;
 }
@@ -23,12 +25,14 @@ const OUTCOME_OPTIONS = [
   { id: 'error', label: 'Ошибки' },
 ] as const;
 
-export function AuditLogView({ onNotify, onBack }: AuditLogViewProps) {
+export function AuditLogView({ isOwner = false, onNotify, onBack }: AuditLogViewProps) {
   const [entries, setEntries] = useState<AuditEntry[]>([]);
   const [query, setQuery] = useState('');
   const [role, setRole] = useState<string>('all');
   const [outcome, setOutcome] = useState<'all' | 'success' | 'error'>('all');
   const [loading, setLoading] = useState(true);
+  const [pruneOpen, setPruneOpen] = useState(false);
+  const [pruning, setPruning] = useState(false);
 
   const loadEntries = async () => {
     setLoading(true);
@@ -51,6 +55,28 @@ export function AuditLogView({ onNotify, onBack }: AuditLogViewProps) {
     if (outcome === 'error') return entry.outcome !== 'success';
     return true;
   });
+
+  const successCount = entries.filter((e) => e.outcome === 'success').length;
+  const errorCount = entries.length - successCount;
+  const dayAgoMs = Date.now() - 24 * 3600 * 1000;
+  const last24hCount = entries.filter((e) => {
+    const ms = Date.parse(e.timestamp);
+    return Number.isFinite(ms) && ms >= dayAgoMs;
+  }).length;
+
+  const handlePrune = async () => {
+    setPruning(true);
+    try {
+      const res = await api.pruneAudit(100);
+      setPruneOpen(false);
+      await loadEntries();
+      onNotify(`Старые записи удалены: ${res.removed} (оставлено: ${res.remaining}).`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось очистить журнал.', 'error');
+    } finally {
+      setPruning(false);
+    }
+  };
 
   const handleExportCsv = () => {
     if (visible.length === 0) {
@@ -85,6 +111,17 @@ export function AuditLogView({ onNotify, onBack }: AuditLogViewProps) {
           <span />
         )}
         <div className="flex items-center gap-2">
+          {isOwner && entries.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setPruneOpen(true)}
+              className="liquid-btn ghost sm"
+              title="Удалить старые записи (оставить 100 свежих)"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Очистить
+            </button>
+          )}
           <button type="button" onClick={handleExportCsv} className="liquid-btn ghost sm">
             <Download className="h-3.5 w-3.5" />
             CSV
@@ -101,6 +138,25 @@ export function AuditLogView({ onNotify, onBack }: AuditLogViewProps) {
         <p className="liquid-muted mt-1 tabular-nums">
           Кто что создал, изменил или удалил · показано {visible.length}
         </p>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+        <div className="glass small p-3.5">
+          <div className="liquid-muted text-[12px]">Загружено</div>
+          <div className="liquid-num mt-1 text-[22px]">{entries.length}</div>
+        </div>
+        <div className="glass small p-3.5">
+          <div className="liquid-muted text-[12px]">Успешных</div>
+          <div className="liquid-num mt-1 text-[22px]">{successCount}</div>
+        </div>
+        <div className="glass small p-3.5">
+          <div className="liquid-muted text-[12px]">Ошибок</div>
+          <div className="liquid-num mt-1 text-[22px]">{errorCount}</div>
+        </div>
+        <div className="glass small p-3.5">
+          <div className="liquid-muted text-[12px]">За 24 ч</div>
+          <div className="liquid-num mt-1 text-[22px]">{last24hCount}</div>
+        </div>
       </div>
 
       <div className="glass p-4 space-y-3">
@@ -168,7 +224,19 @@ export function AuditLogView({ onNotify, onBack }: AuditLogViewProps) {
           ))
         )}
       </div>
+
+      <ConfirmModal
+        open={pruneOpen}
+        title="Очистить старые записи журнала?"
+        description="В журнале останутся 100 самых свежих записей. Более старые события будут удалены безвозвратно."
+        confirmLabel={pruning ? 'Очищаем…' : 'Очистить'}
+        cancelLabel="Отмена"
+        destructive
+        onConfirm={() => void handlePrune()}
+        onCancel={() => !pruning && setPruneOpen(false)}
+      />
     </div>
   );
 }
+
 

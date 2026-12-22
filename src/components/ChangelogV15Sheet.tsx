@@ -1,4 +1,16 @@
-import { BarChart3, Gift, Layers, PenLine, ShieldCheck, Sparkles, Zap } from 'lucide-react';
+import {
+  Activity,
+  BarChart3,
+  Bell,
+  Filter,
+  Flag,
+  Gift,
+  Layers,
+  Megaphone,
+  Palette,
+  Sparkles,
+  Zap,
+} from 'lucide-react';
 import { Sheet } from './ui';
 
 interface ChangelogV15SheetProps {
@@ -6,38 +18,61 @@ interface ChangelogV15SheetProps {
   onClose: () => void;
   onOpenPlans?: () => void;
   onOpenAnalytics?: () => void;
+  onOpenNotifications?: () => void;
+  onOpenAutomation?: () => void;
+  onOpenBranding?: () => void;
 }
 
 const HIGHLIGHTS = [
   {
     icon: Layers,
-    title: 'Тарифные планы',
-    desc: 'Создавайте собственные шаблоны тарифов (трафик, срок, устройства, On Hold, протокол, серверы) и применяйте их в один тап.',
+    title: '1. Тарифные планы и выдача в 1 клик',
+    desc: 'Шаблоны тарифов (трафик, срок, устройства, On Hold, протокол, серверы) и кнопка «Выдать клиенту» прямо на карточке с готовым приветствием и QR.',
   },
   {
     icon: Gift,
-    title: 'Промокоды и портал /redeem',
-    desc: 'Генерируйте до 50 кодов активации сразу. Клиент открывает /redeem/КОД, вводит ник и мгновенно получает QR-код, ссылку и кнопку «Открыть в Happ».',
+    title: '2. Промокоды, портал /redeem и экспорт',
+    desc: 'Генерация до 50 кодов активации сразу, копирование «Для TG», экспорт в CSV и брендированный портал /redeem/КОД с «Открыть в Happ».',
   },
   {
     icon: BarChart3,
-    title: 'Полная аналитика с графиками',
-    desc: 'Статусы клиентов, распределение серверов по протоколам и странам, рейтинг пинга, топ трафика и экспорт отчёта в CSV.',
+    title: '3. Аналитика, индекс здоровья и TG-сводка',
+    desc: 'Индекс здоровья панели (0–100%), Live-обновление каждые 30 с, графики под ваш акцентный цвет, продление «+30д» прямо из Обзора и CSV.',
   },
   {
-    icon: PenLine,
-    title: 'Массовое переименование узлов',
-    desc: 'Добавляйте брендовый префикс, суффикс или заменяйте текст сразу у всех внешних узлов с живым предпросмотром.',
+    icon: Bell,
+    title: '4. Вебхуки, дайджест и «Тест всех»',
+    desc: 'Telegram / Discord / HTTPS, редактирование, проверка всех каналов в 1 клик, очистка лога, сводка panel.digest, HMAC-SHA256 и SSRF-защита.',
+  },
+  {
+    icon: Megaphone,
+    title: '5. Объявления и аудит-KPI',
+    desc: 'Таргетированные баннеры на /sub/… с редактированием, плюс живые KPI журнала действий (успех/ошибки/24 ч) и безопасная очистка старых записей.',
+  },
+  {
+    icon: Activity,
+    title: '6. Статус-страница /status и SVG-бейдж',
+    desc: 'Автообновление каждые 60 с, живой бейдж /api/public/badge.svg (Markdown/HTML) и JSON API /api/public/status без утечки IP, логинов и ключей.',
+  },
+  {
+    icon: Filter,
+    title: '7. Портал /sub/:token и профили ?profile=',
+    desc: 'Поиск узлов, динамические чипы протоколов и стран, полноэкранный QR, TXT в один тап, цвет под тему бренда и живой переключатель профилей.',
   },
   {
     icon: Zap,
-    title: 'Агрегатор подписок и авто-фильтр',
-    desc: 'Импорт по URL подписки, дедупликация, массовый пинг-чек, удаление мёртвых узлов и скрытие недоступных серверов из выдачи.',
+    title: '8. Автоматизация, редактирование и шаблоны',
+    desc: 'Пороги истечения и трафика, редактирование профилей, 4 готовых шаблона («Игровой», «Европа», «VLESS + Hy2», «Топ-5»), TCP-проба и JSON-перенос.',
   },
   {
-    icon: ShieldCheck,
-    title: 'Сессии и готовность к Netlify',
-    desc: 'Просмотр и отзыв активных сессий, быстрый деплой на Netlify Functions, Docker, Render и Railway с полной защитой секретов.',
+    icon: Flag,
+    title: '9. Авто-флаги стран и командная палитра Ctrl+K',
+    desc: 'Распознавание 35+ стран, массовое переименование, фильтр #тегов и поиск по всем модулям v1.5 прямо с клавиатуры (1–5, G, U, S, A, ?).',
+  },
+  {
+    icon: Palette,
+    title: '10. Живой акцент-брендинг и Netlify Blobs',
+    desc: '5 цветовых тем (панель, графики и клиентские порталы), режим техработ, CSV-импорт, дублирование клиентов, шаблоны сообщений и облачная БД.',
   },
 ];
 
@@ -46,13 +81,17 @@ export function ChangelogV15Sheet({
   onClose,
   onOpenPlans,
   onOpenAnalytics,
+  onOpenNotifications,
+  onOpenAutomation,
+  onOpenBranding,
 }: ChangelogV15SheetProps) {
   return (
     <Sheet
       open={open}
       onClose={onClose}
-      title="Обновление v1.5"
-      description="Крупнейший релиз панели: тарифы, коды активации, аналитика и массовые инструменты."
+      wide
+      title="Обновление v1.5 Max"
+      description="10 крупных подсистем: индекс здоровья, Live-обзор, +30д в один клик, редактирование и шаблоны профилей, тест всех вебхуков и KPI аудита."
     >
       <div className="space-y-3">
         <div className="glass small flex items-center gap-3 px-3.5 py-3">
@@ -60,14 +99,14 @@ export function ChangelogV15Sheet({
             <Sparkles className="h-4 w-4" />
           </div>
           <div className="min-w-0 text-[13px]">
-            <div className="font-semibold">Что нового в версии 1.5</div>
+            <div className="font-semibold">Флагманский релиз v1.5 Max</div>
             <div className="liquid-muted text-[12px]">
-              Все функции работают с реальными данными и совместимы с Netlify.
+              Все 10 модулей работают с реальными данными, защищены и совместимы с Netlify Blobs.
             </div>
           </div>
         </div>
 
-        <div className="glass small divide-y divide-[var(--hairline)] overflow-hidden">
+        <div className="glass small divide-y divide-[var(--hairline)] overflow-hidden max-h-[52vh] overflow-y-auto">
           {HIGHLIGHTS.map((item) => {
             const Icon = item.icon;
             return (
@@ -84,7 +123,7 @@ export function ChangelogV15Sheet({
           })}
         </div>
 
-        <div className="flex flex-wrap gap-2 pt-1">
+        <div className="grid grid-cols-2 gap-2 pt-1 sm:grid-cols-3">
           {onOpenPlans && (
             <button
               type="button"
@@ -92,9 +131,9 @@ export function ChangelogV15Sheet({
                 onClose();
                 onOpenPlans();
               }}
-              className="liquid-btn block flex-1"
+              className="liquid-btn sm block"
             >
-              Открыть тарифы
+              Тарифы
             </button>
           )}
           {onOpenAnalytics && (
@@ -104,11 +143,56 @@ export function ChangelogV15Sheet({
                 onClose();
                 onOpenAnalytics();
               }}
-              className="liquid-btn ghost block flex-1"
+              className="liquid-btn ghost sm block"
             >
-              Открыть аналитику
+              Аналитика
             </button>
           )}
+          {onOpenNotifications && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenNotifications();
+              }}
+              className="liquid-btn ghost sm block"
+            >
+              Вебхуки
+            </button>
+          )}
+          {onOpenAutomation && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenAutomation();
+              }}
+              className="liquid-btn ghost sm block"
+            >
+              Автоматизация
+            </button>
+          )}
+          {onOpenBranding && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenBranding();
+              }}
+              className="liquid-btn ghost sm block"
+            >
+              <Palette className="h-3.5 w-3.5" />
+              Брендинг
+            </button>
+          )}
+          <a
+            href="/status"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="liquid-btn ghost sm block text-center"
+          >
+            /status ↗
+          </a>
         </div>
       </div>
     </Sheet>

@@ -11,7 +11,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowLeft, Download, RefreshCw } from 'lucide-react';
+import { ArrowLeft, Copy, Download, RefreshCw } from 'lucide-react';
 import { api } from '../api';
 import type { AnalyticsSummary } from '../types';
 import { downloadTextFile, formatBytes } from '../utils';
@@ -21,7 +21,7 @@ interface AnalyticsViewProps {
   onBack: () => void;
 }
 
-const CHART_COLORS = ['#5EE6C1', '#60A5FA', '#F59E0B', '#F87171', '#A78BFA', '#34D399', '#38BDF8'];
+const CHART_COLORS = ['var(--accent)', '#60A5FA', '#F59E0B', '#F87171', '#A78BFA', '#34D399', '#38BDF8'];
 
 function csvCell(value: string | number | null | undefined): string {
   let text = value === null || value === undefined ? '' : String(value);
@@ -70,6 +70,36 @@ export function AnalyticsView({ onNotify, onBack }: AnalyticsViewProps) {
     onNotify('Отчёт аналитики сохранён в CSV.');
   };
 
+  const handleCopySummary = async () => {
+    if (!data) return;
+    const lines = [
+      `VPN Панель — сводка (${new Date(data.generatedAt).toLocaleDateString('ru-RU')})`,
+      `• Клиенты: ${data.totals.activeUsers} актив. / ${data.totals.users} всего (истекают ≤7 дн.: ${data.totals.expiringSoon})`,
+      `• Трафик: ${formatBytes(data.totals.totalTrafficBytes)}`,
+      `• Серверы: ${data.totals.healthyServers} живых / ${data.totals.servers} всего (недост.: ${data.totals.unreachableServers})`,
+      `• Средний пинг: ${data.totals.avgLatencyMs !== null ? `${data.totals.avgLatencyMs} мс` : '—'}`,
+      `• Промокоды: ${data.totals.invitesActive} актив. / ${data.totals.invitesRedeemed} активаций`,
+    ];
+    if (data.serversByCountry.length > 0) {
+      lines.push(
+        `• Топ стран: ${data.serversByCountry.slice(0, 5).map((c) => `${c.country} (${c.healthy}/${c.count})`).join(', ')}`
+      );
+    }
+    if (data.fastestServers.length > 0) {
+      const fast = data.fastestServers
+        .filter((s) => s.latencyMs !== null)
+        .slice(0, 3)
+        .map((s) => `${s.name} ${s.latencyMs}мс`);
+      if (fast.length > 0) lines.push(`• Быстрые узлы: ${fast.join(', ')}`);
+    }
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      onNotify('Сводка скопирована для Telegram.');
+    } catch {
+      onNotify('Не удалось скопировать сводку.', 'error');
+    }
+  };
+
   return (
     <div className="liquid-screen space-y-4">
       <div className="liquid-topbar">
@@ -91,6 +121,15 @@ export function AnalyticsView({ onNotify, onBack }: AnalyticsViewProps) {
             aria-label="Обновить"
           >
             <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+          </button>
+          <button
+            type="button"
+            disabled={!data}
+            onClick={() => void handleCopySummary()}
+            className="liquid-btn ghost sm"
+          >
+            <Copy className="h-4 w-4" />
+            Сводка
           </button>
           <button
             type="button"
@@ -143,7 +182,7 @@ export function AnalyticsView({ onNotify, onBack }: AnalyticsViewProps) {
           </div>
 
           {/* Charts grid */}
-          <div className="grid gap-3 md:grid-cols-2">
+          <div className="grid gap-3 md:grid-cols-3">
             <div className="glass p-4 space-y-2">
               <div className="text-[15px] font-semibold">Статусы клиентов</div>
               {data.totals.users === 0 ? (
@@ -192,6 +231,71 @@ export function AnalyticsView({ onNotify, onBack }: AnalyticsViewProps) {
             </div>
 
             <div className="glass p-4 space-y-2">
+              <div className="text-[15px] font-semibold">Здоровье узлов</div>
+              {data.totals.servers === 0 ? (
+                <div className="liquid-muted py-10 text-center text-[13px]">Серверы пока не добавлены.</div>
+              ) : (
+                <div className="h-[220px] w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={data.serverHealth.filter((s) => s.count > 0)}
+                        dataKey="count"
+                        nameKey="label"
+                        innerRadius={52}
+                        outerRadius={82}
+                        paddingAngle={3}
+                      >
+                        {data.serverHealth
+                          .filter((s) => s.count > 0)
+                          .map((entry) => {
+                            const color =
+                              entry.status === 'healthy'
+                                ? 'var(--accent)'
+                                : entry.status === 'degraded'
+                                  ? '#F59E0B'
+                                  : entry.status === 'unreachable'
+                                    ? '#F87171'
+                                    : '#64748B';
+                            return <Cell key={entry.status} fill={color} />;
+                          })}
+                      </Pie>
+                      <Tooltip
+                        contentStyle={{
+                          background: '#141920',
+                          border: '1px solid rgba(255,255,255,0.16)',
+                          borderRadius: '14px',
+                          color: '#EEF2F6',
+                        }}
+                      />
+                    </PieChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
+              <div className="flex flex-wrap gap-2">
+                {data.serverHealth.map((s) => {
+                  const color =
+                    s.status === 'healthy'
+                      ? 'var(--accent)'
+                      : s.status === 'degraded'
+                        ? '#F59E0B'
+                        : s.status === 'unreachable'
+                          ? '#F87171'
+                          : '#64748B';
+                  return (
+                    <span key={s.status} className="liquid-chip">
+                      <span
+                        className="mr-1.5 inline-block h-2 w-2 rounded-full"
+                        style={{ background: color }}
+                      />
+                      {s.label}: {s.count}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="glass p-4 space-y-2">
               <div className="text-[15px] font-semibold">Серверы по протоколам</div>
               {data.serversByProtocol.length === 0 ? (
                 <div className="liquid-muted py-10 text-center text-[13px]">Серверы пока не добавлены.</div>
@@ -210,7 +314,7 @@ export function AnalyticsView({ onNotify, onBack }: AnalyticsViewProps) {
                           color: '#EEF2F6',
                         }}
                       />
-                      <Bar dataKey="count" name="Узлов" fill="#5EE6C1" radius={[8, 8, 0, 0]} />
+                      <Bar dataKey="count" name="Узлов" fill="var(--accent)" radius={[8, 8, 0, 0]} />
                     </BarChart>
                   </ResponsiveContainer>
                 </div>
@@ -278,17 +382,31 @@ export function AnalyticsView({ onNotify, onBack }: AnalyticsViewProps) {
                 <div className="liquid-muted py-6 text-center text-[13px]">Нет клиентов.</div>
               ) : (
                 <div className="divide-y divide-[var(--hairline)]">
-                  {data.topUsers.slice(0, 8).map((u) => (
-                    <div key={u.id} className="flex items-center justify-between gap-2 py-2 text-[13px]">
-                      <div className="min-w-0">
-                        <div className="truncate font-semibold">{u.name}</div>
-                        <div className="liquid-dim text-[11px]">{u.protocol}</div>
+                  {data.topUsers.slice(0, 8).map((u) => {
+                    const maxUsed = Math.max(1, data.topUsers[0]?.usedBytes || 1);
+                    const pct = u.trafficLimitGb
+                      ? Math.min(100, Math.max(4, Math.round((u.usedBytes / (u.trafficLimitGb * 1024 ** 3)) * 100)))
+                      : Math.min(100, Math.max(4, Math.round((u.usedBytes / maxUsed) * 100)));
+                    return (
+                      <div key={u.id} className="py-2 space-y-1 text-[13px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="truncate font-semibold">{u.name}</div>
+                            <div className="liquid-dim text-[11px]">
+                              {u.protocol}
+                              {u.trafficLimitGb ? ` · лимит ${u.trafficLimitGb} ГБ` : ' · ∞'}
+                            </div>
+                          </div>
+                          <span className="font-mono text-[12px] font-semibold tabular-nums">
+                            {formatBytes(u.usedBytes)}
+                          </span>
+                        </div>
+                        <div className="liquid-meter">
+                          <i style={{ width: `${pct}%` }} />
+                        </div>
                       </div>
-                      <span className="font-mono text-[12px] font-semibold tabular-nums">
-                        {formatBytes(u.usedBytes)}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

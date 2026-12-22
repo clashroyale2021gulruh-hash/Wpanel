@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "node --import tsx --test tests/xrayCore.test.ts tests/multiAdmin.test.ts tests/reliability.test.ts tests/deviceLimit.test.ts tests/serverProbe.test.ts tests/nodeUriParser.test.ts tests/subAggregator.test.ts tests/v15Features.test.ts"
+    "test": "node --import tsx --test tests/xrayCore.test.ts tests/multiAdmin.test.ts tests/reliability.test.ts tests/deviceLimit.test.ts tests/serverProbe.test.ts tests/nodeUriParser.test.ts tests/subAggregator.test.ts tests/v15Features.test.ts tests/v15Mega.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

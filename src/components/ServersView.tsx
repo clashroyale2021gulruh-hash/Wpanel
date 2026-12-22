@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Activity, Check, Copy, Download, ExternalLink, Globe, Link2, PenLine, Plus, QrCode, RefreshCw, Trash2 } from 'lucide-react';
+import { Activity, Check, Copy, Download, ExternalLink, Filter, Flag, Globe, Link2, PenLine, Plus, QrCode, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import type { AdminRole, ExternalSubscriptionSource, ServerSharePayload, VpnServer } from '../types';
 import {
@@ -66,6 +66,7 @@ export function ServersView({
   const [pruning, setPruning] = useState(false);
   const [serverFilter, setServerFilter] = useState<'all' | 'healthy' | 'unreachable' | 'external'>('all');
   const [protocolFilter, setProtocolFilter] = useState<string>('all');
+  const [tagFilter, setTagFilter] = useState<string>('all');
   const [sortByPing, setSortByPing] = useState(false);
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [sources, setSources] = useState<ExternalSubscriptionSource[]>([]);
@@ -81,6 +82,83 @@ export function ServersView({
   const [renameFind, setRenameFind] = useState('');
   const [renameReplace, setRenameReplace] = useState('');
   const [renaming, setRenaming] = useState(false);
+
+  // v1.5 Mega: Auto-tag countries
+  const [autoTagOpen, setAutoTagOpen] = useState(false);
+  const [autoTagBusy, setAutoTagBusy] = useState(false);
+  const [autoTagPreview, setAutoTagPreview] = useState<
+    Array<{ id: string; name: string; from: string; to: string }>
+  >([]);
+
+  // v1.5 Mega: Smart filter cleaner
+  const [smartFilterOpen, setSmartFilterOpen] = useState(false);
+  const [sfAction, setSfAction] = useState<'disable' | 'enable' | 'delete'>('disable');
+  const [sfProtocol, setSfProtocol] = useState('');
+  const [sfCountry, setSfCountry] = useState('');
+  const [sfName, setSfName] = useState('');
+  const [sfMinLatency, setSfMinLatency] = useState('');
+  const [sfOnlyDead, setSfOnlyDead] = useState(false);
+  const [sfBusy, setSfBusy] = useState(false);
+  const [sfPreview, setSfPreview] = useState<{
+    matchedCount: number;
+    sample: Array<{ id: string; name: string; country: string; latencyMs: number | null }>;
+  } | null>(null);
+
+  const openAutoTagSheet = async () => {
+    setAutoTagOpen(true);
+    setAutoTagBusy(true);
+    setAutoTagPreview([]);
+    try {
+      const res = await api.autoTagCountries(true);
+      setAutoTagPreview(res.preview || []);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось определить страны.', 'error');
+    } finally {
+      setAutoTagBusy(false);
+    }
+  };
+
+  const applyAutoTags = async () => {
+    setAutoTagBusy(true);
+    try {
+      const res = await api.autoTagCountries(false);
+      setAutoTagOpen(false);
+      await onRefresh();
+      onNotify(`Обновлено стран/флагов у серверов: ${res.updatedCount}.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось применить флаги.', 'error');
+    } finally {
+      setAutoTagBusy(false);
+    }
+  };
+
+  const runSmartFilter = async (dryRun: boolean) => {
+    setSfBusy(true);
+    try {
+      const res = await api.bulkFilterServers({
+        action: sfAction,
+        dryRun,
+        protocol: sfProtocol.trim() || undefined,
+        countryQuery: sfCountry.trim() || undefined,
+        nameQuery: sfName.trim() || undefined,
+        minLatencyMs: sfMinLatency.trim() ? Number(sfMinLatency) : null,
+        onlyUnreachable: sfOnlyDead,
+      });
+      if (dryRun) {
+        setSfPreview({ matchedCount: res.matchedCount, sample: res.sample });
+      } else {
+        setSmartFilterOpen(false);
+        setSfPreview(null);
+        await onRefresh();
+        const verb = sfAction === 'delete' ? 'удалено' : sfAction === 'disable' ? 'отключено' : 'включено';
+        onNotify(`Умный фильтр: ${verb} узлов — ${res.matchedCount}.`);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Ошибка умного фильтра.', 'error');
+    } finally {
+      setSfBusy(false);
+    }
+  };
 
   const handleBulkRename = async (e: FormEvent) => {
     e.preventDefault();
@@ -329,6 +407,9 @@ export function ServersView({
   };
 
   const availableProtocols = Array.from(new Set(servers.map(getServerPrimaryProto)));
+  const availableTags = Array.from(
+    new Set(servers.flatMap((s) => s.tags || []).filter(Boolean))
+  ).sort((a, b) => a.localeCompare(b));
 
   const unreachableExternalCount = servers.filter(
     (s) => s.nodeMode === 'external' && s.healthStatus === 'unreachable'
@@ -340,6 +421,7 @@ export function ServersView({
       if (serverFilter === 'unreachable' && srv.healthStatus !== 'unreachable') return false;
       if (serverFilter === 'external' && srv.nodeMode !== 'external') return false;
       if (protocolFilter !== 'all' && getServerPrimaryProto(srv) !== protocolFilter) return false;
+      if (tagFilter !== 'all' && !(srv.tags || []).includes(tagFilter)) return false;
       return true;
     })
     .slice()
@@ -350,6 +432,25 @@ export function ServersView({
       return pa - pb;
     });
   const [detailServerId, setDetailServerId] = useState<string | null>(null);
+  const [tagDraft, setTagDraft] = useState('');
+  const [savingTags, setSavingTags] = useState(false);
+
+  const handleSaveServerTags = async (srv: VpnServer, nextTags: string[]) => {
+    setSavingTags(true);
+    try {
+      const cleaned = Array.from(
+        new Set(nextTags.map((t) => t.trim().toLowerCase().slice(0, 24)).filter(Boolean))
+      ).slice(0, 12);
+      await api.updateServerTags(srv.id, cleaned);
+      setTagDraft('');
+      await onRefresh();
+      onNotify(`Теги для «${srv.name}» обновлены.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось сохранить теги.', 'error');
+    } finally {
+      setSavingTags(false);
+    }
+  };
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<VpnServer | null>(null);
   const [saving, setSaving] = useState(false);
@@ -1675,6 +1776,198 @@ export function ServersView({
         </form>
       </Sheet>
 
+      <Sheet
+        open={autoTagOpen}
+        onClose={() => !autoTagBusy && setAutoTagOpen(false)}
+        busy={autoTagBusy}
+        title="Авто-определение стран и флагов"
+        description="Анализирует названия серверов и проставляет код страны (DE, NL, US, FI…) для 35+ регионов."
+      >
+        <div className="space-y-3">
+          {autoTagBusy && autoTagPreview.length === 0 ? (
+            <div className="liquid-muted py-6 text-center text-[13px]">Сканируем названия узлов…</div>
+          ) : autoTagPreview.length === 0 ? (
+            <div className="liquid-muted py-6 text-center text-[13px]">
+              Все распознанные серверы уже имеют корректные коды стран.
+            </div>
+          ) : (
+            <>
+              <div className="glass small divide-y divide-[var(--hairline)] max-h-64 overflow-auto">
+                {autoTagPreview.slice(0, 30).map((item) => (
+                  <div key={item.id} className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-[12px]">
+                    <span className="truncate font-medium">{item.name}</span>
+                    <span className="shrink-0 font-mono">
+                      <span className="liquid-dim">{item.from || '—'}</span>
+                      <span className="mx-1.5 text-[var(--accent)]">→</span>
+                      <span className="font-semibold">{item.to}</span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <div className="liquid-muted text-[12px]">
+                Найдено для обновления: {autoTagPreview.length} узлов.
+              </div>
+            </>
+          )}
+          <div className="flex gap-2 pt-1">
+            <button
+              type="button"
+              disabled={autoTagBusy}
+              onClick={() => setAutoTagOpen(false)}
+              className="liquid-btn ghost block"
+            >
+              Закрыть
+            </button>
+            {autoTagPreview.length > 0 && (
+              <button
+                type="button"
+                disabled={autoTagBusy}
+                onClick={() => void applyAutoTags()}
+                className="liquid-btn block"
+              >
+                {autoTagBusy ? 'Применяем…' : `Применить (${autoTagPreview.length})`}
+              </button>
+            )}
+          </div>
+        </div>
+      </Sheet>
+
+      <Sheet
+        open={smartFilterOpen}
+        onClose={() => !sfBusy && setSmartFilterOpen(false)}
+        busy={sfBusy}
+        title="Умный фильтр внешних узлов"
+        description="Массовое включение, отключение или удаление внешних узлов по критериям с предпросмотром."
+      >
+        <div className="space-y-3">
+          <div>
+            <div className="liquid-label mb-1.5">Действие</div>
+            <div className="flex flex-wrap gap-2">
+              {([
+                ['disable', 'Отключить'],
+                ['enable', 'Включить'],
+                ['delete', 'Удалить'],
+              ] as const).map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() => {
+                    setSfAction(val);
+                    setSfPreview(null);
+                  }}
+                  className={`liquid-chip cursor-pointer ${sfAction === val ? 'on' : ''}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="liquid-field">
+              <span>Протокол (опц.)</span>
+              <input
+                type="text"
+                value={sfProtocol}
+                onChange={(e) => {
+                  setSfProtocol(e.target.value);
+                  setSfPreview(null);
+                }}
+                placeholder="shadowsocks"
+                className="liquid-input"
+              />
+            </label>
+            <label className="liquid-field">
+              <span>Страна (опц.)</span>
+              <input
+                type="text"
+                value={sfCountry}
+                onChange={(e) => {
+                  setSfCountry(e.target.value);
+                  setSfPreview(null);
+                }}
+                placeholder="US, DE…"
+                className="liquid-input"
+              />
+            </label>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="liquid-field">
+              <span>Текст в названии</span>
+              <input
+                type="text"
+                value={sfName}
+                onChange={(e) => {
+                  setSfName(e.target.value);
+                  setSfPreview(null);
+                }}
+                placeholder="test / relay"
+                className="liquid-input"
+              />
+            </label>
+            <label className="liquid-field">
+              <span>Пинг ≥ (мс)</span>
+              <input
+                type="number"
+                min={1}
+                value={sfMinLatency}
+                onChange={(e) => {
+                  setSfMinLatency(e.target.value);
+                  setSfPreview(null);
+                }}
+                placeholder="300"
+                className="liquid-input"
+              />
+            </label>
+          </div>
+          <div className="glass small flex items-center justify-between gap-3 px-3.5 py-2.5">
+            <span className="text-[13px]">Только недоступные (unreachable)</span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={sfOnlyDead}
+              aria-label="Только недоступные"
+              onClick={() => {
+                setSfOnlyDead((v) => !v);
+                setSfPreview(null);
+              }}
+              className="liquid-switch"
+            />
+          </div>
+
+          {sfPreview && (
+            <div className="glass small p-3 space-y-1.5">
+              <div className="text-[12px] font-semibold">
+                Попадает под фильтр: {sfPreview.matchedCount} узлов
+              </div>
+              {sfPreview.sample.slice(0, 5).map((s) => (
+                <div key={s.id} className="truncate text-[12px] liquid-muted">
+                  • {s.name} ({s.country}{s.latencyMs !== null ? `, ${s.latencyMs} мс` : ''})
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="flex gap-2 pt-1">
+            <button
+              type="button"
+              disabled={sfBusy}
+              onClick={() => void runSmartFilter(true)}
+              className="liquid-btn ghost block"
+            >
+              {sfBusy ? 'Ищем…' : 'Предпросмотр'}
+            </button>
+            <button
+              type="button"
+              disabled={sfBusy || (sfPreview !== null && sfPreview.matchedCount === 0)}
+              onClick={() => void runSmartFilter(false)}
+              className="liquid-btn block"
+            >
+              {sfAction === 'delete' ? 'Удалить' : 'Применить'}
+            </button>
+          </div>
+        </div>
+      </Sheet>
+
       <ConfirmModal
         open={pruneOpen}
         title="Удалить недоступные узлы?"
@@ -1816,6 +2109,82 @@ export function ServersView({
             )}
           </div>
         </div>
+
+        {allowImport && (
+          <div className="glass p-[18px] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="liquid-label">Теги узла (для профилей подписок)</div>
+              <span className="liquid-dim text-[11px]">{(detailServer.tags || []).length} / 12</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {(['gaming', 'streaming', 'vip', 'eu-fast', 'relay', 'mobile'] as const).map((preset) => {
+                const currentTags = detailServer.tags || [];
+                const active = currentTags.includes(preset);
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    disabled={savingTags}
+                    onClick={() =>
+                      void handleSaveServerTags(
+                        detailServer,
+                        active
+                          ? currentTags.filter((t) => t !== preset)
+                          : [...currentTags, preset]
+                      )
+                    }
+                    className={`liquid-chip cursor-pointer ${active ? 'on' : ''}`}
+                  >
+                    #{preset}
+                  </button>
+                );
+              })}
+              {(detailServer.tags || [])
+                .filter((t) => !['gaming', 'streaming', 'vip', 'eu-fast', 'relay', 'mobile'].includes(t))
+                .map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    disabled={savingTags}
+                    onClick={() =>
+                      void handleSaveServerTags(
+                        detailServer,
+                        (detailServer.tags || []).filter((t) => t !== tag)
+                      )
+                    }
+                    className="liquid-chip on cursor-pointer"
+                    title="Нажмите, чтобы удалить тег"
+                  >
+                    #{tag} ×
+                  </button>
+                ))}
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!tagDraft.trim()) return;
+                void handleSaveServerTags(detailServer, [...(detailServer.tags || []), tagDraft]);
+              }}
+              className="flex gap-2"
+            >
+              <input
+                type="text"
+                maxLength={24}
+                value={tagDraft}
+                onChange={(e) => setTagDraft(e.target.value)}
+                placeholder="Свой тег (например: netflix)"
+                className="liquid-input flex-1 text-[13px]"
+              />
+              <button
+                type="submit"
+                disabled={savingTags || !tagDraft.trim()}
+                className="liquid-btn ghost sm shrink-0"
+              >
+                Добавить
+              </button>
+            </form>
+          </div>
+        )}
 
         <div className="flex flex-wrap gap-2">
           <button
@@ -1960,6 +2329,27 @@ export function ServersView({
                 <PenLine className="h-4 w-4" />
                 Теги / имена
               </button>
+              <button
+                type="button"
+                onClick={() => void openAutoTagSheet()}
+                className="liquid-btn ghost sm"
+                title="Автоматически распознать страны по названиям"
+              >
+                <Flag className="h-4 w-4" />
+                Авто-флаги
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSfPreview(null);
+                  setSmartFilterOpen(true);
+                }}
+                className="liquid-btn ghost sm"
+                title="Массовый умный фильтр внешних узлов"
+              >
+                <Filter className="h-4 w-4" />
+                Фильтр
+              </button>
             </>
           )}
           {allowImport && (
@@ -2085,6 +2475,27 @@ export function ServersView({
               ))}
             </div>
           )}
+          {availableTags.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setTagFilter('all')}
+                className={`liquid-chip cursor-pointer ${tagFilter === 'all' ? 'on' : ''}`}
+              >
+                Все теги
+              </button>
+              {availableTags.map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  onClick={() => setTagFilter(tag)}
+                  className={`liquid-chip cursor-pointer ${tagFilter === tag ? 'on' : ''}`}
+                >
+                  #{tag}
+                </button>
+              ))}
+            </div>
+          )}
           {visibleServers.length === 0 ? (
             <div className="glass small p-5 text-center text-[13px] liquid-muted">
               Нет серверов по выбранному фильтру.
@@ -2136,6 +2547,15 @@ export function ServersView({
                     {srv.latencyMs !== null ? ` · ${srv.latencyMs} мс` : ''} ·{' '}
                     {getMetricsSourceLabel(srv.metricsSource)}
                   </div>
+                  {(srv.tags || []).length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {(srv.tags || []).slice(0, 4).map((tag) => (
+                        <span key={tag} className="liquid-chip text-[10px] py-0.5 px-2">
+                          #{tag}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
                 <span className="liquid-status">
                   <span className={`liquid-dot ${healthy ? '' : 'off'}`} />

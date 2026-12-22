@@ -11,6 +11,7 @@ import {
   Plus,
   Power,
   Trash2,
+  UserPlus,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -20,7 +21,7 @@ import type {
   TrafficResetStrategy,
   VpnServer,
 } from '../types';
-import { downloadTextFile } from '../utils';
+import { csvCell, downloadTextFile } from '../utils';
 import { ConfirmModal } from './ConfirmModal';
 import { Sheet } from './ui';
 
@@ -29,6 +30,8 @@ interface PlansInvitesViewProps {
   allowedProtocols: ProtocolType[];
   canManagePlans: boolean;
   canManageInvites: boolean;
+  welcomeMessageTemplate?: string;
+  onRefreshCore?: () => Promise<void>;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   onBack: () => void;
 }
@@ -66,6 +69,8 @@ export function PlansInvitesView({
   allowedProtocols,
   canManagePlans,
   canManageInvites,
+  welcomeMessageTemplate,
+  onRefreshCore,
   onNotify,
   onBack,
 }: PlansInvitesViewProps) {
@@ -102,7 +107,45 @@ export function PlansInvitesView({
   const [genBusy, setGenBusy] = useState(false);
   const [inviteFilter, setInviteFilter] = useState<'all' | 'active' | 'used' | 'disabled'>('all');
   const [deleteInviteTarget, setDeleteInviteTarget] = useState<InviteWithUrl | null>(null);
+  const [pruneOpen, setPruneOpen] = useState(false);
+  const [pruning, setPruning] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Quick client creation from plan
+  const [quickPlan, setQuickPlan] = useState<ServicePlan | null>(null);
+  const [quickName, setQuickName] = useState('');
+  const [quickNotes, setQuickNotes] = useState('');
+  const [quickBusy, setQuickBusy] = useState(false);
+  const [quickResult, setQuickResult] = useState<{
+    name: string;
+    subUrl: string;
+    portalUrl: string;
+    happUrl: string;
+    welcomeText: string;
+  } | null>(null);
+
+  const inactiveInviteCount = useMemo(
+    () => invites.filter((inv) => !isInviteActive(inv)).length,
+    [invites]
+  );
+
+  const handlePruneInvites = async () => {
+    setPruning(true);
+    try {
+      const res = await api.pruneInvites();
+      setPruneOpen(false);
+      await loadAll();
+      onNotify(
+        res.removed > 0
+          ? `Очищено неактивных кодов: ${res.removed}. Осталось: ${res.remaining}.`
+          : 'Неактивных кодов не найдено.'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось очистить коды.', 'error');
+    } finally {
+      setPruning(false);
+    }
+  };
 
   const loadAll = async () => {
     setLoading(true);
@@ -288,6 +331,106 @@ export function PlansInvitesView({
     onNotify(`Экспортировано кодов: ${active.length}.`);
   };
 
+  const handleExportInvitesCsv = () => {
+    if (filteredInvites.length === 0) {
+      onNotify('Нет промокодов для экспорта.', 'error');
+      return;
+    }
+    const header = ['Код', 'Тариф', 'Статус', 'Использовано', 'Лимит', 'Действует до', 'Заметка', 'Ссылка'];
+    const rows = filteredInvites.map((i) => [
+      i.code,
+      i.planName,
+      isInviteActive(i) ? 'active' : !i.enabled ? 'disabled' : i.usedCount >= i.maxUses ? 'exhausted' : 'expired',
+      i.usedCount,
+      i.maxUses,
+      i.expiresAt || '',
+      i.note || '',
+      i.redeemUrl,
+    ]);
+    const csv = `\uFEFF${[header, ...rows].map((r) => r.map(csvCell).join(',')).join('\n')}`;
+    downloadTextFile(`promo-codes-${new Date().toISOString().slice(0, 10)}.csv`, csv, 'text/csv;charset=utf-8;');
+    onNotify(`Экспортировано в CSV: ${filteredInvites.length}.`);
+  };
+
+  const handleCopyTelegramCodes = async () => {
+    const active = invites.filter(isInviteActive);
+    if (active.length === 0) {
+      onNotify('Нет активных промокодов.', 'error');
+      return;
+    }
+    const text = [
+      `Промокоды для активации (${active.length} шт.):`,
+      '',
+      ...active.slice(0, 30).map((i) => `• \`${i.code}\` — ${i.planName}\n  ${i.redeemUrl}`),
+    ].join('\n');
+    await copyText('tg-codes', text, `Скопировано для Telegram: ${Math.min(30, active.length)}.`);
+  };
+
+  const openQuickClient = (plan: ServicePlan) => {
+    setQuickPlan(plan);
+    setQuickName('');
+    setQuickNotes('');
+    setQuickResult(null);
+  };
+
+  const handleCreateQuickClient = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!quickPlan || !quickName.trim()) {
+      onNotify('Введите имя клиента.', 'error');
+      return;
+    }
+    setQuickBusy(true);
+    try {
+      const expiresAt =
+        !quickPlan.onHold && quickPlan.durationDays && quickPlan.durationDays > 0
+          ? new Date(Date.now() + quickPlan.durationDays * 86400 * 1000).toISOString().slice(0, 10)
+          : null;
+      const created = await api.createUser({
+        name: quickName.trim(),
+        trafficLimitGb: quickPlan.trafficLimitGb,
+        expiresAt,
+        notes: quickNotes.trim() || `Тариф: ${quickPlan.name}`,
+        enabled: true,
+        allowedServerIds:
+          quickPlan.serverIds.length > 0
+            ? quickPlan.serverIds
+            : servers.filter((s) => s.enabled).map((s) => s.id),
+        protocol: quickPlan.protocol || allowedProtocols[0] || 'vless-reality',
+        maxDevices: quickPlan.maxDevices,
+        onHold: Boolean(quickPlan.onHold),
+        onHoldDays: quickPlan.onHold ? quickPlan.durationDays || 30 : null,
+        trafficResetStrategy: quickPlan.trafficResetStrategy || 'no_reset',
+      });
+      const cfg = await api.getUserConfig(created.user.id);
+      const limitLabel = quickPlan.trafficLimitGb ? `${quickPlan.trafficLimitGb} ГБ` : 'Безлимит';
+      const expLabel = quickPlan.onHold
+        ? `On Hold (${quickPlan.durationDays || 30} дн.)`
+        : expiresAt || 'Бессрочно';
+      const template =
+        welcomeMessageTemplate?.trim() ||
+        'Привет, {name}!\n\nТвой VPN-доступ готов:\n• Лимит трафика: {limit}\n• Срок: {expires}\n\nСсылка подписки:\n{sub_url}\n\nОткрыть в Happ:\n{happ_url}';
+      const welcomeText = template
+        .replace(/\{name\}/g, created.user.name)
+        .replace(/\{limit\}/g, limitLabel)
+        .replace(/\{expires\}/g, expLabel)
+        .replace(/\{sub_url\}/g, cfg.subscriptionUrl)
+        .replace(/\{happ_url\}/g, cfg.happDeepLink);
+      setQuickResult({
+        name: created.user.name,
+        subUrl: cfg.subscriptionUrl,
+        portalUrl: cfg.subPageUrl,
+        happUrl: cfg.happDeepLink,
+        welcomeText,
+      });
+      onNotify(`Клиент «${created.user.name}» создан по тарифу «${quickPlan.name}».`);
+      if (onRefreshCore) void onRefreshCore();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось создать клиента.', 'error');
+    } finally {
+      setQuickBusy(false);
+    }
+  };
+
   return (
     <div className="liquid-screen space-y-4">
       <div className="liquid-topbar">
@@ -418,16 +561,28 @@ export function PlansInvitesView({
                     Серверов: {p.serverIds.length || 'все активные'} · Сброс:{' '}
                     {RESET_OPTIONS.find((r) => r.id === p.trafficResetStrategy)?.label || 'Нет'}
                   </div>
-                  {canManageInvites && (
-                    <button
-                      type="button"
-                      onClick={() => openGenerateForPlan(p.id)}
-                      className="liquid-chip on"
-                    >
-                      <Gift className="mr-1 inline h-3 w-3" />
-                      Создать коды
-                    </button>
-                  )}
+                  <div className="flex flex-wrap gap-1.5">
+                    {canManagePlans && (
+                      <button
+                        type="button"
+                        onClick={() => openQuickClient(p)}
+                        className="liquid-chip"
+                      >
+                        <UserPlus className="mr-1 inline h-3 w-3" />
+                        Выдать клиенту
+                      </button>
+                    )}
+                    {canManageInvites && (
+                      <button
+                        type="button"
+                        onClick={() => openGenerateForPlan(p.id)}
+                        className="liquid-chip on"
+                      >
+                        <Gift className="mr-1 inline h-3 w-3" />
+                        Создать коды
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             ))}
@@ -476,10 +631,29 @@ export function PlansInvitesView({
                   <Copy className="mr-1 inline h-3 w-3" />
                   Ссылки
                 </button>
+                <button type="button" className="liquid-chip" onClick={() => void handleCopyTelegramCodes()}>
+                  <Copy className="mr-1 inline h-3 w-3" />
+                  Для TG
+                </button>
                 <button type="button" className="liquid-chip" onClick={handleExportActiveCodes}>
                   <Download className="mr-1 inline h-3 w-3" />
                   TXT
                 </button>
+                <button type="button" className="liquid-chip" onClick={handleExportInvitesCsv}>
+                  <Download className="mr-1 inline h-3 w-3" />
+                  CSV
+                </button>
+                {canManageInvites && inactiveInviteCount > 0 && (
+                  <button
+                    type="button"
+                    className="liquid-chip"
+                    onClick={() => setPruneOpen(true)}
+                    title="Удалить все использованные, истекшие и отключённые коды"
+                  >
+                    <Trash2 className="mr-1 inline h-3 w-3" />
+                    Очистить ({inactiveInviteCount})
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -835,6 +1009,116 @@ export function PlansInvitesView({
         destructive
         onCancel={() => setDeleteInviteTarget(null)}
         onConfirm={() => void handleDeleteInvite()}
+      />
+
+      <Sheet
+        open={Boolean(quickPlan)}
+        onClose={() => !quickBusy && setQuickPlan(null)}
+        busy={quickBusy}
+        title={quickPlan ? `Выдать тариф «${quickPlan.name}»` : ''}
+        description={
+          quickPlan
+            ? `${quickPlan.trafficLimitGb ? `${quickPlan.trafficLimitGb} ГБ` : '∞'} · ${quickPlan.durationDays ? `${quickPlan.durationDays} дн.` : '∞'} · ${quickPlan.protocol}${quickPlan.onHold ? ' · On Hold' : ''}`
+            : undefined
+        }
+      >
+        {quickResult ? (
+          <div className="space-y-3">
+            <div className="glass small p-3.5 space-y-1.5">
+              <div className="text-[14px] font-semibold">Готово: {quickResult.name}</div>
+              <div className="liquid-dim break-all font-mono text-[11px]">{quickResult.subUrl}</div>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                className="liquid-btn sm block"
+                onClick={() =>
+                  void copyText('quick-welcome', quickResult.welcomeText, 'Приветствие с инструкцией скопировано.')
+                }
+              >
+                <Copy className="h-4 w-4" />
+                Копировать приветствие
+              </button>
+              <button
+                type="button"
+                className="liquid-btn ghost sm block"
+                onClick={() =>
+                  void copyText('quick-sub', quickResult.subUrl, 'Ссылка подписки скопирована.')
+                }
+              >
+                <Copy className="h-4 w-4" />
+                Только ссылку
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <a
+                href={quickResult.portalUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="liquid-btn ghost sm block"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Портал /sub
+              </a>
+              <button
+                type="button"
+                className="liquid-btn ghost sm block"
+                onClick={() => setQuickPlan(null)}
+              >
+                Закрыть
+              </button>
+            </div>
+          </div>
+        ) : (
+          <form onSubmit={handleCreateQuickClient} className="space-y-3">
+            <label className="liquid-field">
+              <span>Имя клиента</span>
+              <input
+                type="text"
+                value={quickName}
+                onChange={(e) => setQuickName(e.target.value)}
+                placeholder="Например, alex-iphone"
+                className="liquid-input"
+                required
+                autoFocus
+              />
+            </label>
+            <label className="liquid-field">
+              <span>Заметка (необязательно)</span>
+              <input
+                type="text"
+                value={quickNotes}
+                onChange={(e) => setQuickNotes(e.target.value)}
+                placeholder="Оплачено / Telegram @user"
+                className="liquid-input"
+              />
+            </label>
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                disabled={quickBusy}
+                onClick={() => setQuickPlan(null)}
+                className="liquid-btn ghost block"
+              >
+                Отмена
+              </button>
+              <button type="submit" disabled={quickBusy} className="liquid-btn block">
+                {quickBusy ? 'Создаём…' : 'Создать и выдать'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Sheet>
+
+      <ConfirmModal
+        open={pruneOpen}
+        title="Очистить неактивные промокоды?"
+        description={`Будут удалены ${inactiveInviteCount} использованных, истекших или отключённых кодов. Все активные коды останутся на месте.`}
+        confirmLabel="Очистить"
+        destructive
+        busy={pruning}
+        onCancel={() => !pruning && setPruneOpen(false)}
+        onConfirm={() => void handlePruneInvites()}
       />
     </div>
   );

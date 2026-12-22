@@ -7,6 +7,7 @@ import type {
   AdminAccount,
   AdminPermissions,
   AdminRole,
+  Announcement,
   AuditEntry,
   BackupRecord,
   ConfigBackup,
@@ -18,11 +19,16 @@ import type {
   ProtocolType,
   ServicePlan,
   SessionInfo,
+  SubProfile,
   SubscriptionDevice,
   TrafficPoint,
   UserSubscriptionInfo,
   VpnServer,
   VpnUser,
+  WebhookDelivery,
+  WebhookEventType,
+  WebhookKind,
+  WebhookRule,
 } from '../src/types.ts';
 import {
   ALL_PROTOCOLS,
@@ -67,7 +73,7 @@ const IS_SERVERLESS =
   Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
 
 export function resolveDataDir(env: NodeJS.ProcessEnv = process.env): string {
-  const custom = env.DATA_DIR?.trim();
+  const custom = env.PANEL_DATA_DIR?.trim() || env.DATA_DIR?.trim();
   if (custom) return path.resolve(custom);
   const serverless =
     env.NETLIFY === 'true' ||
@@ -153,6 +159,7 @@ export interface StoredServer {
   externalUriEncrypted?: string;
   sourceSubId?: string | null;
   externalFingerprint?: string | null;
+  tags?: string[];
   // Shadowsocks (SIP002 / SIP022)
   ssEnabled: boolean;
   ssPort: number;
@@ -226,6 +233,23 @@ export interface StoredSubscriptionSource {
   updatedAt: string;
 }
 
+export interface StoredWebhookRule {
+  id: string;
+  name: string;
+  kind: WebhookKind;
+  urlEncrypted: string;
+  urlPreview: string;
+  telegramChatId?: string;
+  secretEncrypted?: string;
+  events: WebhookEventType[];
+  enabled: boolean;
+  lastStatus: number | null;
+  lastSentAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface DatabaseState {
   schemaVersion?: number;
   admin: AdminAuthRecord;
@@ -235,6 +259,10 @@ export interface DatabaseState {
   squads?: AccessSquad[];
   plans?: ServicePlan[];
   invites?: InviteCode[];
+  webhooks?: StoredWebhookRule[];
+  webhookDeliveries?: WebhookDelivery[];
+  announcements?: Announcement[];
+  subProfiles?: SubProfile[];
   settings: PanelSettings;
   users: VpnUser[];
   userServerTraffic: Record<string, UserServerTrafficRecord>;
@@ -270,6 +298,13 @@ let sessions: StoredSession[] = [];
 let dbState: DatabaseState | null = null;
 let lastDbMtimeMs = 0;
 let lastDbSize = 0;
+
+type PersistHook = (file: 'panel-db.json' | 'sessions.json', payload: string) => void;
+let persistHook: PersistHook | null = null;
+
+export function setPersistHook(hook: PersistHook | null) {
+  persistHook = hook;
+}
 
 function ensureDirs() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -504,7 +539,29 @@ function createInitialState(): DatabaseState {
     squads: [],
     plans: [],
     invites: [],
-    settings,
+    webhooks: [],
+    webhookDeliveries: [],
+    announcements: [],
+    subProfiles: [],
+    settings: {
+      ...settings,
+      branding: {
+        accentPreset: 'mint',
+        logoGlyph: 'V',
+        footerText: '',
+        showStatusLink: true,
+      },
+      maintenanceMode: false,
+      maintenanceMessage: '',
+      automation: {
+        expiringWarningDays: 7,
+        trafficAlertPercent: 85,
+        autoDisableUnreachableNodes: false,
+        lastRunAt: null,
+      },
+      welcomeMessageTemplate:
+        'Привет, {name}! Твой VPN готов.\nТариф: {limit} · до {expires}\nПодписка: {sub_url}\nОткрыть в Happ: {happ_url}',
+    },
     users: [],
     userServerTraffic: {},
     subscriptions: [],
@@ -801,6 +858,53 @@ function migrateLegacyDb(state: DatabaseState): boolean {
     state.invites = [];
     dirty = true;
   }
+  if (!Array.isArray(state.webhooks)) {
+    state.webhooks = [];
+    dirty = true;
+  }
+  if (!Array.isArray(state.webhookDeliveries)) {
+    state.webhookDeliveries = [];
+    dirty = true;
+  }
+  if (!Array.isArray(state.announcements)) {
+    state.announcements = [];
+    dirty = true;
+  }
+  if (!Array.isArray(state.subProfiles)) {
+    state.subProfiles = [];
+    dirty = true;
+  }
+  if (!state.settings.branding) {
+    state.settings.branding = {
+      accentPreset: 'mint',
+      logoGlyph: 'V',
+      footerText: '',
+      showStatusLink: true,
+    };
+    dirty = true;
+  }
+  if (state.settings.maintenanceMode === undefined) {
+    state.settings.maintenanceMode = false;
+    dirty = true;
+  }
+  if (state.settings.maintenanceMessage === undefined) {
+    state.settings.maintenanceMessage = '';
+    dirty = true;
+  }
+  if (!state.settings.automation) {
+    state.settings.automation = {
+      expiringWarningDays: 7,
+      trafficAlertPercent: 85,
+      autoDisableUnreachableNodes: false,
+      lastRunAt: null,
+    };
+    dirty = true;
+  }
+  if (state.settings.welcomeMessageTemplate === undefined) {
+    state.settings.welcomeMessageTemplate =
+      'Привет, {name}! Твой VPN готов.\nТариф: {limit} · до {expires}\nПодписка: {sub_url}\nОткрыть в Happ: {happ_url}';
+    dirty = true;
+  }
 
   const primaryServer = state.servers.find((s) => s.isPrimary) || state.servers[0];
 
@@ -907,8 +1011,8 @@ function migrateLegacyDb(state: DatabaseState): boolean {
     dirty = true;
   }
 
-  if (state.schemaVersion !== 5) {
-    state.schemaVersion = 5;
+  if (state.schemaVersion !== 6) {
+    state.schemaVersion = 6;
     dirty = true;
   }
   return dirty;
@@ -972,6 +1076,13 @@ export function saveDb() {
   if (!dbState) return;
   atomicWriteJson(DB_FILE, dbState);
   recordDbFileStat();
+  if (persistHook) {
+    try {
+      persistHook('panel-db.json', JSON.stringify(dbState, null, 2));
+    } catch {
+      // hook errors handled by caller
+    }
+  }
 }
 
 /**
@@ -1034,6 +1145,13 @@ function loadSessions() {
 
 function saveSessions() {
   atomicWriteJson(SESSIONS_FILE, sessions);
+  if (persistHook) {
+    try {
+      persistHook('sessions.json', JSON.stringify(sessions, null, 2));
+    } catch {
+      // hook errors handled by caller
+    }
+  }
 }
 
 export function hashPassword(password: string, saltHex?: string): { hash: string; salt: string } {
@@ -1238,6 +1356,7 @@ export function toSafeServer(srv: StoredServer, baseUrl = ''): VpnServer {
     externalProtocol: srv.externalProtocol ?? null,
     externalCipher: srv.externalCipher ?? null,
     sourceSubId: srv.sourceSubId ?? null,
+    tags: Array.isArray(srv.tags) ? srv.tags : [],
     ssEnabled: Boolean(srv.ssEnabled),
     ssPort: srv.ssPort || 8388,
     ssCipher: srv.ssCipher || '2022-blake3-aes-256-gcm',
@@ -1488,6 +1607,24 @@ export function toSafeSubSource(src: StoredSubscriptionSource): ExternalSubscrip
     lastSyncedAt: src.lastSyncedAt ?? null,
     createdAt: src.createdAt,
     updatedAt: src.updatedAt,
+  };
+}
+
+export function toSafeWebhook(rule: StoredWebhookRule): WebhookRule {
+  return {
+    id: rule.id,
+    name: rule.name,
+    kind: rule.kind,
+    urlPreview: rule.urlPreview,
+    telegramChatId: rule.telegramChatId || '',
+    hasSecret: Boolean(rule.secretEncrypted),
+    events: Array.isArray(rule.events) ? rule.events : [],
+    enabled: Boolean(rule.enabled),
+    lastStatus: rule.lastStatus ?? null,
+    lastSentAt: rule.lastSentAt ?? null,
+    lastError: rule.lastError ?? null,
+    createdAt: rule.createdAt,
+    updatedAt: rule.updatedAt,
   };
 }
 

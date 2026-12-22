@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -13,6 +14,8 @@ import type {
   AdminPermissions,
   AdminRole,
   AnalyticsSummary,
+  Announcement,
+  AutomationRunResult,
   BackupsOverview,
   BackupTrigger,
   ConfigBackup,
@@ -20,8 +23,10 @@ import type {
   ProtocolType,
   SafeSettings,
   ServicePlan,
+  SubProfile,
   TrafficResetStrategy,
   VpnUser,
+  WebhookEventType,
 } from './src/types.ts';
 import {
   addAudit,
@@ -69,6 +74,7 @@ import {
   toSafeAdmin,
   toSafeServer,
   toSafeSubSource,
+  toSafeWebhook,
   toSubscriptionInfo,
   verifyPassword,
   verifySession,
@@ -76,6 +82,7 @@ import {
   type StoredAdmin,
   type StoredServer,
   type StoredSubscriptionSource,
+  type StoredWebhookRule,
 } from './server/store.ts';
 import { getLocalHostMetrics, probeTcpPort } from './server/serverProbe.ts';
 import { registerSubscriptionDevice, resolveDeviceIdentity } from './server/deviceLimit.ts';
@@ -130,6 +137,7 @@ import {
   defaultRoutingSettings,
   defaultWarpSettings,
   detectXrayBinary,
+  formatBytes,
   generateHysteriaPassword,
   generateRealityKeypair,
   generateShadowsocks2022Key,
@@ -142,9 +150,32 @@ import {
 } from './server/xrayCore.ts';
 import { renderPublicSubPage } from './server/subPage.ts';
 import { renderRedeemPage } from './server/redeemPage.ts';
+import {
+  applySubProfileFilter,
+  buildWebhookPayload,
+  detectCountryFromName,
+  maskWebhookUrl,
+  parseBulkUsersInput,
+  renderPublicStatusPage,
+  renderStatusBadgeSvg,
+  buildPanelDigestText,
+  signWebhookBody,
+  validateWebhookUrl,
+} from './server/v15Mega.ts';
 import { buildVpsBundleZip, listVpsBundleFiles } from './server/vpsBundle.ts';
 
-const PORT = Number(process.env.PORT || 3000);
+function readCliArg(flag: string): string | undefined {
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && typeof process.argv[idx + 1] === 'string') {
+    return process.argv[idx + 1];
+  }
+  const eq = process.argv.find((a) => a.startsWith(`${flag}=`));
+  return eq ? eq.slice(flag.length + 1) : undefined;
+}
+
+const cliPort = Number(readCliArg('--port'));
+const PORT = Number.isFinite(cliPort) && cliPort > 0 ? cliPort : Number(process.env.PORT || 3000);
+const HOST = readCliArg('--host') || '0.0.0.0';
 const SESSION_COOKIE_NAME = 'xray_panel_session';
 
 const IS_SERVERLESS =
@@ -660,6 +691,25 @@ const updateSettingsSchema = z.object({
       mtu: z.number().int().min(1000).max(1500),
     })
     .optional(),
+  branding: z
+    .object({
+      accentPreset: z.enum(['mint', 'cyan', 'violet', 'amber', 'rose']),
+      logoGlyph: z.string().trim().min(1).max(2),
+      footerText: z.string().max(120),
+      showStatusLink: z.boolean(),
+    })
+    .optional(),
+  maintenanceMode: z.boolean().optional(),
+  maintenanceMessage: z.string().max(240).optional(),
+  automation: z
+    .object({
+      expiringWarningDays: z.number().int().min(1).max(60),
+      trafficAlertPercent: z.number().int().min(10).max(100),
+      autoDisableUnreachableNodes: z.boolean(),
+      lastRunAt: z.string().nullable().optional(),
+    })
+    .optional(),
+  welcomeMessageTemplate: z.string().max(600).optional(),
 });
 
 const squadSchema = z.object({
@@ -966,6 +1016,11 @@ app.post('/api/auth/login', verifyCsrfProtection, (req, res) => {
     ip,
     outcome: 'success',
   });
+  void dispatchWebhooks(
+    'admin.login',
+    `Вход: ${matchedAdmin.username} (${matchedAdmin.role}) · IP ${ip}`,
+    { username: matchedAdmin.username, role: matchedAdmin.role, ip }
+  );
 
   res.json({
     authenticated: true,
@@ -1260,11 +1315,29 @@ app.get('/sub/:token', async (req, res) => {
 
   const db = loadDb();
   const hideDead = Boolean(db.settings.hideUnreachableInSub);
-  const allowedServers = db.servers
-    .filter((s) => s.enabled && user.allowedServerIds.includes(s.id) && (!hideDead || s.healthStatus !== 'unreachable'))
-    .map(serverToSubTarget);
+  const rawProfileId = typeof req.query.profile === 'string' ? req.query.profile.trim() : '';
+  const selectedProfile = rawProfileId
+    ? (db.subProfiles || []).find((p) => p.id === rawProfileId) || null
+    : null;
+  const candidateServers = db.servers.filter(
+    (s) => s.enabled && user.allowedServerIds.includes(s.id) && (!hideDead || s.healthStatus !== 'unreachable')
+  );
+  const allowedServers = (selectedProfile
+    ? applySubProfileFilter(candidateServers, selectedProfile)
+    : candidateServers
+  ).map(serverToSubTarget);
   const baseUrl = resolvePublicBaseUrl(req);
-  const subscriptionUrl = `${baseUrl}/api/sub/${user.subToken}`;
+  const profileQuery = selectedProfile ? `?profile=${encodeURIComponent(selectedProfile.id)}` : '';
+  const subscriptionUrl = `${baseUrl}/api/sub/${user.subToken}${profileQuery}`;
+  const happFormatQuery = selectedProfile
+    ? `?format=happ&profile=${encodeURIComponent(selectedProfile.id)}`
+    : '?format=happ';
+  const clashFormatQuery = selectedProfile
+    ? `?format=clash&profile=${encodeURIComponent(selectedProfile.id)}`
+    : '?format=clash';
+  const singboxFormatQuery = selectedProfile
+    ? `?format=singbox&profile=${encodeURIComponent(selectedProfile.id)}`
+    : '?format=singbox';
   const happMeta = buildHappMetaForUser(user, baseUrl);
   const qrDataUrl = await QRCode.toDataURL(subscriptionUrl, {
     width: 240,
@@ -1273,10 +1346,27 @@ app.get('/sub/:token', async (req, res) => {
     errorCorrectionLevel: 'M',
   });
 
+  const nowMs = Date.now();
+  const userStatus = getUserStatus(user);
+  const expMs = user.expiresAt ? Date.parse(`${user.expiresAt}T23:59:59Z`) : NaN;
+  const isExpiringSoon = !Number.isNaN(expMs) && expMs >= nowMs && expMs - nowMs <= 7 * 86400 * 1000;
+  const activeAnnouncements = (db.announcements || [])
+    .filter((a) => {
+      if (!a.enabled) return false;
+      if (a.expiresAt) {
+        const ae = Date.parse(`${a.expiresAt}T23:59:59Z`);
+        if (!Number.isNaN(ae) && ae < nowMs) return false;
+      }
+      if (a.target === 'active' && userStatus !== 'active') return false;
+      if (a.target === 'expiring_7d' && !isExpiringSoon) return false;
+      return true;
+    })
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned));
+
   const html = renderPublicSubPage({
     profileTitle: happMeta.profileTitle,
     userName: user.name,
-    status: getUserStatus(user),
+    status: userStatus,
     onHold: Boolean(user.onHold),
     onHoldDays: user.onHoldDays ?? null,
     maxDevices: user.maxDevices ?? null,
@@ -1288,12 +1378,24 @@ app.get('/sub/:token', async (req, res) => {
     announceText: happMeta.announceText,
     supportUrl: happMeta.supportUrl,
     subscriptionUrl,
-    happDeepLink: buildHappAddDeepLink(`${subscriptionUrl}?format=happ`),
+    happDeepLink: buildHappAddDeepLink(`${baseUrl}/api/sub/${user.subToken}${happFormatQuery}`),
     happRoutingDeepLink: buildHappRoutingDeepLink(happMeta.routingPreset),
-    clashUrl: `${subscriptionUrl}?format=clash`,
-    singboxUrl: `${subscriptionUrl}?format=singbox`,
+    clashUrl: `${baseUrl}/api/sub/${user.subToken}${clashFormatQuery}`,
+    singboxUrl: `${baseUrl}/api/sub/${user.subToken}${singboxFormatQuery}`,
     qrDataUrl,
     links: isUserEligibleForConfig(user) ? buildAllProtocolLinks(user, allowedServers) : [],
+    accentPreset: db.settings.branding?.accentPreset || 'mint',
+    logoGlyph: db.settings.branding?.logoGlyph || 'V',
+    footerText: db.settings.branding?.footerText || '',
+    showStatusLink: db.settings.branding?.showStatusLink !== false,
+    maintenanceMode: Boolean(db.settings.maintenanceMode),
+    maintenanceMessage: db.settings.maintenanceMessage || '',
+    announcements: activeAnnouncements.map((a) => ({
+      title: a.title,
+      message: a.message,
+      linkUrl: a.linkUrl,
+      pinned: a.pinned,
+    })),
   });
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(html);
@@ -1319,9 +1421,17 @@ app.get('/api/sub/:token', (req, res) => {
 
   const db = loadDb();
   const hideDead = Boolean(db.settings.hideUnreachableInSub);
-  const allowedServers = db.servers
-    .filter((s) => s.enabled && user.allowedServerIds.includes(s.id) && (!hideDead || s.healthStatus !== 'unreachable'))
-    .map(serverToSubTarget);
+  const rawProfileId = typeof req.query.profile === 'string' ? req.query.profile.trim() : '';
+  const selectedProfile = rawProfileId
+    ? (db.subProfiles || []).find((p) => p.id === rawProfileId) || null
+    : null;
+  const candidateServers = db.servers.filter(
+    (s) => s.enabled && user.allowedServerIds.includes(s.id) && (!hideDead || s.healthStatus !== 'unreachable')
+  );
+  const allowedServers = (selectedProfile
+    ? applySubProfileFilter(candidateServers, selectedProfile)
+    : candidateServers
+  ).map(serverToSubTarget);
 
   if (allowedServers.length === 0) {
     res.status(404).type('text/plain').send('No active servers assigned to this subscription');
@@ -1495,6 +1605,14 @@ app.get('/redeem/:code', (req, res) => {
   const invite = invites.find((i) => i.code.toUpperCase() === rawCode);
   const brandTitle = db.settings.subProfileTitle || 'Xray Reality VPN';
   const supportUrl = db.settings.subSupportUrl || '';
+  const redeemBrand = {
+    accentPreset: db.settings.branding?.accentPreset || 'mint',
+    logoGlyph: db.settings.branding?.logoGlyph || 'V',
+    footerText: db.settings.branding?.footerText || '',
+    showStatusLink: db.settings.branding?.showStatusLink !== false,
+    maintenanceMode: Boolean(db.settings.maintenanceMode),
+    maintenanceMessage: db.settings.maintenanceMessage || '',
+  };
 
   if (!invite) {
     res.status(404).type('html').send(
@@ -1503,6 +1621,7 @@ app.get('/redeem/:code', (req, res) => {
         code: rawCode || '—',
         error: inviteFailureMessage('not_found'),
         supportUrl,
+        ...redeemBrand,
       })
     );
     return;
@@ -1516,6 +1635,7 @@ app.get('/redeem/:code', (req, res) => {
         code: invite.code,
         error: inviteFailureMessage(check.reason),
         supportUrl,
+        ...redeemBrand,
       })
     );
     return;
@@ -1526,6 +1646,7 @@ app.get('/redeem/:code', (req, res) => {
       brandTitle,
       code: invite.code,
       supportUrl,
+      ...redeemBrand,
       planSummary: {
         planName: invite.planName,
         trafficLimitGb: invite.trafficLimitGb,
@@ -1675,6 +1796,12 @@ app.post('/api/redeem/:code', async (req, res) => {
     errorCorrectionLevel: 'M',
   });
 
+  void dispatchWebhooks(
+    'invite.redeemed',
+    `Код ${invite.code} активирован пользователем ${newUser.name} (${invite.usedCount}/${invite.maxUses})`,
+    { code: invite.code, userName: newUser.name, planName: invite.planName }
+  );
+
   res.status(201).json({
     ok: true,
     userName: newUser.name,
@@ -1684,6 +1811,236 @@ app.post('/api/redeem/:code', async (req, res) => {
     qrDataUrl,
   });
 });
+
+// =========================================================================
+// Public Network Status Page (/status) — zero IPs, zero usernames, zero secrets
+// =========================================================================
+
+function buildPublicStatusPayload() {
+  const db = loadDb();
+  const enabledServers = db.servers.filter((s) => s.enabled);
+  const healthyNodes = enabledServers.filter((s) => s.healthStatus === 'healthy').length;
+  const uptimePercent =
+    enabledServers.length > 0 ? Math.round((healthyNodes / enabledServers.length) * 100) : 100;
+
+  const regionMap = new Map<
+    string,
+    { total: number; healthy: number; degraded: number; unreachable: number; pings: number[] }
+  >();
+  for (const s of enabledServers) {
+    const country = (s.country || 'Другие').trim();
+    const row = regionMap.get(country) || {
+      total: 0,
+      healthy: 0,
+      degraded: 0,
+      unreachable: 0,
+      pings: [],
+    };
+    row.total += 1;
+    if (s.healthStatus === 'healthy') row.healthy += 1;
+    else if (s.healthStatus === 'degraded') row.degraded += 1;
+    else if (s.healthStatus === 'unreachable') row.unreachable += 1;
+    if (typeof s.latencyMs === 'number' && Number.isFinite(s.latencyMs)) row.pings.push(s.latencyMs);
+    regionMap.set(country, row);
+  }
+
+  const regions = Array.from(regionMap.entries())
+    .map(([country, r]) => ({
+      country,
+      total: r.total,
+      healthy: r.healthy,
+      degraded: r.degraded,
+      unreachable: r.unreachable,
+      avgLatencyMs:
+        r.pings.length > 0 ? Math.round(r.pings.reduce((a, b) => a + b, 0) / r.pings.length) : null,
+    }))
+    .sort((a, b) => b.total - a.total);
+
+  const nowMs = Date.now();
+  const announcements = (db.announcements || [])
+    .filter((a) => {
+      if (!a.enabled) return false;
+      if (a.expiresAt) {
+        const ae = Date.parse(`${a.expiresAt}T23:59:59Z`);
+        if (!Number.isNaN(ae) && ae < nowMs) return false;
+      }
+      return a.target === 'all';
+    })
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned))
+    .slice(0, 5)
+    .map((a) => ({ title: a.title, message: a.message, pinned: a.pinned, createdAt: a.createdAt }));
+
+  return {
+    brandTitle: db.settings.subProfileTitle || 'Xray Reality VPN',
+    logoGlyph: db.settings.branding?.logoGlyph || 'V',
+    accentPreset: db.settings.branding?.accentPreset || 'mint',
+    footerText: db.settings.branding?.footerText || '',
+    supportUrl: db.settings.subSupportUrl || '',
+    maintenanceMode: Boolean(db.settings.maintenanceMode),
+    maintenanceMessage: db.settings.maintenanceMessage || '',
+    checkedAt: new Date().toISOString(),
+    uptimePercent,
+    totalNodes: enabledServers.length,
+    healthyNodes,
+    regions,
+    announcements,
+  };
+}
+
+app.get('/status', (_req, res) => {
+  const html = renderPublicStatusPage(buildPublicStatusPayload());
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(html);
+});
+
+app.get('/api/public/status', (_req, res) => {
+  const payload = buildPublicStatusPayload();
+  res.setHeader('Cache-Control', 'public, max-age=30');
+  res.json({
+    title: payload.brandTitle,
+    status: payload.maintenanceMode
+      ? 'maintenance'
+      : payload.totalNodes === 0
+        ? 'empty'
+        : payload.healthyNodes === payload.totalNodes
+          ? 'operational'
+          : payload.healthyNodes > 0
+            ? 'degraded'
+            : 'outage',
+    maintenanceMode: payload.maintenanceMode,
+    maintenanceMessage: payload.maintenanceMessage,
+    uptimePercent: payload.uptimePercent,
+    totalNodes: payload.totalNodes,
+    healthyNodes: payload.healthyNodes,
+    checkedAt: payload.checkedAt,
+    regions: payload.regions,
+    announcements: payload.announcements,
+  });
+});
+
+app.get('/api/public/badge.svg', (req, res) => {
+  const payload = buildPublicStatusPayload();
+  const label = typeof req.query.label === 'string' && req.query.label.trim()
+    ? req.query.label.trim().slice(0, 20)
+    : 'VPN';
+  let value = `${payload.uptimePercent}% online`;
+  let tone: 'ok' | 'warn' | 'bad' = 'ok';
+  if (payload.maintenanceMode) {
+    value = 'maintenance';
+    tone = 'warn';
+  } else if (payload.totalNodes === 0) {
+    value = 'ready';
+    tone = 'ok';
+  } else if (payload.healthyNodes === 0) {
+    value = 'offline';
+    tone = 'bad';
+  } else if (payload.healthyNodes < payload.totalNodes) {
+    value = `${payload.healthyNodes}/${payload.totalNodes} online`;
+    tone = 'warn';
+  }
+  const svg = renderStatusBadgeSvg({
+    label,
+    value,
+    accentPreset: payload.accentPreset,
+    maintenanceMode: payload.maintenanceMode,
+    tone,
+  });
+  res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=60');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.send(svg);
+});
+
+async function sendSingleWebhook(
+  rule: StoredWebhookRule,
+  event: WebhookEventType,
+  summary: string,
+  details: Record<string, unknown> = {}
+): Promise<{ ok: boolean; statusCode: number | null; error: string | null }> {
+  const db = loadDb();
+  let rawUrl = '';
+  try {
+    rawUrl = decryptSecret(rule.urlEncrypted);
+  } catch {
+    return { ok: false, statusCode: null, error: 'Не удалось расшифровать URL вебхука.' };
+  }
+  const urlCheck = validateWebhookUrl(rawUrl);
+  if (!urlCheck.ok) {
+    return { ok: false, statusCode: null, error: urlCheck.error };
+  }
+
+  const body = buildWebhookPayload(rule, event, summary, details);
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (rule.secretEncrypted) {
+    try {
+      const secret = decryptSecret(rule.secretEncrypted);
+      if (secret) headers['X-Panel-Signature'] = `sha256=${signWebhookBody(body, secret)}`;
+    } catch {
+      // ignore secret decrypt failure
+    }
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  let statusCode: number | null = null;
+  let error: string | null = null;
+  let ok = false;
+  try {
+    const resp = await fetch(urlCheck.url.toString(), {
+      method: 'POST',
+      headers,
+      body,
+      redirect: 'error',
+      signal: controller.signal,
+    });
+    statusCode = resp.status;
+    ok = resp.ok;
+    if (!resp.ok) error = `HTTP ${resp.status}`;
+  } catch (err) {
+    error = err instanceof Error ? err.message : 'Ошибка отправки вебхука';
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const nowIso = new Date().toISOString();
+  rule.lastStatus = statusCode;
+  rule.lastSentAt = nowIso;
+  rule.lastError = error;
+  rule.updatedAt = nowIso;
+
+  if (!Array.isArray(db.webhookDeliveries)) db.webhookDeliveries = [];
+  db.webhookDeliveries.unshift({
+    id: `whd-${crypto.randomBytes(5).toString('hex')}`,
+    ruleId: rule.id,
+    ruleName: rule.name,
+    event,
+    ok,
+    statusCode,
+    error,
+    summary: summary.slice(0, 180),
+    createdAt: nowIso,
+  });
+  if (db.webhookDeliveries.length > 100) {
+    db.webhookDeliveries = db.webhookDeliveries.slice(0, 100);
+  }
+  saveDb();
+  return { ok, statusCode, error };
+}
+
+async function dispatchWebhooks(
+  event: WebhookEventType,
+  summary: string,
+  details: Record<string, unknown> = {}
+): Promise<number> {
+  const db = loadDb();
+  const rules = (db.webhooks || []).filter((r) => r.enabled && r.events.includes(event));
+  let count = 0;
+  for (const r of rules) {
+    count += 1;
+    await sendSingleWebhook(r, event, summary, details).catch(() => {});
+  }
+  return count;
+}
 
 // =========================================================================
 // Protected Admin API Middleware
@@ -3472,6 +3829,31 @@ app.delete('/api/invites/:id', (req: AuthedRequest, res) => {
   res.json({ ok: true });
 });
 
+app.post('/api/invites/prune', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (actor.role !== 'owner' && !actor.permissions?.canManageSubscriptions) {
+    res.status(403).json({ error: 'Недостаточно прав.' });
+    return;
+  }
+  const db = loadDb();
+  const before = (db.invites || []).length;
+  db.invites = (db.invites || []).filter((inv) => isInviteRedeemable(inv).ok);
+  const removed = before - db.invites.length;
+  if (removed > 0) {
+    saveDb();
+    addAudit({
+      ...auditActor(req),
+      action: 'invite.pruned',
+      target: `${removed} code(s)`,
+      objectType: 'invite',
+      objectId: 'prune',
+      detail: `Removed ${removed} expired/used/disabled invite code(s)`,
+      outcome: 'success',
+    });
+  }
+  res.json({ removed, remaining: db.invites.length });
+});
+
 // =========================================================================
 // v1.5 Real-Data Analytics Endpoint
 // =========================================================================
@@ -3597,6 +3979,903 @@ app.get('/api/analytics', (req: AuthedRequest, res) => {
   res.json(summary);
 });
 
+// =========================================================================
+// v1.5 Mega: Webhooks, Announcements, Sub Profiles, Power Tools & Automation
+// =========================================================================
+
+const webhookEventEnum = z.enum([
+  'user.created',
+  'user.expired',
+  'user.over_limit',
+  'invite.redeemed',
+  'server.down',
+  'server.recovered',
+  'backup.created',
+  'admin.login',
+  'panel.digest',
+  'panel.test',
+]);
+
+const webhookCreateSchema = z.object({
+  name: z.string().trim().min(2).max(48),
+  kind: z.enum(['telegram', 'discord', 'generic']),
+  url: z.string().trim().min(8).max(500),
+  telegramChatId: z.string().trim().max(64).optional(),
+  secret: z.string().max(128).optional(),
+  events: z.array(webhookEventEnum).min(1).max(12),
+  enabled: z.boolean().optional(),
+});
+
+app.get('/api/webhooks', requireOwner, (_req: AuthedRequest, res) => {
+  const db = loadDb();
+  res.json({
+    webhooks: (db.webhooks || []).map(toSafeWebhook),
+    deliveries: (db.webhookDeliveries || []).slice(0, 50),
+  });
+});
+
+app.post('/api/webhooks', requireOwner, (req: AuthedRequest, res) => {
+  const parsed = webhookCreateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Проверьте параметры вебхука.' });
+    return;
+  }
+  const urlCheck = validateWebhookUrl(parsed.data.url);
+  if (!urlCheck.ok) {
+    res.status(400).json({ error: urlCheck.error });
+    return;
+  }
+  const db = loadDb();
+  if (!Array.isArray(db.webhooks)) db.webhooks = [];
+  const nowIso = new Date().toISOString();
+  const rule: StoredWebhookRule = {
+    id: `wh-${crypto.randomBytes(6).toString('hex')}`,
+    name: parsed.data.name,
+    kind: parsed.data.kind,
+    urlEncrypted: encryptSecret(urlCheck.url.toString()),
+    urlPreview: maskWebhookUrl(urlCheck.url.toString()),
+    telegramChatId: parsed.data.telegramChatId || '',
+    secretEncrypted: parsed.data.secret?.trim() ? encryptSecret(parsed.data.secret.trim()) : undefined,
+    events: Array.from(new Set(parsed.data.events)),
+    enabled: parsed.data.enabled ?? true,
+    lastStatus: null,
+    lastSentAt: null,
+    lastError: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  db.webhooks.unshift(rule);
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: 'webhook.created',
+    target: rule.name,
+    objectType: 'webhook',
+    objectId: rule.id,
+    detail: `Kind=${rule.kind}, Events=${rule.events.join(',')}`,
+    outcome: 'success',
+  });
+  res.status(201).json({ webhook: toSafeWebhook(rule) });
+});
+
+app.patch('/api/webhooks/:id', requireOwner, (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const rule = (db.webhooks || []).find((w) => w.id === req.params.id);
+  if (!rule) {
+    res.status(404).json({ error: 'Вебхук не найден.' });
+    return;
+  }
+  const parsed = webhookCreateSchema.partial().safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Неверные данные вебхука.' });
+    return;
+  }
+  if (parsed.data.name !== undefined) rule.name = parsed.data.name;
+  if (parsed.data.kind !== undefined) rule.kind = parsed.data.kind;
+  if (parsed.data.telegramChatId !== undefined) rule.telegramChatId = parsed.data.telegramChatId;
+  if (parsed.data.events !== undefined) rule.events = Array.from(new Set(parsed.data.events));
+  if (parsed.data.enabled !== undefined) rule.enabled = parsed.data.enabled;
+  if (parsed.data.url !== undefined) {
+    const check = validateWebhookUrl(parsed.data.url);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    rule.urlEncrypted = encryptSecret(check.url.toString());
+    rule.urlPreview = maskWebhookUrl(check.url.toString());
+  }
+  if (parsed.data.secret !== undefined && parsed.data.secret.trim()) {
+    rule.secretEncrypted = encryptSecret(parsed.data.secret.trim());
+  }
+  rule.updatedAt = new Date().toISOString();
+  saveDb();
+  res.json({ webhook: toSafeWebhook(rule) });
+});
+
+app.delete('/api/webhooks/:id', requireOwner, (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const before = (db.webhooks || []).length;
+  db.webhooks = (db.webhooks || []).filter((w) => w.id !== req.params.id);
+  if (db.webhooks.length === before) {
+    res.status(404).json({ error: 'Вебхук не найден.' });
+    return;
+  }
+  saveDb();
+  res.json({ ok: true });
+});
+
+app.post('/api/webhooks/:id/test', requireOwner, async (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const rule = (db.webhooks || []).find((w) => w.id === req.params.id);
+  if (!rule) {
+    res.status(404).json({ error: 'Вебхук не найден.' });
+    return;
+  }
+  const result = await sendSingleWebhook(
+    rule,
+    'panel.test',
+    `Тестовая отправка из панели от ${req.adminAccount!.username}.`,
+    { actor: req.adminAccount!.username }
+  );
+  res.json({ ...result, webhook: toSafeWebhook(rule) });
+});
+
+app.post('/api/webhooks/test-all', requireOwner, async (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const enabledRules = (db.webhooks || []).filter((w) => w.enabled);
+  if (enabledRules.length === 0) {
+    res.json({ total: 0, ok: 0, failed: 0, results: [] });
+    return;
+  }
+  const results: Array<{ id: string; name: string; ok: boolean; statusCode: number | null; error: string | null }> = [];
+  let okCount = 0;
+  for (const rule of enabledRules) {
+    const r = await sendSingleWebhook(
+      rule,
+      'panel.test',
+      `Массовый тест вебхуков от ${req.adminAccount!.username}.`,
+      { actor: req.adminAccount!.username, batch: true }
+    );
+    if (r.ok) okCount += 1;
+    results.push({ id: rule.id, name: rule.name, ok: r.ok, statusCode: r.statusCode, error: r.error });
+  }
+  addAudit({
+    ...auditActor(req),
+    action: 'webhooks.test_all',
+    target: 'webhooks',
+    objectType: 'system',
+    objectId: 'webhooks',
+    detail: `Проверено: ${enabledRules.length}, успешно: ${okCount}, ошибок: ${enabledRules.length - okCount}`,
+    outcome: okCount === enabledRules.length ? 'success' : 'failure',
+  });
+  res.json({
+    total: enabledRules.length,
+    ok: okCount,
+    failed: enabledRules.length - okCount,
+    results,
+  });
+});
+
+app.post('/api/webhooks/deliveries/:id/retry', requireOwner, async (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const delivery = (db.webhookDeliveries || []).find((d) => d.id === req.params.id);
+  if (!delivery) {
+    res.status(404).json({ error: 'Запись доставки не найдена.' });
+    return;
+  }
+  const rule = (db.webhooks || []).find((w) => w.id === delivery.ruleId);
+  if (!rule) {
+    res.status(404).json({ error: 'Правило вебхука уже удалено.' });
+    return;
+  }
+  const result = await sendSingleWebhook(
+    rule,
+    delivery.event,
+    delivery.summary || `Повторная отправка события ${delivery.event}`,
+    { retriedFrom: delivery.id }
+  );
+  res.json({ ...result, webhook: toSafeWebhook(rule) });
+});
+
+app.delete('/api/webhooks/deliveries', requireOwner, (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const removed = (db.webhookDeliveries || []).length;
+  db.webhookDeliveries = [];
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: 'webhook.deliveries_cleared',
+    target: 'deliveries',
+    objectType: 'webhook',
+    detail: `Cleared=${removed}`,
+    outcome: 'success',
+  });
+  res.json({ ok: true, removed });
+});
+
+app.post('/api/webhooks/digest', requireOwner, async (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const now = new Date();
+  let activeUsers = 0;
+  let expiringSoon = 0;
+  let overLimit = 0;
+  let totalTrafficBytes = 0;
+  for (const u of db.users) {
+    const st = getUserStatus(u, now);
+    if (st === 'active') activeUsers += 1;
+    if (st === 'over_limit') overLimit += 1;
+    totalTrafficBytes += u.uploadBytes + u.downloadBytes;
+    if (u.expiresAt) {
+      const target = Date.parse(`${u.expiresAt}T23:59:59Z`);
+      if (!Number.isNaN(target) && target >= now.getTime() && target - now.getTime() <= 7 * 86400 * 1000) {
+        expiringSoon += 1;
+      }
+    }
+  }
+  const healthyServers = db.servers.filter((s) => s.healthStatus === 'healthy').length;
+  const unreachableServers = db.servers.filter((s) => s.healthStatus === 'unreachable').length;
+  const latencies = db.servers
+    .map((s) => s.latencyMs)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const avgLatencyMs =
+    latencies.length > 0 ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : null;
+  const invitesActive = (db.invites || []).filter((i) => isInviteRedeemable(i, now).ok).length;
+
+  const summary = buildPanelDigestText({
+    brandTitle: db.settings.subProfileTitle || 'Xray Reality VPN',
+    usersTotal: db.users.length,
+    usersActive: activeUsers,
+    usersExpiringSoon: expiringSoon,
+    usersOverLimit: overLimit,
+    trafficLabel: formatBytes(totalTrafficBytes),
+    serversTotal: db.servers.length,
+    serversHealthy: healthyServers,
+    serversUnreachable: unreachableServers,
+    avgLatencyMs,
+    invitesActive,
+  });
+
+  const enabledRules = (db.webhooks || []).filter((w) => w.enabled);
+  const digestRules = enabledRules.filter((w) => w.events.includes('panel.digest'));
+  const targets = digestRules.length > 0 ? digestRules : enabledRules;
+
+  let okCount = 0;
+  let failCount = 0;
+  for (const rule of targets) {
+    const result = await sendSingleWebhook(rule, 'panel.digest', summary, {
+      actor: req.adminAccount!.username,
+      activeUsers,
+      totalUsers: db.users.length,
+      healthyServers,
+      totalServers: db.servers.length,
+      avgLatencyMs,
+    });
+    if (result.ok) okCount += 1;
+    else failCount += 1;
+  }
+
+  res.json({ sent: targets.length, ok: okCount, failed: failCount, summary });
+});
+
+// Broadcast announcements CRUD
+const announcementSchema = z.object({
+  title: z.string().trim().min(2).max(80),
+  message: z.string().trim().min(2).max(400),
+  target: z.enum(['all', 'active', 'expiring_7d']).optional(),
+  linkUrl: z
+    .string()
+    .trim()
+    .max(255)
+    .refine((v) => v === '' || /^https?:\/\/.+/i.test(v), 'URL должен начинаться с http:// или https://')
+    .optional(),
+  pinned: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+  expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+});
+
+app.get('/api/announcements', (_req: AuthedRequest, res) => {
+  const db = loadDb();
+  res.json({ announcements: db.announcements || [] });
+});
+
+app.post('/api/announcements', requireOwner, (req: AuthedRequest, res) => {
+  const parsed = announcementSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Неверные данные объявления.' });
+    return;
+  }
+  const db = loadDb();
+  if (!Array.isArray(db.announcements)) db.announcements = [];
+  const nowIso = new Date().toISOString();
+  const item: Announcement = {
+    id: `ann-${crypto.randomBytes(6).toString('hex')}`,
+    title: parsed.data.title,
+    message: parsed.data.message,
+    target: parsed.data.target || 'all',
+    linkUrl: parsed.data.linkUrl || '',
+    pinned: Boolean(parsed.data.pinned),
+    enabled: parsed.data.enabled ?? true,
+    expiresAt: parsed.data.expiresAt ?? null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  db.announcements.unshift(item);
+  saveDb();
+  res.status(201).json({ announcement: item });
+});
+
+app.patch('/api/announcements/:id', requireOwner, (req: AuthedRequest, res) => {
+  const parsed = announcementSchema.partial().safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Неверные данные объявления.' });
+    return;
+  }
+  const db = loadDb();
+  const item = (db.announcements || []).find((a) => a.id === req.params.id);
+  if (!item) {
+    res.status(404).json({ error: 'Объявление не найдено.' });
+    return;
+  }
+  Object.assign(item, parsed.data);
+  item.updatedAt = new Date().toISOString();
+  saveDb();
+  res.json({ announcement: item });
+});
+
+app.delete('/api/announcements/:id', requireOwner, (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const before = (db.announcements || []).length;
+  db.announcements = (db.announcements || []).filter((a) => a.id !== req.params.id);
+  if (db.announcements.length === before) {
+    res.status(404).json({ error: 'Объявление не найдено.' });
+    return;
+  }
+  saveDb();
+  res.json({ ok: true });
+});
+
+// Subscription Profiles / Constructor CRUD & live preview
+const subProfileSchema = z.object({
+  name: z.string().trim().min(2).max(48),
+  description: z.string().trim().max(180).optional(),
+  protocols: z.array(protocolEnum).max(9).optional(),
+  countries: z.array(z.string().trim().max(32)).max(40).optional(),
+  includeTags: z.array(z.string().trim().max(24)).max(20).optional(),
+  maxLatencyMs: z.number().int().min(1).max(10000).nullable().optional(),
+  sortByPing: z.boolean().optional(),
+  hideUnreachable: z.boolean().optional(),
+  maxNodes: z.number().int().min(1).max(500).nullable().optional(),
+  remarkTemplate: z.string().max(100).optional(),
+});
+
+app.get('/api/sub-profiles', (_req: AuthedRequest, res) => {
+  const db = loadDb();
+  res.json({ profiles: db.subProfiles || [] });
+});
+
+app.post('/api/sub-profiles', requireOwner, (req: AuthedRequest, res) => {
+  const parsed = subProfileSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Проверьте параметры профиля подписки.' });
+    return;
+  }
+  const db = loadDb();
+  if (!Array.isArray(db.subProfiles)) db.subProfiles = [];
+  const nowIso = new Date().toISOString();
+  const profile: SubProfile = {
+    id: `prof-${crypto.randomBytes(6).toString('hex')}`,
+    name: parsed.data.name,
+    description: parsed.data.description || '',
+    protocols: parsed.data.protocols || [],
+    countries: parsed.data.countries || [],
+    includeTags: parsed.data.includeTags || [],
+    maxLatencyMs: parsed.data.maxLatencyMs ?? null,
+    sortByPing: Boolean(parsed.data.sortByPing),
+    hideUnreachable: parsed.data.hideUnreachable ?? true,
+    maxNodes: parsed.data.maxNodes ?? null,
+    remarkTemplate: parsed.data.remarkTemplate || '',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  db.subProfiles.unshift(profile);
+  saveDb();
+  res.status(201).json({ profile });
+});
+
+app.patch('/api/sub-profiles/:id', requireOwner, (req: AuthedRequest, res) => {
+  const parsed = subProfileSchema.partial().safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Проверьте параметры профиля подписки.' });
+    return;
+  }
+  const db = loadDb();
+  const profile = (db.subProfiles || []).find((p) => p.id === req.params.id);
+  if (!profile) {
+    res.status(404).json({ error: 'Профиль не найден.' });
+    return;
+  }
+  if (parsed.data.name !== undefined) profile.name = parsed.data.name;
+  if (parsed.data.description !== undefined) profile.description = parsed.data.description;
+  if (parsed.data.protocols !== undefined) profile.protocols = parsed.data.protocols;
+  if (parsed.data.countries !== undefined) profile.countries = parsed.data.countries;
+  if (parsed.data.includeTags !== undefined) profile.includeTags = parsed.data.includeTags;
+  if (parsed.data.maxLatencyMs !== undefined) profile.maxLatencyMs = parsed.data.maxLatencyMs;
+  if (parsed.data.sortByPing !== undefined) profile.sortByPing = parsed.data.sortByPing;
+  if (parsed.data.hideUnreachable !== undefined) profile.hideUnreachable = parsed.data.hideUnreachable;
+  if (parsed.data.maxNodes !== undefined) profile.maxNodes = parsed.data.maxNodes;
+  if (parsed.data.remarkTemplate !== undefined) profile.remarkTemplate = parsed.data.remarkTemplate;
+  profile.updatedAt = new Date().toISOString();
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: 'sub_profile.updated',
+    target: profile.name,
+    objectType: 'system',
+    objectId: profile.id,
+    detail: `Обновлён профиль подписки «${profile.name}»`,
+    outcome: 'success',
+  });
+  res.json({ profile });
+});
+
+app.delete('/api/sub-profiles/:id', requireOwner, (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const before = (db.subProfiles || []).length;
+  db.subProfiles = (db.subProfiles || []).filter((p) => p.id !== req.params.id);
+  if (db.subProfiles.length === before) {
+    res.status(404).json({ error: 'Профиль не найден.' });
+    return;
+  }
+  saveDb();
+  res.json({ ok: true });
+});
+
+app.post('/api/sub-profiles/:id/preview', (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const profile = (db.subProfiles || []).find((p) => p.id === req.params.id);
+  if (!profile) {
+    res.status(404).json({ error: 'Профиль не найден.' });
+    return;
+  }
+  const matched = applySubProfileFilter(
+    db.servers.filter((s) => s.enabled),
+    profile
+  );
+  res.json({
+    matchedCount: matched.length,
+    totalEnabled: db.servers.filter((s) => s.enabled).length,
+    servers: matched.slice(0, 20).map((s) => ({
+      id: s.id,
+      name: s.name,
+      country: s.country,
+      protocol: s.nodeMode === 'external' ? s.externalProtocol || 'other' : 'vless-reality',
+      latencyMs: s.latencyMs,
+      healthStatus: s.healthStatus,
+    })),
+  });
+});
+
+// Server Power Tools: Auto-tag countries, Smart filter bulk action, Tags, TCP Probe
+app.post('/api/servers/auto-tag-countries', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (!hasAdminPermission(actor, 'canImportNodes')) {
+    res.status(403).json({ error: 'Недостаточно прав.' });
+    return;
+  }
+  const dryRun = Boolean(req.body?.dryRun);
+  const db = loadDb();
+  const changes: Array<{ id: string; name: string; from: string; to: string }> = [];
+  const nowIso = new Date().toISOString();
+
+  for (const s of db.servers) {
+    if (!canAdminAccessServer(actor, s.id)) continue;
+    const hit = detectCountryFromName(s.name) || detectCountryFromName(s.country);
+    if (!hit) continue;
+    const target = `${hit.flag} ${hit.code}`;
+    if (s.country !== target) {
+      changes.push({ id: s.id, name: s.name, from: s.country || '—', to: target });
+      if (!dryRun) {
+        s.country = target;
+        s.updatedAt = nowIso;
+      }
+    }
+  }
+  if (!dryRun && changes.length > 0) {
+    saveDb();
+    addAudit({
+      ...auditActor(req),
+      action: 'server.auto_tagged_countries',
+      target: `${changes.length} server(s)`,
+      objectType: 'server',
+      objectId: 'auto-tag',
+      detail: `Updated country flags on ${changes.length} node(s)`,
+      outcome: 'success',
+    });
+  }
+  res.json({ dryRun, updatedCount: changes.length, preview: changes.slice(0, 15) });
+});
+
+const bulkFilterSchema = z.object({
+  action: z.enum(['enable', 'disable', 'delete']),
+  dryRun: z.boolean().optional(),
+  protocol: z.string().max(32).optional(),
+  countryQuery: z.string().max(32).optional(),
+  nameQuery: z.string().max(64).optional(),
+  minLatencyMs: z.number().int().min(1).max(10000).nullable().optional(),
+  onlyUnreachable: z.boolean().optional(),
+});
+
+app.post('/api/servers/bulk-filter-action', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (!hasAdminPermission(actor, 'canImportNodes')) {
+    res.status(403).json({ error: 'Недостаточно прав.' });
+    return;
+  }
+  const parsed = bulkFilterSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Неверные параметры фильтра.' });
+    return;
+  }
+  const f = parsed.data;
+  const db = loadDb();
+  const matched = db.servers.filter((s) => {
+    if (s.nodeMode !== 'external' || !canAdminAccessServer(actor, s.id)) return false;
+    if (f.onlyUnreachable && s.healthStatus !== 'unreachable') return false;
+    if (f.protocol && f.protocol !== 'all' && (s.externalProtocol || '').toLowerCase() !== f.protocol.toLowerCase()) {
+      return false;
+    }
+    if (f.countryQuery && !(s.country || '').toLowerCase().includes(f.countryQuery.toLowerCase())) return false;
+    if (f.nameQuery && !s.name.toLowerCase().includes(f.nameQuery.toLowerCase())) return false;
+    if (f.minLatencyMs && f.minLatencyMs > 0) {
+      if (typeof s.latencyMs !== 'number' || s.latencyMs < f.minLatencyMs) return false;
+    }
+    return true;
+  });
+
+  if (!f.dryRun && matched.length > 0) {
+    const ids = new Set(matched.map((m) => m.id));
+    if (f.action === 'delete') {
+      db.servers = db.servers.filter((s) => !ids.has(s.id));
+      for (const u of db.users) {
+        u.allowedServerIds = u.allowedServerIds.filter((id) => !ids.has(id));
+      }
+    } else {
+      const nextEnabled = f.action === 'enable';
+      const nowIso = new Date().toISOString();
+      for (const s of matched) {
+        s.enabled = nextEnabled;
+        s.updatedAt = nowIso;
+      }
+    }
+    saveDb();
+    addAudit({
+      ...auditActor(req),
+      action: `server.bulk_filter_${f.action}`,
+      target: `${matched.length} external node(s)`,
+      objectType: 'server',
+      objectId: 'filter',
+      detail: `Action=${f.action}, matched=${matched.length}`,
+      outcome: f.action === 'delete' ? 'warning' : 'success',
+    });
+  }
+
+  res.json({
+    dryRun: Boolean(f.dryRun),
+    matchedCount: matched.length,
+    sample: matched.slice(0, 8).map((m) => ({ id: m.id, name: m.name, country: m.country, latencyMs: m.latencyMs })),
+  });
+});
+
+app.patch('/api/servers/:id/tags', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (!hasAdminPermission(actor, 'canImportNodes')) {
+    res.status(403).json({ error: 'Недостаточно прав.' });
+    return;
+  }
+  const parsed = z.object({ tags: z.array(z.string().trim().min(1).max(24)).max(12) }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Неверный формат тегов.' });
+    return;
+  }
+  const db = loadDb();
+  const srv = db.servers.find((s) => s.id === req.params.id);
+  if (!srv || !canAdminAccessServer(actor, srv.id)) {
+    res.status(404).json({ error: 'Сервер не найден.' });
+    return;
+  }
+  srv.tags = Array.from(new Set(parsed.data.tags.map((t) => t.trim())));
+  srv.updatedAt = new Date().toISOString();
+  saveDb();
+  res.json({ server: toSafeServer(srv, resolvePublicBaseUrl(req)) });
+});
+
+app.post('/api/tools/probe', async (req: AuthedRequest, res) => {
+  const parsed = z
+    .object({
+      host: z.string().trim().min(1).max(255),
+      port: z.number().int().min(1).max(65535),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Укажите корректный хост и порт (1–65535).' });
+    return;
+  }
+  const safety = validateWebhookUrl(`http://${parsed.data.host}:${parsed.data.port}`);
+  if (!safety.ok) {
+    res.status(400).json({ error: 'Проверка локальных и приватных адресов запрещена.' });
+    return;
+  }
+  const tcp = await probeTcpPort(parsed.data.host, parsed.data.port, 3500);
+  res.json({ host: parsed.data.host, port: parsed.data.port, ...tcp });
+});
+
+// Bulk User CSV/Lines Import
+const bulkImportUsersSchema = z.object({
+  rawText: z.string().min(1).max(50000),
+  defaultTrafficLimitGb: z.number().min(0).max(100000).nullable().optional(),
+  defaultDurationDays: z.number().int().min(1).max(3650).nullable().optional(),
+  protocol: protocolEnum.optional(),
+  serverIds: z.array(z.string().max(120)).max(200).optional(),
+  onHold: z.boolean().optional(),
+});
+
+app.post('/api/users/import', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  const parsed = bulkImportUsersSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Проверьте формат списка пользователей.' });
+    return;
+  }
+  const db = loadDb();
+  const { rows, errors } = parseBulkUsersInput(parsed.data.rawText, {
+    trafficLimitGb:
+      parsed.data.defaultTrafficLimitGb && parsed.data.defaultTrafficLimitGb > 0
+        ? parsed.data.defaultTrafficLimitGb
+        : null,
+    durationDays: parsed.data.defaultDurationDays ?? 30,
+  });
+  const serverIds =
+    parsed.data.serverIds && parsed.data.serverIds.length > 0
+      ? parsed.data.serverIds.filter((id) => db.servers.some((s) => s.id === id))
+      : db.servers.filter((s) => s.enabled).map((s) => s.id);
+  const proto: ProtocolType = parsed.data.protocol || 'vless-reality';
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const baseUrl = resolvePublicBaseUrl(req);
+  const created: Array<{ name: string; subscriptionUrl: string }> = [];
+
+  for (const row of rows.slice(0, 100)) {
+    const suffix = crypto.randomBytes(2).toString('hex');
+    const finalName = db.users.some((u) => u.name.toLowerCase() === row.name.toLowerCase())
+      ? `${row.name}-${suffix}`.slice(0, 40)
+      : row.name;
+    const expiresAt =
+      !parsed.data.onHold && row.durationDays
+        ? new Date(now.getTime() + row.durationDays * 86400 * 1000).toISOString().slice(0, 10)
+        : null;
+    const user: VpnUser = {
+      id: crypto.randomUUID(),
+      name: finalName,
+      uuid: crypto.randomUUID(),
+      subToken: crypto.randomBytes(18).toString('base64url'),
+      enabled: true,
+      trafficLimitGb: row.trafficLimitGb,
+      uploadBytes: 0,
+      downloadBytes: 0,
+      expiresAt,
+      notes: row.notes,
+      ownerAdminId: actor.id,
+      allowedServerIds: serverIds,
+      protocol: proto,
+      ssPassword: generateShadowsocks2022Key('2022-blake3-aes-256-gcm'),
+      hy2Password: generateHysteriaPassword(18),
+      trojanPassword: generateTrojanPassword(20),
+      maxDevices: null,
+      onHold: Boolean(parsed.data.onHold),
+      onHoldDays: parsed.data.onHold ? (row.durationDays ?? 30) : null,
+      trafficResetStrategy: 'no_reset',
+      lastTrafficResetAt: nowIso,
+      squadIds: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      lastSeenAt: null,
+      disabledReason: null,
+    };
+    db.users.unshift(user);
+    getOrCreateSubscription(user);
+    created.push({ name: finalName, subscriptionUrl: `${baseUrl}/api/sub/${user.subToken}` });
+  }
+
+  if (created.length > 0) {
+    saveDb();
+    syncAffectedServers(serverIds, req);
+    addAudit({
+      ...auditActor(req),
+      action: 'user.bulk_imported',
+      target: `${created.length} user(s)`,
+      objectType: 'user',
+      objectId: 'bulk-import',
+      detail: `Imported ${created.length} user(s), errors=${errors.length}`,
+      outcome: 'success',
+    });
+    void dispatchWebhooks(
+      'user.created',
+      `Массовый импорт: создано ${created.length} клиентов (${req.adminAccount!.username})`,
+      { count: created.length, errors: errors.length }
+    );
+  }
+
+  res.status(201).json({ created, errors });
+});
+
+// Automation Engine Runner
+app.post('/api/automation/run', requireOwner, async (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const cfg = db.settings.automation || {
+    expiringWarningDays: 7,
+    trafficAlertPercent: 85,
+    autoDisableUnreachableNodes: false,
+    lastRunAt: null,
+  };
+  const syncRes = runTrafficSyncAndEnforcement(req.adminAccount!.username, getClientIp(req));
+  const now = new Date();
+  const warnMs = cfg.expiringWarningDays * 86400 * 1000;
+
+  let expiringSoonCount = 0;
+  let highTrafficUsersCount = 0;
+  for (const u of db.users) {
+    if (!u.enabled) continue;
+    if (u.expiresAt) {
+      const target = Date.parse(`${u.expiresAt}T23:59:59Z`);
+      if (!Number.isNaN(target) && target >= now.getTime() && target - now.getTime() <= warnMs) {
+        expiringSoonCount += 1;
+      }
+    }
+    if (u.trafficLimitGb && u.trafficLimitGb > 0) {
+      const pct = ((u.uploadBytes + u.downloadBytes) / (u.trafficLimitGb * 1024 ** 3)) * 100;
+      if (pct >= cfg.trafficAlertPercent) highTrafficUsersCount += 1;
+    }
+  }
+
+  const unreachableExternal = db.servers.filter(
+    (s) => s.nodeMode === 'external' && s.enabled && s.healthStatus === 'unreachable'
+  );
+  let autoDisabledServersCount = 0;
+  if (cfg.autoDisableUnreachableNodes && unreachableExternal.length > 0) {
+    for (const s of unreachableExternal) {
+      s.enabled = false;
+      s.updatedAt = now.toISOString();
+      autoDisabledServersCount += 1;
+    }
+  }
+
+  db.settings.automation = { ...cfg, lastRunAt: now.toISOString() };
+  saveDb();
+
+  let webhooksQueued = 0;
+  if (syncRes.disabledUsers.length > 0) {
+    webhooksQueued += await dispatchWebhooks(
+      'user.expired',
+      `Автоматически отключено пользователей: ${syncRes.disabledUsers.length}`
+    );
+  }
+  if (unreachableExternal.length > 0) {
+    webhooksQueued += await dispatchWebhooks(
+      'server.down',
+      `Недоступных узлов: ${unreachableExternal.length} (отключено автоматически: ${autoDisabledServersCount})`
+    );
+  }
+
+  const result: AutomationRunResult = {
+    ranAt: now.toISOString(),
+    disabledUsers: syncRes.disabledUsers.length,
+    resetUsers: syncRes.resetUsers.length,
+    expiringSoonCount,
+    highTrafficUsersCount,
+    unreachableServersCount: unreachableExternal.length,
+    autoDisabledServersCount,
+    webhooksQueued,
+  };
+  res.json(result);
+});
+
+// Portable Sanitized Bundle Export / Import (no passwords, hashes, or private keys!)
+app.get('/api/export/bundle', requireOwner, (_req: AuthedRequest, res) => {
+  const db = loadDb();
+  res.json({
+    version: '1.5',
+    exportedAt: new Date().toISOString(),
+    plans: db.plans || [],
+    announcements: db.announcements || [],
+    subProfiles: db.subProfiles || [],
+    branding: db.settings.branding || null,
+    subProfileTitle: db.settings.subProfileTitle,
+    subSupportUrl: db.settings.subSupportUrl,
+    subAnnounceText: db.settings.subAnnounceText,
+    welcomeMessageTemplate: db.settings.welcomeMessageTemplate || '',
+  });
+});
+
+app.post('/api/import/bundle', requireOwner, (req: AuthedRequest, res) => {
+  const body = req.body;
+  if (!body || typeof body !== 'object') {
+    res.status(400).json({ error: 'Некорректный JSON-снимок.' });
+    return;
+  }
+  const db = loadDb();
+  let importedPlans = 0;
+  let importedAnnouncements = 0;
+  let importedProfiles = 0;
+
+  if (Array.isArray(body.plans)) {
+    if (!Array.isArray(db.plans)) db.plans = [];
+    for (const raw of body.plans.slice(0, 50)) {
+      const parsed = planSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      db.plans.unshift({
+        id: `plan-${crypto.randomBytes(6).toString('hex')}`,
+        name: parsed.data.name,
+        description: parsed.data.description || '',
+        trafficLimitGb: parsed.data.trafficLimitGb ?? null,
+        durationDays: parsed.data.durationDays ?? null,
+        maxDevices: parsed.data.maxDevices ?? null,
+        onHold: Boolean(parsed.data.onHold),
+        trafficResetStrategy: parsed.data.trafficResetStrategy || 'no_reset',
+        protocol: parsed.data.protocol || 'vless-reality',
+        serverIds: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      importedPlans += 1;
+    }
+  }
+  if (Array.isArray(body.announcements)) {
+    if (!Array.isArray(db.announcements)) db.announcements = [];
+    for (const raw of body.announcements.slice(0, 30)) {
+      const parsed = announcementSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      db.announcements.unshift({
+        id: `ann-${crypto.randomBytes(6).toString('hex')}`,
+        title: parsed.data.title,
+        message: parsed.data.message,
+        target: parsed.data.target || 'all',
+        linkUrl: parsed.data.linkUrl || '',
+        pinned: Boolean(parsed.data.pinned),
+        enabled: parsed.data.enabled ?? true,
+        expiresAt: parsed.data.expiresAt ?? null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      importedAnnouncements += 1;
+    }
+  }
+  if (Array.isArray(body.subProfiles)) {
+    if (!Array.isArray(db.subProfiles)) db.subProfiles = [];
+    for (const raw of body.subProfiles.slice(0, 30)) {
+      const parsed = subProfileSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      db.subProfiles.unshift({
+        id: `prof-${crypto.randomBytes(6).toString('hex')}`,
+        name: parsed.data.name,
+        description: parsed.data.description || '',
+        protocols: parsed.data.protocols || [],
+        countries: parsed.data.countries || [],
+        includeTags: parsed.data.includeTags || [],
+        maxLatencyMs: parsed.data.maxLatencyMs ?? null,
+        sortByPing: Boolean(parsed.data.sortByPing),
+        hideUnreachable: parsed.data.hideUnreachable ?? true,
+        maxNodes: parsed.data.maxNodes ?? null,
+        remarkTemplate: parsed.data.remarkTemplate || '',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      importedProfiles += 1;
+    }
+  }
+  saveDb();
+  res.json({ ok: true, importedPlans, importedAnnouncements, importedProfiles });
+});
+
 // Bulk ping health-check across all visible servers (bounded concurrency)
 app.post('/api/servers/health-check-all', async (req: AuthedRequest, res) => {
   const actor = req.adminAccount!;
@@ -3606,6 +4885,7 @@ app.post('/api/servers/health-check-all', async (req: AuthedRequest, res) => {
   }
   const db = loadDb();
   const targets = db.servers.filter((s) => s.enabled && canAdminAccessServer(actor, s.id));
+  const prevHealth = new Map(targets.map((s) => [s.id, s.healthStatus]));
   const batchSize = 6;
   for (let i = 0; i < targets.length; i += batchSize) {
     const batch = targets.slice(i, i + batchSize);
@@ -3615,10 +4895,32 @@ app.post('/api/servers/health-check-all', async (req: AuthedRequest, res) => {
   let healthy = 0;
   let degraded = 0;
   let unreachable = 0;
+  const newlyDown: string[] = [];
+  const newlyRecovered: string[] = [];
   for (const s of targets) {
-    if (s.healthStatus === 'healthy') healthy++;
-    else if (s.healthStatus === 'degraded') degraded++;
-    else if (s.healthStatus === 'unreachable') unreachable++;
+    const before = prevHealth.get(s.id);
+    if (s.healthStatus === 'healthy') {
+      healthy++;
+      if (before === 'unreachable') newlyRecovered.push(s.name);
+    } else if (s.healthStatus === 'degraded') degraded++;
+    else if (s.healthStatus === 'unreachable') {
+      unreachable++;
+      if (before && before !== 'unreachable') newlyDown.push(s.name);
+    }
+  }
+  if (newlyDown.length > 0) {
+    void dispatchWebhooks(
+      'server.down',
+      `Недоступны узлы (${newlyDown.length}): ${newlyDown.slice(0, 5).join(', ')}`,
+      { servers: newlyDown }
+    );
+  }
+  if (newlyRecovered.length > 0) {
+    void dispatchWebhooks(
+      'server.recovered',
+      `Восстановились узлы (${newlyRecovered.length}): ${newlyRecovered.slice(0, 5).join(', ')}`,
+      { servers: newlyRecovered }
+    );
   }
 
   addAudit({
@@ -3656,7 +4958,20 @@ app.post('/api/servers/:id/health-check', async (req: AuthedRequest, res) => {
     res.status(403).json({ error: 'Недостаточно прав для проверки серверов.' });
     return;
   }
+  const beforeStatus = srv.healthStatus;
   await runServerHealthCheck(srv);
+  if (beforeStatus !== 'unreachable' && srv.healthStatus === 'unreachable') {
+    void dispatchWebhooks('server.down', `Сервер недоступен: ${srv.name} (${srv.country})`, {
+      serverId: srv.id,
+      name: srv.name,
+    });
+  } else if (beforeStatus === 'unreachable' && srv.healthStatus === 'healthy') {
+    void dispatchWebhooks('server.recovered', `Сервер восстановился: ${srv.name} (${srv.country})`, {
+      serverId: srv.id,
+      name: srv.name,
+      latencyMs: srv.latencyMs,
+    });
+  }
   const cpuTxt = srv.cpuPercent !== null ? `${srv.cpuPercent}%` : 'n/a';
   const ramTxt = srv.ramPercent !== null ? `${srv.ramPercent}%` : 'n/a';
   const pingTxt = srv.latencyMs !== null ? `${srv.latencyMs}ms` : 'n/a';
@@ -4078,6 +5393,11 @@ app.post('/api/users', (req: AuthedRequest, res) => {
     detail: `Limit: ${newUser.trafficLimitGb ? `${newUser.trafficLimitGb} GB` : 'unlimited'} · Expiry: ${newUser.expiresAt || 'never'} · Servers: ${allowedServerIds.length}`,
     outcome: 'success',
   });
+  void dispatchWebhooks(
+    'user.created',
+    `Новый клиент: ${newUser.name} (${newUser.trafficLimitGb ? `${newUser.trafficLimitGb} ГБ` : 'безлимит'})`,
+    { userId: newUser.id, name: newUser.name, protocol: newUser.protocol }
+  );
 
   res.status(201).json({ user: serializeUserWithStatus(newUser, resolvePublicBaseUrl(req)) });
 });
@@ -5071,6 +6391,33 @@ app.get('/api/audit', (req: AuthedRequest, res) => {
   res.json({ entries: entries.slice(0, limit) });
 });
 
+app.post('/api/audit/prune', requireOwner, (req: AuthedRequest, res) => {
+  const schema = z.object({
+    keep: z.number().int().min(0).max(5000).optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Некорректное значение keep.' });
+    return;
+  }
+  const keep = parsed.data.keep ?? 200;
+  const db = loadDb();
+  const before = db.audits.length;
+  db.audits = db.audits.slice(0, keep);
+  const removed = Math.max(0, before - db.audits.length);
+  addAudit({
+    ...auditActor(req),
+    action: 'audit.pruned',
+    target: 'audit',
+    objectType: 'system',
+    objectId: 'audit',
+    detail: `Удалено старых записей: ${removed} (оставлено: ${db.audits.length})`,
+    outcome: 'success',
+  });
+  saveDb();
+  res.json({ ok: true, removed, remaining: db.audits.length });
+});
+
 // =========================================================================
 // Encrypted Backups & Restore (Owner Only)
 // =========================================================================
@@ -5097,6 +6444,11 @@ app.post('/api/backups', requireOwner, async (req: AuthedRequest, res) => {
     res.status(500).json({ error: result.error });
     return;
   }
+  void dispatchWebhooks(
+    'backup.created',
+    `Создана зашифрованная резервная копия (${req.adminAccount!.username})`,
+    { fileName: result.record.fileName, sizeBytes: result.record.sizeBytes }
+  );
   res.status(201).json(result);
 });
 
@@ -5290,27 +6642,53 @@ app.get('/api/export/python-repo', async (req: AuthedRequest, res) => {
 // =========================================================================
 
 async function startServer() {
-  if (process.env.NODE_ENV === 'production') {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      const indexHtml = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexHtml)) {
-        res.sendFile(indexHtml);
-      } else {
-        res.status(500).send('Frontend build not found.');
-      }
-    });
-  } else {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
+  const httpServer = http.createServer(app);
+  let viteServer: { close: () => Promise<void> } | null = null;
+
+  if (process.env.PANEL_API_ONLY !== '1') {
+    if (process.env.NODE_ENV === 'production') {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        const indexHtml = path.join(distDir, 'index.html');
+        if (fs.existsSync(indexHtml)) {
+          res.sendFile(indexHtml);
+        } else {
+          res.status(500).send('Frontend build not found.');
+        }
+      });
+    } else {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        },
+        appType: 'spa',
+      });
+      viteServer = vite;
+      app.use(vite.middlewares);
+    }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down gracefully…`);
+    const forceTimer = setTimeout(() => process.exit(0), 3000);
+    forceTimer.unref?.();
+    const closeVite = viteServer ? viteServer.close().catch(() => {}) : Promise.resolve();
+    void closeVite.finally(() => {
+      httpServer.close(() => process.exit(0));
+    });
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
+
+  httpServer.on('error', (err) => {
+    console.error('Fatal HTTP server error:', err);
+    process.exit(1);
+  });
+
+  httpServer.listen(PORT, HOST, () => {
     console.log(`Xray Reality Control server listening on http://localhost:${PORT}`);
   });
 }
