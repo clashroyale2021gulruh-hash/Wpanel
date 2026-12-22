@@ -9727,7 +9727,7 @@ app.post("/api/webhooks/test-all", requireOwner, async (req, res) => {
     objectType: "system",
     objectId: "webhooks",
     detail: `\u041F\u0440\u043E\u0432\u0435\u0440\u0435\u043D\u043E: ${enabledRules.length}, \u0443\u0441\u043F\u0435\u0448\u043D\u043E: ${okCount}, \u043E\u0448\u0438\u0431\u043E\u043A: ${enabledRules.length - okCount}`,
-    outcome: okCount === enabledRules.length ? "success" : "error"
+    outcome: okCount === enabledRules.length ? "success" : "failure"
   });
   res.json({
     total: enabledRules.length,

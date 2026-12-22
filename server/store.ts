@@ -1072,6 +1072,19 @@ export function loadDb(): DatabaseState {
   return dbState;
 }
 
+/**
+ * Forces both panel-db.json and sessions.json to be re-read from DATA_DIR into memory.
+ * Used by serverless persistence wrappers after hydrating fresh state from Netlify Blobs.
+ */
+export function reloadStoreFromDisk(): DatabaseState {
+  dbState = null;
+  lastDbMtimeMs = 0;
+  lastDbSize = 0;
+  const db = loadDb();
+  loadSessions();
+  return db;
+}
+
 export function saveDb() {
   if (!dbState) return;
   atomicWriteJson(DB_FILE, dbState);

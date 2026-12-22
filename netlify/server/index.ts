@@ -38,10 +38,38 @@ for (const file of FILES) {
   }
 }
 
+function dbJsonHasOwnerPassword(payload: string): boolean {
+  try {
+    const parsed = JSON.parse(payload) as {
+      admin?: { passwordHash?: string | null; passwordSalt?: string | null };
+      admins?: Array<{ role?: string; passwordHash?: string | null; passwordSalt?: string | null }>;
+    };
+    const owner = Array.isArray(parsed.admins)
+      ? parsed.admins.find((a) => a.role === 'owner') || parsed.admins[0]
+      : undefined;
+    return Boolean((owner?.passwordHash && owner?.passwordSalt) || (parsed.admin?.passwordHash && parsed.admin?.passwordSalt));
+  } catch {
+    return false;
+  }
+}
+
+let hasPersistedOwner = false;
+try {
+  const existing = fs.readFileSync(path.join(DATA_DIR, 'panel-db.json'), 'utf8');
+  hasPersistedOwner = dbJsonHasOwnerPassword(existing);
+} catch {
+  hasPersistedOwner = false;
+}
+
 // Serialize uploads so the latest write always wins.
 let queue: Promise<unknown> = Promise.resolve();
 const { setPersistHook } = await import('../../server/store.ts');
 setPersistHook((file, payload) => {
+  if (file === 'panel-db.json') {
+    const incomingHasPw = dbJsonHasOwnerPassword(payload);
+    if (hasPersistedOwner && !incomingHasPw) return;
+    if (incomingHasPw) hasPersistedOwner = true;
+  }
   const task = queue.then(() => store.set(file, payload)).catch((err) => {
     console.error(`Failed to persist ${file}:`, err);
   });
