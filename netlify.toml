@@ -1,44 +1,13 @@
 [build]
   command = "npm run build"
   publish = "dist"
-  functions = "netlify/functions"
 
 [build.environment]
-  NODE_VERSION = "22"
+  NODE_VERSION = "24"
 
-[functions]
-  node_bundler = "esbuild"
-  included_files = ["vps-deploy/**"]
-  external_node_modules = ["vite", "@vitejs/plugin-react", "esbuild"]
-
-[[redirects]]
-  from = "/api/*"
-  to = "/.netlify/functions/api/api/:splat"
-  status = 200
-  force = true
-
-[[redirects]]
-  from = "/sub/*"
-  to = "/.netlify/functions/api/sub/:splat"
-  status = 200
-  force = true
-
-[[redirects]]
-  from = "/redeem/*"
-  to = "/.netlify/functions/api/redeem/:splat"
-  status = 200
-  force = true
-
-[[redirects]]
-  from = "/status"
-  to = "/.netlify/functions/api/status"
-  status = 200
-  force = true
-
-[[redirects]]
-  from = "/*"
-  to = "/index.html"
-  status = 200
+# /api/*, /sub/*, /redeem/* and /status are served by netlify/server/index.ts.
+# Do not add redirects for them (or a catch-all "/*"): redirects run first and
+# would keep those requests from reaching the server.
 
 [[headers]]
   for = "/*"

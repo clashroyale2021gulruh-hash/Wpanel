@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
 
-const VPS_DIR = path.resolve(process.cwd(), 'vps-deploy');
+const VPS_DIR = path.resolve(process.env.PANEL_VPS_DIR || path.join(process.cwd(), 'vps-deploy'));
 
 function collectFiles(rootDir: string, currentDir: string, out: string[]) {
   const entries = fs.readdirSync(currentDir, { withFileTypes: true });

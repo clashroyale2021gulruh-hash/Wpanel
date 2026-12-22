@@ -6246,7 +6246,7 @@ function renderRedeemPage(data) {
 import fs5 from "node:fs";
 import path4 from "node:path";
 import JSZip from "jszip";
-var VPS_DIR = path4.resolve(process.cwd(), "vps-deploy");
+var VPS_DIR = path4.resolve(process.env.PANEL_VPS_DIR || path4.join(process.cwd(), "vps-deploy"));
 function collectFiles(rootDir, currentDir, out) {
   const entries = fs5.readdirSync(currentDir, { withFileTypes: true });
   for (const entry of entries) {
