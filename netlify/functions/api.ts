@@ -1,16 +1,23 @@
 // Netlify Functions entry point: runs the Express API (server.ts) via serverless-http.
-// Uses strong-consistency Netlify Blobs for:
-//   1. encryption-key  (stable ENCRYPTION_KEY across cold starts)
-//   2. panel-db.json   (owner account, admins, users, servers, plans, settings)
-//   3. sessions.json   (active login sessions across reloads and containers)
-// Every invocation syncs from Blobs before handling the request and awaits all writes
-// to Blobs before returning. If a Blobs write fails during owner setup, flush() returns
-// { ok: false } so the API fails loudly with HTTP 503 instead of silently losing state.
+// Owner accounts, sessions, and the encryption key live in Netlify Database so a
+// successful setup is readable on the next request even after a cold start.
+// Netlify Blobs remains a fallback when the database client cannot connect.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { connectLambda, getStore } from '@netlify/blobs';
 import serverless from 'serverless-http';
+import {
+  durableStoreError,
+  durableStoreReady,
+  markDurableUnavailable,
+  readEncryptionKey,
+  readPanelPayload,
+  readSessions,
+  replaceSessions,
+  writeEncryptionKeyIfMissing,
+  writePanelPayload,
+} from '../../server/durableStore.ts';
 
 const DATA_DIR = '/tmp/panel-data';
 process.env.PANEL_DATA_DIR = DATA_DIR;
@@ -44,6 +51,7 @@ const lastSynced = new Map<PersistedFile, string>();
 const pendingWrites = new Map<PersistedFile, string>();
 let currentBlobs: BlobsStore | null = null;
 let currentBlobsAvailable = false;
+let currentDatabaseAvailable = false;
 let currentHttpMethod = 'GET';
 let requestChain: Promise<unknown> = Promise.resolve();
 
@@ -88,15 +96,97 @@ function dbJsonHasOwnerPassword(payload: string): boolean {
   }
 }
 
-async function ensureEncryptionKey(blobs: BlobsStore) {
+async function ensureEncryptionKey(blobs: BlobsStore | null) {
   if (process.env.ENCRYPTION_KEY?.trim()) return;
+  if (currentDatabaseAvailable) {
+    let key = await readEncryptionKey();
+    if (!key) {
+      key = await writeEncryptionKeyIfMissing(crypto.randomBytes(32).toString('base64'));
+    }
+    process.env.ENCRYPTION_KEY = key;
+    return;
+  }
+  if (!blobs) return;
   let key = await blobs.get('encryption-key', { type: 'text' });
   if (!key) {
     key = crypto.randomBytes(32).toString('base64');
-    await blobs.set('encryption-key', key, { onlyIfNew: true });
+    await blobs.set('encryption-key', key);
     key = (await blobs.get('encryption-key', { type: 'text' })) || key;
   }
   process.env.ENCRYPTION_KEY = key;
+}
+
+async function syncFromDatabase(storeMod: StoreModule): Promise<void> {
+  const [panel, sessions] = await Promise.all([readPanelPayload(), readSessions()]);
+  let changed = false;
+  if (typeof panel === 'string' && panel && lastSynced.get('panel-db.json') !== panel) {
+    writeAtomicLocal('panel-db.json', panel);
+    lastSynced.set('panel-db.json', panel);
+    changed = true;
+  }
+  const sessionsPayload = JSON.stringify(
+    sessions.map((row) => {
+      try {
+        return JSON.parse(row.payload) as unknown;
+      } catch {
+        return null;
+      }
+    }).filter(Boolean),
+    null,
+    2
+  );
+  if (sessions.length > 0 && lastSynced.get('sessions.json') !== sessionsPayload) {
+    writeAtomicLocal('sessions.json', sessionsPayload);
+    lastSynced.set('sessions.json', sessionsPayload);
+    changed = true;
+  }
+  if (changed) storeMod.reloadStoreFromDisk();
+}
+
+async function flushToDatabase(opts?: { force?: boolean; httpMethod?: string }): Promise<{ ok: boolean; error?: string }> {
+  const errors: string[] = [];
+  const panel = pendingWrites.get('panel-db.json');
+  const sessions = pendingWrites.get('sessions.json');
+  if (panel) {
+    const existing = lastSynced.get('panel-db.json');
+    const incomingHasPw = dbJsonHasOwnerPassword(panel);
+    const method = (opts?.httpMethod || currentHttpMethod || 'GET').toUpperCase();
+    const isReadMethod = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+    const wouldEraseOwner = Boolean(existing && dbJsonHasOwnerPassword(existing) && !incomingHasPw);
+    const skipBlankRead = isReadMethod && !incomingHasPw && !opts?.force;
+    if (wouldEraseOwner || skipBlankRead) {
+      pendingWrites.delete('panel-db.json');
+    } else {
+      try {
+        await writePanelPayload(panel);
+        lastSynced.set('panel-db.json', panel);
+        pendingWrites.delete('panel-db.json');
+      } catch (err) {
+        errors.push(`panel-db.json: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+  if (sessions) {
+    try {
+      const parsed = JSON.parse(sessions) as Array<{ tokenHash?: string; expiresAt?: number }>;
+      const rows = Array.isArray(parsed)
+        ? parsed
+            .filter((row) => typeof row.tokenHash === 'string' && typeof row.expiresAt === 'number')
+            .map((row) => ({
+              tokenHash: row.tokenHash as string,
+              payload: JSON.stringify(row),
+              expiresAt: new Date(row.expiresAt as number),
+            }))
+        : [];
+      await replaceSessions(rows);
+      lastSynced.set('sessions.json', sessions);
+      pendingWrites.delete('sessions.json');
+    } catch (err) {
+      errors.push(`sessions.json: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  if (errors.length > 0) return { ok: false, error: errors.join('; ') };
+  return { ok: true };
 }
 
 async function syncFromBlobs(blobs: BlobsStore, storeMod: StoreModule): Promise<void> {
@@ -124,13 +214,22 @@ async function syncFromBlobs(blobs: BlobsStore, storeMod: StoreModule): Promise<
 
 async function flushPendingWrites(
   opts?: { force?: boolean; httpMethod?: string }
-): Promise<{ ok: boolean; mode: 'local' | 'blobs' | 'ephemeral'; error?: string }> {
+): Promise<{ ok: boolean; mode: 'local' | 'blobs' | 'database' | 'ephemeral'; error?: string }> {
+  if (currentDatabaseAvailable) {
+    if (pendingWrites.size === 0) return { ok: true, mode: 'database' };
+    const result = await flushToDatabase(opts);
+    if (!result.ok) {
+      return { ok: false, mode: 'database', error: result.error || durableStoreError() };
+    }
+    return { ok: true, mode: 'database' };
+  }
+
   if (!currentBlobsAvailable || !currentBlobs) {
     if (pendingWrites.size > 0 && opts?.force) {
       return {
         ok: false,
         mode: 'ephemeral',
-        error: 'Netlify Blobs недоступен для этого запуска функции.',
+        error: 'Постоянное хранилище недоступно для этого запуска функции.',
       };
     }
     return { ok: true, mode: 'ephemeral' };
@@ -183,12 +282,10 @@ async function initRuntime(blobs: BlobsStore | null) {
   if (!initialized) {
     initialized = (async () => {
       fs.mkdirSync(DATA_DIR, { recursive: true });
-      if (blobs) {
-        try {
-          await ensureEncryptionKey(blobs);
-        } catch (err) {
-          console.error('[netlify-blobs] Unable to load encryption key from Blobs:', err);
-        }
+      try {
+        await ensureEncryptionKey(blobs);
+      } catch (err) {
+        console.error('[panel] Unable to load encryption key:', err);
       }
 
       // Dynamic imports guarantee PANEL_DATA_DIR, SERVERLESS, and ENCRYPTION_KEY are set before store.ts loads.
@@ -197,7 +294,12 @@ async function initRuntime(blobs: BlobsStore | null) {
         pendingWrites.set(file, payload);
       });
       storeMod.setPersistenceAdapter({
-        getMode: () => (currentBlobsAvailable && currentBlobs ? 'blobs' : 'ephemeral'),
+        getMode: () =>
+          currentDatabaseAvailable
+            ? 'database'
+            : currentBlobsAvailable && currentBlobs
+              ? 'blobs'
+              : 'ephemeral',
         syncBeforeRequest: async () => {
           // Already synced before invoking serverlessHandler.
         },
@@ -274,18 +376,30 @@ export const handler = async (event: LambdaLikeEvent, context: Record<string, un
 
     currentBlobs = blobs;
     currentBlobsAvailable = blobsAvailable;
+    try {
+      currentDatabaseAvailable = await durableStoreReady();
+    } catch (err) {
+      markDurableUnavailable(err);
+      currentDatabaseAvailable = false;
+    }
     const normalizedEvent = normalizeNetlifyEvent(event);
     currentHttpMethod = String(normalizedEvent.httpMethod || 'GET').toUpperCase();
 
     const { handler: serverlessHandler, storeMod } = await initRuntime(blobs);
 
-    if (blobsAvailable && blobs) {
-      try {
-        await ensureEncryptionKey(blobs);
+    try {
+      await ensureEncryptionKey(currentDatabaseAvailable ? null : blobs);
+      if (currentDatabaseAvailable) {
+        await syncFromDatabase(storeMod);
+      } else if (blobsAvailable && blobs) {
         await syncFromBlobs(blobs, storeMod);
-      } catch (err) {
-        console.error('[netlify-blobs] Sync before request failed:', err);
-        // Mark Blobs degraded for this request so setup won't pretend persistence succeeded.
+      }
+    } catch (err) {
+      console.error('[panel] Sync before request failed:', err);
+      if (currentDatabaseAvailable) {
+        markDurableUnavailable(err);
+        currentDatabaseAvailable = false;
+      } else {
         currentBlobsAvailable = false;
       }
     }
@@ -293,8 +407,11 @@ export const handler = async (event: LambdaLikeEvent, context: Record<string, un
     pendingWrites.clear();
     const response = await serverlessHandler(normalizedEvent, context);
 
-    if (currentBlobsAvailable && currentBlobs) {
-      await flushPendingWrites({ httpMethod: currentHttpMethod });
+    if (currentDatabaseAvailable || (currentBlobsAvailable && currentBlobs)) {
+      const flushed = await flushPendingWrites({ httpMethod: currentHttpMethod });
+      if (!flushed.ok) {
+        console.error('[panel] Flush after request failed:', flushed.error);
+      }
     } else {
       pendingWrites.clear();
     }

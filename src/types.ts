@@ -602,7 +602,7 @@ export interface AuthStatus {
   permissions?: AdminPermissions;
   limits?: AdminLimits;
   encryptionEnvConfigured?: boolean;
-  persistence?: 'local' | 'blobs' | 'ephemeral';
+  persistence?: 'local' | 'blobs' | 'database' | 'ephemeral';
 }
 
 export interface DashboardData {

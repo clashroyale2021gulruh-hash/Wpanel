@@ -301,7 +301,7 @@ let dbState: DatabaseState | null = null;
 let lastDbMtimeMs = 0;
 let lastDbSize = 0;
 
-export type PersistenceMode = 'local' | 'blobs' | 'ephemeral';
+export type PersistenceMode = 'local' | 'blobs' | 'database' | 'ephemeral';
 
 export interface PersistenceFlushResult {
   ok: boolean;
@@ -330,6 +330,11 @@ export function setPersistenceAdapter(adapter: PersistenceAdapter | null) {
 export function getPersistenceMode(): PersistenceMode {
   if (persistenceAdapter) return persistenceAdapter.getMode();
   return IS_SERVERLESS ? 'ephemeral' : 'local';
+}
+
+/** True when a flush is durable enough to keep an owner account or a login session. */
+export function isDurablePersistenceMode(mode: PersistenceMode): boolean {
+  return mode === 'database' || mode === 'blobs' || mode === 'local';
 }
 
 export async function syncPersistenceBeforeRequest(): Promise<void> {

@@ -47,6 +47,7 @@ import {
   getOwnerAdmin,
   getPaths,
   getPersistenceMode,
+  isDurablePersistenceMode,
   getServerShareClient,
   hashPassword,
   isEnvPasswordConfigured,
@@ -990,7 +991,7 @@ app.post('/api/auth/setup', verifyCsrfProtection, async (req, res) => {
   });
 
   const flushed = await flushPersistence({ force: true, httpMethod: 'POST' });
-  if (!flushed.ok || (IS_SERVERLESS && flushed.mode === 'ephemeral')) {
+  if (!flushed.ok || !isDurablePersistenceMode(flushed.mode)) {
     revokeSession(token);
     owner.username = prevOwner.username;
     owner.passwordHash = prevOwner.passwordHash;
@@ -1001,7 +1002,7 @@ app.post('/api/auth/setup', verifyCsrfProtection, async (req, res) => {
     saveDb();
     res.status(503).json({
       error:
-        'Не удалось постоянно сохранить аккаунт владельца в облачном хранилище (Netlify Blobs). Включите Netlify Blobs или задайте ADMIN_USERNAME и ADMIN_PASSWORD в переменных окружения сайта.',
+        'Не удалось сохранить аккаунт владельца в базе панели. Обновите страницу и повторите создание. Если ошибка останется, задайте ADMIN_USERNAME и ADMIN_PASSWORD в переменных окружения сайта.',
       code: 'PERSISTENCE_UNAVAILABLE',
     });
     return;
@@ -1094,7 +1095,15 @@ app.post('/api/auth/login', verifyCsrfProtection, async (req, res) => {
     ip,
     outcome: 'success',
   });
-  await flushPersistence({ force: true, httpMethod: 'POST' });
+  const loginFlushed = await flushPersistence({ force: true, httpMethod: 'POST' });
+  if (!loginFlushed.ok || !isDurablePersistenceMode(loginFlushed.mode)) {
+    revokeSession(token);
+    res.status(503).json({
+      error: 'Сессия не сохранилась в базе панели. Повторите вход через несколько секунд.',
+      code: 'PERSISTENCE_UNAVAILABLE',
+    });
+    return;
+  }
   setSessionCookie(req, res, token, maxAgeSeconds);
   void dispatchWebhooks(
     'admin.login',
