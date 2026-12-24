@@ -6,7 +6,7 @@ interface AuthScreenProps {
   needsSetup: boolean;
   mustChangePassword?: boolean;
   adminUsername: string;
-  persistence?: 'local' | 'blobs' | 'ephemeral';
+  persistence?: 'local' | 'blobs' | 'database' | 'ephemeral';
   connectionError?: string | null;
   onRetryStatus?: () => Promise<void> | void;
   onAuthRefresh?: () => Promise<void> | void;
@@ -143,9 +143,8 @@ export function AuthScreen({
 
         {needsSetup && persistence === 'ephemeral' && (
           <div className="glass small mb-4 px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ink-2)]">
-            Временное хранилище без Netlify Blobs: для постоянного входа включите Netlify Blobs или задайте{' '}
-            <code className="font-mono text-[var(--ink)]">ADMIN_USERNAME</code> и{' '}
-            <code className="font-mono text-[var(--ink)]">ADMIN_PASSWORD</code> в настройках хостинга.
+            Постоянное хранилище сейчас недоступно. Аккаунт владельца сохранится после успешного подключения к базе
+            панели. Обновите страницу и создайте аккаунт ещё раз.
           </div>
         )}
 
