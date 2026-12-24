@@ -1,11 +1,15 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Eye, EyeOff, LogOut } from 'lucide-react';
-import { api } from '../api';
+import { Eye, EyeOff, LogOut, RefreshCw } from 'lucide-react';
+import { api, ApiError } from '../api';
 
 interface AuthScreenProps {
   needsSetup: boolean;
   mustChangePassword?: boolean;
   adminUsername: string;
+  persistence?: 'local' | 'blobs' | 'ephemeral';
+  connectionError?: string | null;
+  onRetryStatus?: () => Promise<void> | void;
+  onAuthRefresh?: () => Promise<void> | void;
   onAuthenticated: () => Promise<void> | void;
   onLogout?: () => Promise<void> | void;
 }
@@ -14,6 +18,10 @@ export function AuthScreen({
   needsSetup,
   mustChangePassword = false,
   adminUsername,
+  persistence,
+  connectionError,
+  onRetryStatus,
+  onAuthRefresh,
   onAuthenticated,
   onLogout,
 }: AuthScreenProps) {
@@ -77,6 +85,11 @@ export function AuthScreen({
         await onAuthenticated();
       }
     } catch (err) {
+      if (err instanceof ApiError && (err.code === 'NEEDS_SETUP' || (err.status === 409 && !needsSetup))) {
+        await onAuthRefresh?.();
+        setError('Аккаунт владельца ещё не создан. Форма переключена на первый запуск.');
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Ошибка входа.');
     } finally {
       setSubmitting(false);
@@ -91,7 +104,8 @@ export function AuthScreen({
           style={{
             background: 'var(--accent)',
             color: 'var(--accent-ink)',
-            boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.5), 0 12px 30px rgba(94,230,193,0.35)',
+            boxShadow:
+              'inset 0 1px 0 rgba(255,255,255,0.5), 0 12px 30px color-mix(in srgb, var(--accent) 35%, transparent)',
           }}
         >
           V
@@ -107,6 +121,33 @@ export function AuthScreen({
               ? 'Создайте аккаунт владельца, чтобы защитить доступ к VPN-панели.'
               : 'Введите логин и пароль владельца или администратора.'}
         </p>
+
+        {connectionError && (
+          <div className="glass small mb-4 space-y-2 px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ink)]">
+            <div className="flex items-start gap-2">
+              <span className="liquid-dot off mt-1 shrink-0" />
+              <span>{connectionError}</span>
+            </div>
+            {onRetryStatus && (
+              <button
+                type="button"
+                onClick={() => void onRetryStatus()}
+                className="liquid-btn ghost sm block"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Повторить проверку
+              </button>
+            )}
+          </div>
+        )}
+
+        {needsSetup && persistence === 'ephemeral' && (
+          <div className="glass small mb-4 px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ink-2)]">
+            Временное хранилище без Netlify Blobs: для постоянного входа включите Netlify Blobs или задайте{' '}
+            <code className="font-mono text-[var(--ink)]">ADMIN_USERNAME</code> и{' '}
+            <code className="font-mono text-[var(--ink)]">ADMIN_PASSWORD</code> в настройках хостинга.
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="space-y-3.5">
           {!mustChangePassword && (

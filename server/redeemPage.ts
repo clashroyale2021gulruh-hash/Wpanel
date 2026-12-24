@@ -99,7 +99,7 @@ export function renderRedeemPage(data: RedeemPageData): string {
       --glass-strong: rgba(255, 255, 255, .82);
       --edge: rgba(255, 255, 255, .85);
       --shine: rgba(255, 255, 255, .95);
-      --orb: rgba(94, 230, 193, .42);
+      --orb: ${palette.orb};
       --shadow: 0 18px 40px rgba(40, 60, 80, .14);
       --danger: #c62828;
     }

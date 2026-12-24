@@ -6,6 +6,7 @@ import type {
   AdminAccount,
   AuthStatus,
   DashboardData,
+  DrivePublishedLink,
   NavSection,
   ProtocolType,
   SafeSettings,
@@ -14,6 +15,13 @@ import type {
   VpnServer,
   XrayConfigPreview,
 } from './types';
+import type { User as FirebaseUser } from 'firebase/auth';
+import {
+  clearGoogleDriveAccessToken,
+  googleDriveSignIn,
+  googleDriveSignOut,
+  initGoogleDriveAuth,
+} from './lib/googleDriveAuth';
 
 const ACCENT_UI_THEMES: Record<AccentPreset, { accent: string; ink: string; orbDark: string; orbLight: string }> = {
   mint: { accent: '#5ee6c1', ink: '#04221a', orbDark: 'rgba(94, 230, 193, 0.15)', orbLight: 'rgba(94, 230, 193, 0.28)' },
@@ -42,12 +50,14 @@ import { AnalyticsView } from './components/AnalyticsView';
 import { NotificationsView } from './components/NotificationsView';
 import { AutomationView } from './components/AutomationView';
 import { BrandingView } from './components/BrandingView';
+import { DriveHubView } from './components/DriveHubView';
 import { Sheet } from './components/ui';
 
 type NoticeItem = { id: number; msg: string; type: 'success' | 'error' };
 
 export default function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [active, setActive] = useState<NavSection>('dashboard');
   const [systemSubView, setSystemSubView] = useState<boolean>(false);
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
@@ -81,6 +91,15 @@ export default function App() {
   const [notices, setNotices] = useState<NoticeItem[]>([]);
 
   const [accentPreview, setAccentPreview] = useState<AccentPreset | null>(null);
+
+  // Google Drive integration state (OAuth access token stays strictly in memory)
+  const [driveLinks, setDriveLinks] = useState<DrivePublishedLink[]>([]);
+  const [isCheckingDriveAuth, setIsCheckingDriveAuth] = useState(true);
+  const [needsDriveAuth, setNeedsDriveAuth] = useState(true);
+  const [driveUser, setDriveUser] = useState<FirebaseUser | null>(null);
+  const [driveToken, setDriveToken] = useState<string | null>(null);
+  const [isSigningInDrive, setIsSigningInDrive] = useState(false);
+  const [driveAuthNotice, setDriveAuthNotice] = useState<string | null>(null);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', darkMode ? 'dark' : 'light');
@@ -125,7 +144,7 @@ export default function App() {
     setSearchOpen(false);
     if (section === 'settings') {
       setSystemSubView(false);
-    } else if (['backups', 'config', 'logs', 'audit', 'vps', 'plans', 'analytics', 'notifications', 'automation', 'branding'].includes(section)) {
+    } else if (['drive', 'backups', 'config', 'logs', 'audit', 'vps', 'plans', 'analytics', 'notifications', 'automation', 'branding'].includes(section)) {
       setSystemSubView(true);
     } else {
       setSystemSubView(false);
@@ -184,6 +203,7 @@ export default function App() {
 
   const refreshAuth = useCallback(async () => {
     const res = await api.authStatus();
+    setAuthError(null);
     setAuth(res);
     return res;
   }, []);
@@ -195,6 +215,76 @@ export default function App() {
         ? { ...prev, authenticated: false }
         : { needsSetup: false, authenticated: false, envManaged: false, adminUsername: 'admin' }
     );
+    void api
+      .authStatus()
+      .then((fresh) => {
+        setAuth(fresh);
+      })
+      .catch(() => {
+        // Keep current fallback auth screen
+      });
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = initGoogleDriveAuth(
+      (signedInUser, accessToken) => {
+        setDriveUser(signedInUser);
+        setDriveToken(accessToken);
+        setNeedsDriveAuth(false);
+        setIsCheckingDriveAuth(false);
+      },
+      () => {
+        setDriveUser(null);
+        setDriveToken(null);
+        setNeedsDriveAuth(true);
+        setIsCheckingDriveAuth(false);
+      }
+    );
+    return unsubscribe;
+  }, []);
+
+  const handleDriveSignIn = useCallback(async (): Promise<string | null> => {
+    setIsSigningInDrive(true);
+    setDriveAuthNotice(null);
+    try {
+      const result = await googleDriveSignIn();
+      setDriveUser(result.user);
+      setDriveToken(result.accessToken);
+      setNeedsDriveAuth(false);
+      notify(`Google Drive подключён: ${result.user.email || result.user.displayName || 'OK'}`);
+      return result.accessToken;
+    } catch (err) {
+      const msg = 'Вход в Google отменён или заблокирован. Разрешите всплывающие окна и попробуйте снова.';
+      setDriveAuthNotice(msg);
+      notify(err instanceof Error ? err.message : msg, 'error');
+      return null;
+    } finally {
+      setIsSigningInDrive(false);
+    }
+  }, [notify]);
+
+  const handleDriveSignOut = useCallback(async () => {
+    await googleDriveSignOut();
+    setDriveUser(null);
+    setDriveToken(null);
+    setNeedsDriveAuth(true);
+    notify('Google Drive отключён.');
+  }, [notify]);
+
+  const handleDriveUnauthorized = useCallback(() => {
+    clearGoogleDriveAccessToken();
+    setDriveToken(null);
+    setNeedsDriveAuth(true);
+    setDriveAuthNotice('Срок действия сессии Google Drive истёк. Войдите снова.');
+  }, []);
+
+  const refreshDriveLinks = useCallback(async () => {
+    try {
+      const res = await api.listDriveLinks();
+      setDriveLinks(res.links || []);
+    } catch {
+      // Ignore silent refresh errors
+    }
   }, []);
 
   const refreshCore = useCallback(
@@ -202,7 +292,7 @@ export default function App() {
       setLoading(true);
       try {
         const effectiveRole = roleOverride || auth?.role || 'admin';
-        const [dashRes, usersRes, srvRes, subRes, cfgRes, settingsRes, squadsRes, admRes] = await Promise.all([
+        const [dashRes, usersRes, srvRes, subRes, cfgRes, settingsRes, squadsRes, admRes, driveRes] = await Promise.all([
           api.dashboard(),
           api.listUsers(),
           api.listServers(),
@@ -211,6 +301,7 @@ export default function App() {
           api.getSettings(),
           api.listSquads(),
           effectiveRole === 'owner' ? api.listAdmins() : Promise.resolve({ admins: [] }),
+          api.listDriveLinks().catch(() => ({ links: [] })),
         ]);
         setDashboard(dashRes);
         setUsers(usersRes.users);
@@ -220,6 +311,7 @@ export default function App() {
         setSettings(settingsRes.settings);
         setSquads(squadsRes.squads);
         setAdmins(admRes.admins);
+        setDriveLinks(driveRes.links || []);
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           handleUnauthorized();
@@ -236,9 +328,14 @@ export default function App() {
   );
 
   useEffect(() => {
-    refreshAuth().catch(() =>
-      setAuth({ needsSetup: false, authenticated: false, envManaged: false, adminUsername: 'admin' })
-    );
+    refreshAuth().catch((err) => {
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : 'Не удалось связаться с сервером панели. Проверьте деплой и /api/*.'
+      );
+      setAuth({ needsSetup: false, authenticated: false, envManaged: false, adminUsername: 'admin' });
+    });
   }, [refreshAuth]);
 
   useEffect(() => {
@@ -411,6 +508,30 @@ export default function App() {
         needsSetup={auth.needsSetup}
         mustChangePassword={Boolean(auth.authenticated && auth.mustChangePassword)}
         adminUsername={auth.adminUsername}
+        persistence={auth.persistence}
+        connectionError={authError}
+        onRetryStatus={async () => {
+          try {
+            await refreshAuth();
+          } catch (err) {
+            setAuthError(
+              err instanceof Error
+                ? err.message
+                : 'Не удалось связаться с сервером панели.'
+            );
+          }
+        }}
+        onAuthRefresh={async () => {
+          try {
+            await refreshAuth();
+          } catch (err) {
+            setAuthError(
+              err instanceof Error
+                ? err.message
+                : 'Не удалось обновить статус входа.'
+            );
+          }
+        }}
         onLogout={auth.authenticated && auth.mustChangePassword ? handleLogout : undefined}
         onAuthenticated={async () => {
           const next = await refreshAuth();
@@ -514,6 +635,13 @@ export default function App() {
                 onRefresh={() => refreshCore()}
                 onNotify={notify}
                 welcomeMessageTemplate={settings?.welcomeMessageTemplate}
+                driveLinks={driveLinks}
+                driveToken={driveToken}
+                driveUserEmail={driveUser?.email || null}
+                isSigningInDrive={isSigningInDrive}
+                onDriveSignIn={handleDriveSignIn}
+                onDriveUnauthorized={handleDriveUnauthorized}
+                onRefreshDriveLinks={refreshDriveLinks}
               />
             )}
 
@@ -535,6 +663,13 @@ export default function App() {
                 onConsumeInitial={clearPendingServer}
                 onRefresh={() => refreshCore()}
                 onNotify={notify}
+                driveLinks={driveLinks}
+                driveToken={driveToken}
+                driveUserEmail={driveUser?.email || null}
+                isSigningInDrive={isSigningInDrive}
+                onDriveSignIn={handleDriveSignIn}
+                onDriveUnauthorized={handleDriveUnauthorized}
+                onRefreshDriveLinks={refreshDriveLinks}
               />
             )}
 
@@ -563,6 +698,35 @@ export default function App() {
                       : () => navigate('dashboard')
                     : undefined
                 }
+                driveLinks={driveLinks}
+                driveToken={driveToken}
+                driveUserEmail={driveUser?.email || null}
+                isSigningInDrive={isSigningInDrive}
+                onDriveSignIn={handleDriveSignIn}
+                onDriveUnauthorized={handleDriveUnauthorized}
+                onRefreshDriveLinks={refreshDriveLinks}
+              />
+            )}
+
+            {active === 'drive' && (
+              <DriveHubView
+                role={role}
+                users={users}
+                servers={servers}
+                driveLinks={driveLinks}
+                driveToken={driveToken}
+                driveUserEmail={driveUser?.email || null}
+                driveUserName={driveUser?.displayName || null}
+                isCheckingDriveAuth={isCheckingDriveAuth}
+                needsDriveAuth={needsDriveAuth}
+                isSigningInDrive={isSigningInDrive}
+                driveAuthNotice={driveAuthNotice}
+                onDriveSignIn={handleDriveSignIn}
+                onDriveSignOut={handleDriveSignOut}
+                onDriveUnauthorized={handleDriveUnauthorized}
+                onRefreshDriveLinks={refreshDriveLinks}
+                onNotify={notify}
+                onBack={backToSystemHub}
               />
             )}
 
@@ -579,6 +743,7 @@ export default function App() {
                 onNavigate={openSystemDetail}
                 onNotify={notify}
                 onLogout={handleLogout}
+                driveLinksCount={driveLinks.length}
               />
             )}
 

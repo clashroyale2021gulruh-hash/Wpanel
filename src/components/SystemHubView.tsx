@@ -4,6 +4,7 @@ import {
   BarChart3,
   Bell,
   ChevronRight,
+  Cloud,
   ExternalLink,
   FileCode2,
   Gift,
@@ -37,6 +38,7 @@ interface SystemHubViewProps {
   onNavigate: (section: NavSection) => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   onLogout: () => void;
+  driveLinksCount?: number;
 }
 
 export function SystemHubView({
@@ -51,6 +53,7 @@ export function SystemHubView({
   onNavigate,
   onNotify,
   onLogout,
+  driveLinksCount = 0,
 }: SystemHubViewProps) {
   const isOwner = role === 'owner';
   const canChangeOwnPassword = !(isOwner && envManaged);
@@ -275,6 +278,21 @@ export function SystemHubView({
             </div>
           </div>
           <ChevronRight className="h-4 w-4 text-[var(--ink-3)]" />
+        </div>
+
+        <div className="liquid-item tappable" onClick={() => onNavigate('drive')}>
+          <div className="liquid-avatar sm">
+            <Cloud className="h-4 w-4 text-[var(--accent)]" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-[15px] font-semibold">Google Drive подписки</div>
+            <div className="liquid-muted truncate text-[13px]">
+              Выгрузка клиентов, серверов и панели на Диск с прямыми ссылками
+            </div>
+          </div>
+          <span className={`liquid-chip ${driveLinksCount > 0 ? 'on' : ''}`}>
+            {driveLinksCount > 0 ? `${driveLinksCount} на Диске` : 'Подключить'}
+          </span>
         </div>
 
         <div className="liquid-item tappable" onClick={() => onNavigate('config')}>

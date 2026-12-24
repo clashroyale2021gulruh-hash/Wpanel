@@ -19,6 +19,7 @@ import type {
   BackupsOverview,
   BackupTrigger,
   ConfigBackup,
+  DrivePublishedLink,
   InviteCode,
   ProtocolType,
   SafeSettings,
@@ -37,6 +38,7 @@ import {
   checkLoginRateLimit,
   clearFailedLogins,
   createSession,
+  flushPersistence,
   generateInviteCode,
   getAdminById,
   getAdminByUsername,
@@ -44,6 +46,7 @@ import {
   getOrCreateSubscription,
   getOwnerAdmin,
   getPaths,
+  getPersistenceMode,
   getServerShareClient,
   hashPassword,
   isEnvPasswordConfigured,
@@ -71,6 +74,7 @@ import {
   serverToTrojanOptions,
   serverToVmessOptions,
   syncConfigForServer,
+  syncPersistenceBeforeRequest,
   toSafeAdmin,
   toSafeServer,
   toSafeSubSource,
@@ -160,7 +164,7 @@ import {
   renderStatusBadgeSvg,
   buildPanelDigestText,
   signWebhookBody,
-  validateWebhookUrl,
+  validateWebhookUrlAsync,
 } from './server/v15Mega.ts';
 import { buildVpsBundleZip, listVpsBundleFiles } from './server/vpsBundle.ts';
 
@@ -192,10 +196,17 @@ app.use((req, _res, next) => {
   const fnPrefix = '/.netlify/functions/api';
   if (req.url === fnPrefix) {
     req.url = '/';
+  } else if (req.url.startsWith(`${fnPrefix}?`)) {
+    req.url = `/${req.url.slice(fnPrefix.length)}`;
   } else if (req.url.startsWith(`${fnPrefix}/`)) {
     req.url = req.url.slice(fnPrefix.length);
   }
   next();
+});
+
+// Sync serverless persistence (e.g. Netlify Blobs) before handling dynamic routes
+app.use(['/api', '/sub', '/redeem', '/status'], (_req, _res, next) => {
+  void syncPersistenceBeforeRequest().then(() => next(), () => next());
 });
 
 app.use(express.json({ limit: '1mb' }));
@@ -432,7 +443,38 @@ function getServerMap(): Map<string, StoredServer> {
 
 function getPrimaryServer(): StoredServer | undefined {
   const db = loadDb();
-  return db.servers.find((s) => s.isPrimary) || db.servers[0];
+  return (
+    db.servers.find((s) => s.nodeMode !== 'external' && s.isPrimary) ||
+    db.servers.find((s) => s.nodeMode !== 'external')
+  );
+}
+
+function detachRemovedServerIds(db: ReturnType<typeof loadDb>, removedIds: Set<string>) {
+  if (removedIds.size === 0) return;
+  for (const u of db.users) {
+    u.allowedServerIds = u.allowedServerIds.filter((id) => !removedIds.has(id));
+  }
+  for (const a of db.admins) {
+    a.allowedServerIds = a.allowedServerIds.filter((id) => !removedIds.has(id));
+  }
+  for (const p of db.plans || []) {
+    p.serverIds = p.serverIds.filter((id) => !removedIds.has(id));
+  }
+  for (const sq of db.squads || []) {
+    sq.serverIds = sq.serverIds.filter((id) => !removedIds.has(id));
+  }
+  for (const inv of db.invites || []) {
+    inv.serverIds = inv.serverIds.filter((id) => !removedIds.has(id));
+  }
+  if (Array.isArray(db.driveLinks)) {
+    db.driveLinks = db.driveLinks.filter(
+      (item) => !(item.kind === 'server' && removedIds.has(item.targetId))
+    );
+  }
+  for (const id of removedIds) {
+    delete db.appliedConfigByServer[id];
+    delete db.lastAppliedByServer[id];
+  }
 }
 
 function auditActor(req: AuthedRequest) {
@@ -593,6 +635,8 @@ const createUserSchema = z.object({
   allowedServerIds: z.array(z.string().min(1)).optional(),
   protocol: protocolEnum.optional(),
   maxDevices: z.union([z.number().int().min(1).max(100), z.null()]).optional(),
+  subTitle: z.union([z.string().trim().max(25), z.null()]).optional(),
+  subUpdateIntervalHours: z.union([z.number().int().min(1).max(168), z.null()]).optional(),
   onHold: z.boolean().optional(),
   onHoldDays: z.union([z.number().int().min(1).max(3650), z.null()]).optional(),
   trafficResetStrategy: resetStrategyEnum.optional(),
@@ -610,6 +654,8 @@ const updateUserSchema = z.object({
   allowedServerIds: z.array(z.string().min(1)).optional(),
   protocol: protocolEnum.optional(),
   maxDevices: z.union([z.number().int().min(1).max(100), z.null()]).optional(),
+  subTitle: z.union([z.string().trim().max(25), z.null()]).optional(),
+  subUpdateIntervalHours: z.union([z.number().int().min(1).max(168), z.null()]).optional(),
   onHold: z.boolean().optional(),
   onHoldDays: z.union([z.number().int().min(1).max(3650), z.null()]).optional(),
   trafficResetStrategy: resetStrategyEnum.optional(),
@@ -866,6 +912,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     runtime: IS_SERVERLESS ? 'serverless' : 'node',
+    persistence: getPersistenceMode(),
     timestamp: new Date().toISOString(),
   });
 });
@@ -883,6 +930,7 @@ app.get('/api/auth/status', (req, res) => {
     needsSetup: needsAdminSetup(),
     authenticated: Boolean(admin && admin.enabled),
     envManaged,
+    persistence: getPersistenceMode(),
     adminId: safe?.id,
     adminUsername: safe?.username || getAdminUsername(),
     role: safe?.role,
@@ -894,7 +942,7 @@ app.get('/api/auth/status', (req, res) => {
   });
 });
 
-app.post('/api/auth/setup', verifyCsrfProtection, (req, res) => {
+app.post('/api/auth/setup', verifyCsrfProtection, async (req, res) => {
   const ip = getClientIp(req);
   if (!needsAdminSetup()) {
     res.status(409).json({ error: 'Аккаунт владельца уже настроен.' });
@@ -908,6 +956,15 @@ app.post('/api/auth/setup', verifyCsrfProtection, (req, res) => {
 
   const db = loadDb();
   const owner = getOwnerAdmin();
+  const prevOwner = {
+    username: owner.username,
+    passwordHash: owner.passwordHash,
+    passwordSalt: owner.passwordSalt,
+    mustChangePassword: owner.mustChangePassword,
+    updatedAt: owner.updatedAt,
+  };
+  const prevAdmin = { ...db.admin };
+
   const { hash, salt } = hashPassword(parsed.data.password);
   const username = parsed.data.username || owner.username || 'admin';
   owner.username = username;
@@ -919,7 +976,6 @@ app.post('/api/auth/setup', verifyCsrfProtection, (req, res) => {
   saveDb();
 
   const { token, maxAgeSeconds } = createSession(owner, ip);
-  setSessionCookie(req, res, token, maxAgeSeconds);
   addAudit({
     actor: username,
     actorAdminId: owner.id,
@@ -933,16 +989,36 @@ app.post('/api/auth/setup', verifyCsrfProtection, (req, res) => {
     outcome: 'success',
   });
 
+  const flushed = await flushPersistence({ force: true, httpMethod: 'POST' });
+  if (!flushed.ok || (IS_SERVERLESS && flushed.mode === 'ephemeral')) {
+    revokeSession(token);
+    owner.username = prevOwner.username;
+    owner.passwordHash = prevOwner.passwordHash;
+    owner.passwordSalt = prevOwner.passwordSalt;
+    owner.mustChangePassword = prevOwner.mustChangePassword;
+    owner.updatedAt = prevOwner.updatedAt;
+    db.admin = prevAdmin;
+    saveDb();
+    res.status(503).json({
+      error:
+        'Не удалось постоянно сохранить аккаунт владельца в облачном хранилище (Netlify Blobs). Включите Netlify Blobs или задайте ADMIN_USERNAME и ADMIN_PASSWORD в переменных окружения сайта.',
+      code: 'PERSISTENCE_UNAVAILABLE',
+    });
+    return;
+  }
+
+  setSessionCookie(req, res, token, maxAgeSeconds);
   res.status(201).json({
     authenticated: true,
     needsSetup: false,
     adminUsername: username,
     role: 'owner',
+    persistence: flushed.mode,
     token,
   });
 });
 
-app.post('/api/auth/login', verifyCsrfProtection, (req, res) => {
+app.post('/api/auth/login', verifyCsrfProtection, async (req, res) => {
   const ip = getClientIp(req);
   const rate = checkLoginRateLimit(ip);
   if (!rate.allowed) {
@@ -967,7 +1043,10 @@ app.post('/api/auth/login', verifyCsrfProtection, (req, res) => {
   }
 
   if (needsAdminSetup()) {
-    res.status(409).json({ error: 'Сначала создайте аккаунт владельца.' });
+    res.status(409).json({
+      error: 'Сначала создайте аккаунт владельца.',
+      code: 'NEEDS_SETUP',
+    });
     return;
   }
 
@@ -998,7 +1077,6 @@ app.post('/api/auth/login', verifyCsrfProtection, (req, res) => {
 
   clearFailedLogins(ip);
   const { token, maxAgeSeconds } = createSession(matchedAdmin, ip);
-  setSessionCookie(req, res, token, maxAgeSeconds);
   const safe = toSafeAdmin(matchedAdmin);
   const envManaged = isEnvPasswordConfigured();
   const mustChangePassword = Boolean(
@@ -1016,6 +1094,8 @@ app.post('/api/auth/login', verifyCsrfProtection, (req, res) => {
     ip,
     outcome: 'success',
   });
+  await flushPersistence({ force: true, httpMethod: 'POST' });
+  setSessionCookie(req, res, token, maxAgeSeconds);
   void dispatchWebhooks(
     'admin.login',
     `Вход: ${matchedAdmin.username} (${matchedAdmin.role}) · IP ${ip}`,
@@ -1034,7 +1114,7 @@ app.post('/api/auth/login', verifyCsrfProtection, (req, res) => {
   });
 });
 
-app.post('/api/auth/logout', verifyCsrfProtection, (req, res) => {
+app.post('/api/auth/logout', verifyCsrfProtection, async (req, res) => {
   const token = getSessionTokenFromRequest(req);
   const session = verifySession(token);
   const ip = getClientIp(req);
@@ -1054,6 +1134,7 @@ app.post('/api/auth/logout', verifyCsrfProtection, (req, res) => {
       outcome: 'success',
     });
   }
+  await flushPersistence({ force: true, httpMethod: 'POST' });
   res.json({ ok: true });
 });
 
@@ -1063,8 +1144,8 @@ function buildHappMetaForUser(user: VpnUser, baseUrl: string): HappMetaOptions {
   const limitBytes = user.trafficLimitGb ? Math.round(user.trafficLimitGb * 1024 ** 3) : 0;
   const expireEpoch = user.expiresAt ? Math.floor(Date.parse(`${user.expiresAt}T23:59:59Z`) / 1000) : 0;
   return {
-    profileTitle: s.subProfileTitle || 'Xray Reality VPN',
-    updateIntervalHours: s.subUpdateIntervalHours || 6,
+    profileTitle: (user.subTitle && user.subTitle.trim()) || s.subProfileTitle || 'Xray Reality VPN',
+    updateIntervalHours: user.subUpdateIntervalHours || s.subUpdateIntervalHours || 6,
     supportUrl: s.subSupportUrl || '',
     webPageUrl: s.subWebPageUrl || `${baseUrl}/sub/${user.subToken}`,
     announceText: s.subAnnounceText || '',
@@ -1402,7 +1483,11 @@ app.get('/sub/:token', async (req, res) => {
 });
 
 // Public unified subscription endpoint supporting ?format=all|vless|ss|hysteria2|happ|clash|singbox
-app.get('/api/sub/:token', (req, res) => {
+app.get('/api/sub/:token', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+
   const user = findUserBySubToken(req.params.token);
   if (!user) {
     res.status(404).type('text/plain').send('Subscription not found');
@@ -1441,17 +1526,29 @@ app.get('/api/sub/:token', (req, res) => {
   const nowIso = new Date().toISOString();
   if (!Array.isArray(sub.devices)) sub.devices = [];
 
-  // Enforce per-subscription HWID / fingerprint device limit
+  // Enforce per-subscription HWID / fingerprint device limit (supports Happ & variant headers)
+  const hwidHeader =
+    (typeof req.headers['x-hwid'] === 'string' && req.headers['x-hwid']) ||
+    (typeof req.headers['hwid'] === 'string' && req.headers['hwid']) ||
+    null;
+  const deviceIdHeader =
+    (typeof req.headers['x-device-id'] === 'string' && req.headers['x-device-id']) ||
+    (typeof req.headers['device-id'] === 'string' && req.headers['device-id']) ||
+    null;
+  const deviceOsHeader =
+    (typeof req.headers['x-device-os'] === 'string' && req.headers['x-device-os']) ||
+    (typeof req.headers['x-ver-os'] === 'string' && req.headers['x-ver-os']) ||
+    null;
   const identity = resolveDeviceIdentity({
-    hwidHeader: typeof req.headers['x-hwid'] === 'string' ? req.headers['x-hwid'] : null,
-    deviceIdHeader: typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'] : null,
+    hwidHeader,
+    deviceIdHeader,
     queryDeviceId:
       typeof req.query.hwid === 'string'
         ? req.query.hwid
         : typeof req.query.device === 'string'
           ? req.query.device
           : null,
-    deviceOsHeader: typeof req.headers['x-device-os'] === 'string' ? req.headers['x-device-os'] : null,
+    deviceOsHeader,
     deviceModelHeader: typeof req.headers['x-device-model'] === 'string' ? req.headers['x-device-model'] : null,
     userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
     ip: getClientIp(req),
@@ -1471,6 +1568,7 @@ app.get('/api/sub/:token', (req, res) => {
       ip: getClientIp(req),
       outcome: 'warning',
     });
+    await flushPersistence({ force: true, httpMethod: 'POST' });
     res.setHeader('X-Device-Limit', `${devCheck.currentCount}/${devCheck.maxDevices}`);
     res
       .status(403)
@@ -1488,11 +1586,12 @@ app.get('/api/sub/:token', (req, res) => {
     user.updatedAt = nowIso;
   }
 
-  // Record subscription fetch telemetry
+  // Record subscription fetch telemetry and persist HWID bindings durably across serverless containers
   sub.lastFetchedAt = nowIso;
   sub.lastUserAgent = identity.userAgent;
   sub.fetchCount = (sub.fetchCount || 0) + 1;
   saveDb();
+  await flushPersistence({ force: true, httpMethod: 'POST' });
 
   if (user.maxDevices !== null && user.maxDevices > 0) {
     res.setHeader('X-Device-Limit', `${devCheck.currentCount}/${user.maxDevices}`);
@@ -1571,15 +1670,27 @@ const redeemAttempts = new Map<string, number[]>();
 const REDEEM_WINDOW_MS = 1000 * 60 * 15;
 const REDEEM_MAX_ATTEMPTS = 25;
 
+function pruneRedeemAttempts(now: number) {
+  if (redeemAttempts.size <= 500) return;
+  for (const [key, list] of redeemAttempts.entries()) {
+    const fresh = list.filter((ts) => now - ts < REDEEM_WINDOW_MS);
+    if (fresh.length === 0) redeemAttempts.delete(key);
+    else redeemAttempts.set(key, fresh);
+  }
+}
+
 function checkRedeemRateLimit(ip: string): boolean {
   const now = Date.now();
+  pruneRedeemAttempts(now);
   const list = (redeemAttempts.get(ip) || []).filter((ts) => now - ts < REDEEM_WINDOW_MS);
-  redeemAttempts.set(ip, list);
+  if (list.length > 0) redeemAttempts.set(ip, list);
+  else redeemAttempts.delete(ip);
   return list.length < REDEEM_MAX_ATTEMPTS;
 }
 
 function recordRedeemAttempt(ip: string) {
   const now = Date.now();
+  pruneRedeemAttempts(now);
   const list = (redeemAttempts.get(ip) || []).filter((ts) => now - ts < REDEEM_WINDOW_MS);
   list.push(now);
   redeemAttempts.set(ip, list);
@@ -1964,7 +2075,7 @@ async function sendSingleWebhook(
   } catch {
     return { ok: false, statusCode: null, error: 'Не удалось расшифровать URL вебхука.' };
   }
-  const urlCheck = validateWebhookUrl(rawUrl);
+  const urlCheck = await validateWebhookUrlAsync(rawUrl);
   if (!urlCheck.ok) {
     return { ok: false, statusCode: null, error: urlCheck.error };
   }
@@ -2109,7 +2220,7 @@ app.delete('/api/auth/sessions/:id', (req: AuthedRequest, res) => {
   res.json({ ok: true, sessions: listSessionsForAdmin(admin.id, token) });
 });
 
-app.post('/api/auth/change-password', (req: AuthedRequest, res) => {
+app.post('/api/auth/change-password', async (req: AuthedRequest, res) => {
   const parsed = changePasswordSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Новый пароль должен содержать минимум 8 символов.' });
@@ -2159,6 +2270,7 @@ app.post('/api/auth/change-password', (req: AuthedRequest, res) => {
     outcome: 'success',
   });
 
+  await flushPersistence({ force: true, httpMethod: 'POST' });
   res.json({ ok: true, mustChangePassword: false });
 });
 
@@ -2641,7 +2753,7 @@ app.post('/api/servers', requireOwner, async (req: AuthedRequest, res) => {
     maxMonthlyTrafficGb: parsed.data.maxMonthlyTrafficGb ?? null,
     monthlyUsedBytes: 0,
     enabled: parsed.data.enabled ?? true,
-    isPrimary: db.servers.length === 0,
+    isPrimary: !db.servers.some((s) => s.nodeMode !== 'external'),
     healthStatus: 'unknown',
     xrayRunning: false,
     configValid: true,
@@ -2875,18 +2987,13 @@ app.delete('/api/servers/:id', requireOwner, (req: AuthedRequest, res) => {
   }
   const srv = db.servers[idx];
   db.servers.splice(idx, 1);
-  if (srv.isPrimary && db.servers.length > 0) {
-    db.servers[0].isPrimary = true;
+  if (srv.isPrimary) {
+    const nextManaged = db.servers.find((s) => s.nodeMode !== 'external');
+    if (nextManaged) {
+      nextManaged.isPrimary = true;
+    }
   }
-  // Remove server ID from users and admins
-  for (const u of db.users) {
-    u.allowedServerIds = u.allowedServerIds.filter((id) => id !== srv.id);
-  }
-  for (const a of db.admins) {
-    a.allowedServerIds = a.allowedServerIds.filter((id) => id !== srv.id);
-  }
-  delete db.appliedConfigByServer[srv.id];
-  delete db.lastAppliedByServer[srv.id];
+  detachRemovedServerIds(db, new Set([srv.id]));
   saveDb();
 
   addAudit({
@@ -3327,12 +3434,7 @@ app.delete('/api/sub-sources/:id', (req: AuthedRequest, res) => {
   const [removed] = db.subSources!.splice(idx, 1);
   const removedServerIds = new Set(db.servers.filter((s) => s.sourceSubId === removed.id).map((s) => s.id));
   db.servers = db.servers.filter((s) => s.sourceSubId !== removed.id);
-  for (const u of db.users) {
-    u.allowedServerIds = u.allowedServerIds.filter((id) => !removedServerIds.has(id));
-  }
-  for (const a of db.admins) {
-    a.allowedServerIds = a.allowedServerIds.filter((id) => !removedServerIds.has(id));
-  }
+  detachRemovedServerIds(db, removedServerIds);
   saveDb();
   addAudit({
     ...auditActor(req),
@@ -3396,12 +3498,7 @@ app.post('/api/servers/deduplicate', (req: AuthedRequest, res) => {
 
   if (toRemoveIds.size > 0) {
     db.servers = db.servers.filter((s) => !toRemoveIds.has(s.id));
-    for (const u of db.users) {
-      u.allowedServerIds = u.allowedServerIds.filter((id) => !toRemoveIds.has(id));
-    }
-    for (const a of db.admins) {
-      a.allowedServerIds = a.allowedServerIds.filter((id) => !toRemoveIds.has(id));
-    }
+    detachRemovedServerIds(db, toRemoveIds);
     if (Array.isArray(db.subSources)) {
       for (const src of db.subSources) {
         src.nodeCount = db.servers.filter((s) => s.sourceSubId === src.id).length;
@@ -3446,12 +3543,7 @@ app.post('/api/servers/prune-unreachable', (req: AuthedRequest, res) => {
 
   if (toRemoveIds.size > 0) {
     db.servers = db.servers.filter((s) => !toRemoveIds.has(s.id));
-    for (const u of db.users) {
-      u.allowedServerIds = u.allowedServerIds.filter((id) => !toRemoveIds.has(id));
-    }
-    for (const a of db.admins) {
-      a.allowedServerIds = a.allowedServerIds.filter((id) => !toRemoveIds.has(id));
-    }
+    detachRemovedServerIds(db, toRemoveIds);
     if (Array.isArray(db.subSources)) {
       for (const src of db.subSources) {
         src.nodeCount = db.servers.filter((s) => s.sourceSubId === src.id).length;
@@ -3679,6 +3771,11 @@ app.delete('/api/plans/:id', (req: AuthedRequest, res) => {
     res.status(404).json({ error: 'Тариф не найден.' });
     return;
   }
+  for (const inv of db.invites || []) {
+    if (inv.planId === req.params.id) {
+      inv.planId = null;
+    }
+  }
   saveDb();
   res.json({ ok: true });
 });
@@ -3701,6 +3798,11 @@ const createInvitesSchema = z.object({
 });
 
 app.get('/api/invites', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (actor.role !== 'owner' && !actor.permissions?.canManageSubscriptions) {
+    res.status(403).json({ error: 'Недостаточно прав для просмотра промокодов.' });
+    return;
+  }
   const db = loadDb();
   const baseUrl = resolvePublicBaseUrl(req);
   const invites = (db.invites || []).map((i) => ({
@@ -3759,9 +3861,9 @@ app.post('/api/invites', (req: AuthedRequest, res) => {
       protocol: plan !== undefined ? plan.protocol : parsed.data.protocol || 'vless-reality',
       serverIds:
         plan !== undefined
-          ? [...plan.serverIds]
-          : Array.from(new Set(parsed.data.serverIds || [])).filter((id) =>
-              db.servers.some((s) => s.id === id)
+          ? plan.serverIds.filter((id) => canAdminAccessServer(actor, id))
+          : Array.from(new Set(parsed.data.serverIds || [])).filter(
+              (id) => db.servers.some((s) => s.id === id) && canAdminAccessServer(actor, id)
             ),
       maxUses,
       usedCount: 0,
@@ -4014,13 +4116,13 @@ app.get('/api/webhooks', requireOwner, (_req: AuthedRequest, res) => {
   });
 });
 
-app.post('/api/webhooks', requireOwner, (req: AuthedRequest, res) => {
+app.post('/api/webhooks', requireOwner, async (req: AuthedRequest, res) => {
   const parsed = webhookCreateSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Проверьте параметры вебхука.' });
     return;
   }
-  const urlCheck = validateWebhookUrl(parsed.data.url);
+  const urlCheck = await validateWebhookUrlAsync(parsed.data.url);
   if (!urlCheck.ok) {
     res.status(400).json({ error: urlCheck.error });
     return;
@@ -4058,7 +4160,7 @@ app.post('/api/webhooks', requireOwner, (req: AuthedRequest, res) => {
   res.status(201).json({ webhook: toSafeWebhook(rule) });
 });
 
-app.patch('/api/webhooks/:id', requireOwner, (req: AuthedRequest, res) => {
+app.patch('/api/webhooks/:id', requireOwner, async (req: AuthedRequest, res) => {
   const db = loadDb();
   const rule = (db.webhooks || []).find((w) => w.id === req.params.id);
   if (!rule) {
@@ -4076,7 +4178,7 @@ app.patch('/api/webhooks/:id', requireOwner, (req: AuthedRequest, res) => {
   if (parsed.data.events !== undefined) rule.events = Array.from(new Set(parsed.data.events));
   if (parsed.data.enabled !== undefined) rule.enabled = parsed.data.enabled;
   if (parsed.data.url !== undefined) {
-    const check = validateWebhookUrl(parsed.data.url);
+    const check = await validateWebhookUrlAsync(parsed.data.url);
     if (!check.ok) {
       res.status(400).json({ error: check.error });
       return;
@@ -4437,13 +4539,13 @@ app.post('/api/sub-profiles/:id/preview', (req: AuthedRequest, res) => {
     res.status(404).json({ error: 'Профиль не найден.' });
     return;
   }
-  const matched = applySubProfileFilter(
-    db.servers.filter((s) => s.enabled),
-    profile
+  const visibleEnabledServers = db.servers.filter(
+    (s) => s.enabled && canAdminAccessServer(req.adminAccount!, s.id)
   );
+  const matched = applySubProfileFilter(visibleEnabledServers, profile);
   res.json({
     matchedCount: matched.length,
-    totalEnabled: db.servers.filter((s) => s.enabled).length,
+    totalEnabled: visibleEnabledServers.length,
     servers: matched.slice(0, 20).map((s) => ({
       id: s.id,
       name: s.name,
@@ -4536,9 +4638,7 @@ app.post('/api/servers/bulk-filter-action', (req: AuthedRequest, res) => {
     const ids = new Set(matched.map((m) => m.id));
     if (f.action === 'delete') {
       db.servers = db.servers.filter((s) => !ids.has(s.id));
-      for (const u of db.users) {
-        u.allowedServerIds = u.allowedServerIds.filter((id) => !ids.has(id));
-      }
+      detachRemovedServerIds(db, ids);
     } else {
       const nextEnabled = f.action === 'enable';
       const nowIso = new Date().toISOString();
@@ -4590,6 +4690,15 @@ app.patch('/api/servers/:id/tags', (req: AuthedRequest, res) => {
 });
 
 app.post('/api/tools/probe', async (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (
+    actor.role !== 'owner' &&
+    !hasAdminPermission(actor, 'canImportNodes') &&
+    !hasAdminPermission(actor, 'canSyncServers')
+  ) {
+    res.status(403).json({ error: 'Недостаточно прав для проверки доступности узлов.' });
+    return;
+  }
   const parsed = z
     .object({
       host: z.string().trim().min(1).max(255),
@@ -4600,7 +4709,7 @@ app.post('/api/tools/probe', async (req: AuthedRequest, res) => {
     res.status(400).json({ error: 'Укажите корректный хост и порт (1–65535).' });
     return;
   }
-  const safety = validateWebhookUrl(`http://${parsed.data.host}:${parsed.data.port}`);
+  const safety = await validateWebhookUrlAsync(`http://${parsed.data.host}:${parsed.data.port}`);
   if (!safety.ok) {
     res.status(400).json({ error: 'Проверка локальных и приватных адресов запрещена.' });
     return;
@@ -4634,17 +4743,39 @@ app.post('/api/users/import', (req: AuthedRequest, res) => {
         : null,
     durationDays: parsed.data.defaultDurationDays ?? 30,
   });
-  const serverIds =
+  const serverIds = (
     parsed.data.serverIds && parsed.data.serverIds.length > 0
       ? parsed.data.serverIds.filter((id) => db.servers.some((s) => s.id === id))
-      : db.servers.filter((s) => s.enabled).map((s) => s.id);
+      : db.servers.filter((s) => s.enabled).map((s) => s.id)
+  ).filter((id) => canAdminAccessServer(actor, id));
   const proto: ProtocolType = parsed.data.protocol || 'vless-reality';
+  if (actor.role !== 'owner' && !actor.limits.allowedProtocols.includes(proto)) {
+    res.status(403).json({ error: 'Выбранный протокол недоступен для вашего аккаунта.' });
+    return;
+  }
   const now = new Date();
   const nowIso = now.toISOString();
   const baseUrl = resolvePublicBaseUrl(req);
   const created: Array<{ name: string; subscriptionUrl: string }> = [];
 
+  const serverById = new Map(db.servers.map((s) => [s.id, s]));
   for (const row of rows.slice(0, 100)) {
+    const ownedUsers = db.users.filter((u) => u.ownerAdminId === actor.id);
+    const limitCheck = checkAdminLimitsForUserCreate(
+      actor,
+      ownedUsers,
+      {
+        trafficLimitGb: row.trafficLimitGb,
+        allowedServerIds: serverIds,
+        protocol: proto,
+      },
+      serverById,
+      getActiveCountByServer()
+    );
+    if (!limitCheck.allowed) {
+      errors.push({ line: row.line, input: row.name, error: limitCheck.error || 'Лимит аккаунта достигнут.' });
+      continue;
+    }
     const suffix = crypto.randomBytes(2).toString('hex');
     const finalName = db.users.some((u) => u.name.toLowerCase() === row.name.toLowerCase())
       ? `${row.name}-${suffix}`.slice(0, 40)
@@ -5018,6 +5149,10 @@ app.post('/api/servers/:id/rotate-keys', requireOwner, (req: AuthedRequest, res)
     res.status(404).json({ error: 'Server not found' });
     return;
   }
+  if (srv.nodeMode === 'external') {
+    res.status(400).json({ error: 'Внешний узел не поддерживает ротацию ключей Reality.' });
+    return;
+  }
   const kp = generateRealityKeypair();
   const sid = generateShortId(8);
   srv.publicKey = kp.publicKey;
@@ -5132,10 +5267,16 @@ app.get('/api/servers/:id/hysteria-config', (req: AuthedRequest, res) => {
     return;
   }
   const now = new Date();
+  const actor = req.adminAccount!;
   const users = db.users
-    .filter((u) => u.allowedServerIds.includes(srv.id) && isUserEligibleForConfig(u, now))
+    .filter(
+      (u) =>
+        u.allowedServerIds.includes(srv.id) &&
+        isUserEligibleForConfig(u, now) &&
+        canAdminAccessUser(actor, u)
+    )
     .map((u) => ({ name: u.name, password: u.hy2Password }));
-  if (srv.shareEnabled !== false) {
+  if (actor.role === 'owner' && srv.shareEnabled !== false) {
     const shareClient = getServerShareClient(srv);
     users.push({ name: shareClient.name, password: shareClient.hy2Password });
   }
@@ -5365,6 +5506,8 @@ app.post('/api/users', (req: AuthedRequest, res) => {
     hy2Password: generateHysteriaPassword(18),
     trojanPassword: generateTrojanPassword(20),
     maxDevices: parsed.data.maxDevices ?? null,
+    subTitle: parsed.data.subTitle ? parsed.data.subTitle : null,
+    subUpdateIntervalHours: parsed.data.subUpdateIntervalHours ?? null,
     onHold: Boolean(parsed.data.onHold),
     onHoldDays: parsed.data.onHold ? parsed.data.onHoldDays ?? 30 : null,
     trafficResetStrategy: parsed.data.trafficResetStrategy || 'no_reset',
@@ -5471,6 +5614,11 @@ app.post('/api/users/bulk', (req: AuthedRequest, res) => {
   if (deletedUserIds.size > 0) {
     db.users = db.users.filter((u) => !deletedUserIds.has(u.id));
     db.subscriptions = db.subscriptions.filter((sub) => !deletedUserIds.has(sub.userId));
+    if (Array.isArray(db.driveLinks)) {
+      db.driveLinks = db.driveLinks.filter(
+        (item) => !(item.kind === 'user' && deletedUserIds.has(item.targetId))
+      );
+    }
     for (const key of Object.keys(db.userServerTraffic)) {
       const [uid] = key.split(':');
       if (deletedUserIds.has(uid)) {
@@ -5495,7 +5643,7 @@ app.post('/api/users/bulk', (req: AuthedRequest, res) => {
   res.json({ ok: true, updatedCount, skippedCount });
 });
 
-app.patch('/api/users/:id', (req: AuthedRequest, res) => {
+app.patch('/api/users/:id', async (req: AuthedRequest, res) => {
   const parsed = updateUserSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid update payload' });
@@ -5573,6 +5721,14 @@ app.patch('/api/users/:id', (req: AuthedRequest, res) => {
     user.maxDevices = parsed.data.maxDevices;
     changes.push(`maxDevices=${user.maxDevices ?? 'unlimited'}`);
   }
+  if (parsed.data.subTitle !== undefined) {
+    user.subTitle = parsed.data.subTitle && parsed.data.subTitle.trim() ? parsed.data.subTitle.trim() : null;
+    changes.push(`subTitle=${user.subTitle || 'default'}`);
+  }
+  if (parsed.data.subUpdateIntervalHours !== undefined) {
+    user.subUpdateIntervalHours = parsed.data.subUpdateIntervalHours ?? null;
+    changes.push(`subUpdateInterval=${user.subUpdateIntervalHours ?? 'default'}h`);
+  }
   if (parsed.data.onHold !== undefined) {
     user.onHold = parsed.data.onHold;
     if (!user.onHold) user.onHoldDays = null;
@@ -5632,6 +5788,7 @@ app.patch('/api/users/:id', (req: AuthedRequest, res) => {
     detail: changes.join(' · ') || 'No changes',
     outcome: 'success',
   });
+  await flushPersistence({ force: true, httpMethod: 'POST' });
 
   res.json({ user: serializeUserWithStatus(user, resolvePublicBaseUrl(req)) });
 });
@@ -5657,8 +5814,13 @@ app.delete('/api/users/:id', (req: AuthedRequest, res) => {
   const affectedServers = [...target.allowedServerIds];
   db.users.splice(idx, 1);
 
-  // Cascade: revoke & remove subscription + per-server traffic records
+  // Cascade: revoke & remove subscription + Drive link metadata + per-server traffic records
   db.subscriptions = db.subscriptions.filter((s) => s.userId !== target.id);
+  if (Array.isArray(db.driveLinks)) {
+    db.driveLinks = db.driveLinks.filter(
+      (item) => !(item.kind === 'user' && item.targetId === target.id)
+    );
+  }
   for (const key of Object.keys(db.userServerTraffic)) {
     if (key.startsWith(`${target.id}:`)) {
       delete db.userServerTraffic[key];
@@ -5814,7 +5976,7 @@ app.get('/api/subscriptions', (req: AuthedRequest, res) => {
   res.json({ subscriptions: list });
 });
 
-app.post('/api/users/:id/subscription/rotate', (req: AuthedRequest, res) => {
+app.post('/api/users/:id/subscription/rotate', async (req: AuthedRequest, res) => {
   const db = loadDb();
   const user = db.users.find((u) => u.id === req.params.id);
   if (!user) {
@@ -5839,10 +6001,11 @@ app.post('/api/users/:id/subscription/rotate', (req: AuthedRequest, res) => {
     detail: 'Rotated subscription token (old URL invalidated)',
     outcome: 'warning',
   });
+  await flushPersistence({ force: true, httpMethod: 'POST' });
   res.json({ subscription: toSubscriptionInfo(nextSub, user, resolvePublicBaseUrl(req)) });
 });
 
-app.delete('/api/users/:id/subscription', (req: AuthedRequest, res) => {
+app.delete('/api/users/:id/subscription', async (req: AuthedRequest, res) => {
   const db = loadDb();
   const user = db.users.find((u) => u.id === req.params.id);
   if (!user) {
@@ -5857,20 +6020,32 @@ app.delete('/api/users/:id/subscription', (req: AuthedRequest, res) => {
     res.status(403).json({ error: 'Недостаточно прав для отзыва подписок.' });
     return;
   }
+  const isDeleteMode = req.query.mode === 'delete';
+  if (isDeleteMode) {
+    resetSubscriptionDevices(user);
+    if (Array.isArray(db.driveLinks)) {
+      db.driveLinks = db.driveLinks.filter((d) => !(d.kind === 'user' && d.targetId === user.id));
+    }
+    rotateUserSubscriptionToken(user);
+  }
   const sub = revokeUserSubscriptionToken(user);
+  saveDb();
   addAudit({
     ...auditActor(req),
-    action: 'subscription.revoked',
+    action: isDeleteMode ? 'subscription.deleted' : 'subscription.revoked',
     target: user.name,
     objectType: 'subscription',
     objectId: sub.id,
-    detail: 'Revoked subscription token; client can no longer fetch configs',
+    detail: isDeleteMode
+      ? 'Deleted subscription link, cleared devices, invalidated token & removed Drive links metadata'
+      : 'Revoked subscription token; client can no longer fetch configs',
     outcome: 'warning',
   });
+  await flushPersistence({ force: true, httpMethod: 'POST' });
   res.json({ ok: true, subscription: toSubscriptionInfo(sub, user, resolvePublicBaseUrl(req)) });
 });
 
-app.delete('/api/users/:id/devices/:deviceId', (req: AuthedRequest, res) => {
+app.delete('/api/users/:id/devices/:deviceId', async (req: AuthedRequest, res) => {
   const db = loadDb();
   const user = db.users.find((u) => u.id === req.params.id);
   if (!user) {
@@ -5899,10 +6074,11 @@ app.delete('/api/users/:id/devices/:deviceId', (req: AuthedRequest, res) => {
     detail: `Removed bound device ${req.params.deviceId}`,
     outcome: 'success',
   });
+  await flushPersistence({ force: true, httpMethod: 'POST' });
   res.json({ ok: true, subscription: toSubscriptionInfo(sub, user, resolvePublicBaseUrl(req)) });
 });
 
-app.post('/api/users/:id/devices/reset', (req: AuthedRequest, res) => {
+app.post('/api/users/:id/devices/reset', async (req: AuthedRequest, res) => {
   const db = loadDb();
   const user = db.users.find((u) => u.id === req.params.id);
   if (!user) {
@@ -5927,7 +6103,180 @@ app.post('/api/users/:id/devices/reset', (req: AuthedRequest, res) => {
     detail: `Reset ${clearedCount} bound device(s) for subscription`,
     outcome: 'warning',
   });
+  await flushPersistence({ force: true, httpMethod: 'POST' });
   res.json({ ok: true, clearedCount, subscription: toSubscriptionInfo(sub, user, resolvePublicBaseUrl(req)) });
+});
+
+// =========================================================================
+// Google Drive Published Subscription Link Metadata (No OAuth tokens stored)
+// =========================================================================
+
+const driveLinkFormatEnum = z.enum(['happ_base64', 'links_txt', 'clash_yaml', 'singbox_json', 'bundle_json']);
+const driveLinkKindEnum = z.enum(['user', 'server', 'bundle']);
+const driveFileIdRegex = /^[A-Za-z0-9_-]{8,128}$/;
+
+const saveDriveLinkSchema = z.object({
+  kind: driveLinkKindEnum,
+  targetId: z.string().trim().min(1).max(128),
+  targetName: z.string().trim().min(1).max(120),
+  format: driveLinkFormatEnum,
+  driveFileId: z.string().trim().regex(driveFileIdRegex, 'Неверный идентификатор файла Google Drive.'),
+  folderId: z.string().trim().regex(driveFileIdRegex).nullable().optional(),
+  fileName: z.string().trim().min(1).max(160),
+  isPublic: z.boolean().default(true),
+});
+
+function buildDriveUrlsFromId(driveFileId: string) {
+  const encodedId = encodeURIComponent(driveFileId);
+  const directUrl = `https://drive.google.com/uc?export=download&id=${encodedId}`;
+  const altDirectUrl = `https://drive.usercontent.google.com/download?id=${encodedId}&export=download&confirm=t`;
+  const viewUrl = `https://drive.google.com/file/d/${encodedId}/view`;
+  const happDeepLink = `happ://add/${encodeURIComponent(directUrl)}`;
+  return { directUrl, altDirectUrl, viewUrl, happDeepLink };
+}
+
+function canAdminAccessDriveLink(
+  actor: NonNullable<AuthedRequest['adminAccount']>,
+  item: DrivePublishedLink,
+  db: ReturnType<typeof loadDb>
+): boolean {
+  if (actor.role === 'owner') return true;
+  if (item.kind === 'bundle') return false;
+  if (item.kind === 'server') return canAdminAccessServer(actor, item.targetId);
+  const user = db.users.find((u) => u.id === item.targetId);
+  return Boolean(user && canAdminAccessUser(actor, user));
+}
+
+app.get('/api/drive-links', (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const actor = req.adminAccount!;
+  const list = (db.driveLinks || [])
+    .filter((item) => canAdminAccessDriveLink(actor, item, db))
+    .slice()
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  res.json({ links: list });
+});
+
+app.post('/api/drive-links', (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  const parsed = saveDriveLinkSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Неверные данные ссылки Google Drive.' });
+    return;
+  }
+  const db = loadDb();
+  if (!Array.isArray(db.driveLinks)) db.driveLinks = [];
+
+  const { kind, targetId, targetName, format, driveFileId, folderId, fileName, isPublic } = parsed.data;
+  if (kind === 'bundle' && actor.role !== 'owner') {
+    res.status(403).json({ error: 'Публикация сводного экспорта панели доступна только владельцу.' });
+    return;
+  }
+  if (kind === 'server') {
+    const srv = db.servers.find((s) => s.id === targetId);
+    if (!srv) {
+      res.status(404).json({ error: 'Сервер не найден.' });
+      return;
+    }
+    if (!canAdminAccessServer(actor, srv.id)) {
+      res.status(403).json({ error: 'Нет доступа к этому серверу.' });
+      return;
+    }
+  }
+  if (kind === 'user') {
+    const user = db.users.find((u) => u.id === targetId);
+    if (!user) {
+      res.status(404).json({ error: 'Клиент не найден.' });
+      return;
+    }
+    if (!canAdminAccessUser(actor, user)) {
+      res.status(403).json({ error: 'Нет доступа к этому клиенту.' });
+      return;
+    }
+    if (!hasAdminPermission(actor, 'canManageSubscriptions')) {
+      res.status(403).json({ error: 'Недостаточно прав для публикации подписок.' });
+      return;
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const urls = buildDriveUrlsFromId(driveFileId);
+  const existing = db.driveLinks.find(
+    (item) => item.kind === kind && item.targetId === targetId && item.format === format
+  );
+
+  let record: DrivePublishedLink;
+  if (existing) {
+    existing.targetName = targetName;
+    existing.driveFileId = driveFileId;
+    existing.folderId = folderId ?? existing.folderId ?? null;
+    existing.fileName = fileName;
+    existing.directUrl = urls.directUrl;
+    existing.altDirectUrl = urls.altDirectUrl;
+    existing.viewUrl = urls.viewUrl;
+    existing.happDeepLink = urls.happDeepLink;
+    existing.isPublic = isPublic;
+    existing.updatedBy = actor.username;
+    existing.updatedAt = nowIso;
+    record = existing;
+  } else {
+    record = {
+      id: `drv-${crypto.randomBytes(6).toString('hex')}`,
+      kind,
+      targetId,
+      targetName,
+      format,
+      driveFileId,
+      folderId: folderId ?? null,
+      fileName,
+      ...urls,
+      isPublic,
+      updatedBy: actor.username,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    db.driveLinks.unshift(record);
+  }
+
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: 'drive_link.published',
+    target: `${targetName} (${format})`,
+    objectType: 'drive_link',
+    objectId: record.id,
+    detail: `Published ${fileName} to Google Drive (${driveFileId})`,
+    outcome: 'success',
+  });
+  res.status(existing ? 200 : 201).json({ link: record });
+});
+
+app.delete('/api/drive-links/:id', (req: AuthedRequest, res) => {
+  const db = loadDb();
+  const actor = req.adminAccount!;
+  if (!Array.isArray(db.driveLinks)) db.driveLinks = [];
+  const idx = db.driveLinks.findIndex((item) => item.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Запись Google Drive не найдена.' });
+    return;
+  }
+  const target = db.driveLinks[idx];
+  if (!canAdminAccessDriveLink(actor, target, db)) {
+    res.status(403).json({ error: 'Нет доступа к этой записи Google Drive.' });
+    return;
+  }
+  db.driveLinks.splice(idx, 1);
+  saveDb();
+  addAudit({
+    ...auditActor(req),
+    action: 'drive_link.removed',
+    target: target.fileName,
+    objectType: 'drive_link',
+    objectId: target.id,
+    detail: `Removed Google Drive link reference for ${target.targetName}`,
+    outcome: 'warning',
+  });
+  res.json({ ok: true });
 });
 
 // =========================================================================
@@ -6198,9 +6547,37 @@ app.get('/api/xray/config', (req: AuthedRequest, res) => {
     return;
   }
 
+  if (srv.nodeMode === 'external') {
+    res.json({
+      serverId: srv.id,
+      serverName: srv.name,
+      generatedConfig: '{}',
+      appliedConfig: null,
+      pendingChanges: false,
+      includedUsers: [],
+      excludedUsers: [],
+      backups: db.backups.map(({ configJson: _omit, ...rest }) => rest),
+      validation: {
+        valid: Boolean(srv.externalUriEncrypted),
+        mode: 'schema',
+        errors: srv.externalUriEncrypted ? [] : ['Ссылка внешнего узла отсутствует.'],
+        warnings: ['Внешний узел передаётся в подписку напрямую без генерации Xray-конфига.'],
+      },
+      xrayBinaryAvailable: detectXrayBinary().available,
+      lastAppliedAt: srv.lastSyncedAt || null,
+    });
+    return;
+  }
+
   const now = new Date();
+  const isOwner = actor.role === 'owner';
   const assignedUsers = db.users.filter((u) => u.allowedServerIds.includes(srv.id));
-  const cfgUsers = srv.shareEnabled !== false ? [...assignedUsers, getServerShareClient(srv)] : assignedUsers;
+  const visibleAssignedUsers = assignedUsers.filter((u) => canAdminAccessUser(actor, u));
+  const cfgUsers = isOwner
+    ? srv.shareEnabled !== false
+      ? [...assignedUsers, getServerShareClient(srv)]
+      : assignedUsers
+    : visibleAssignedUsers;
   const configObj = buildXrayConfig(
     cfgUsers,
     serverToPanelSettings(srv, db.settings),
@@ -6211,24 +6588,26 @@ app.get('/api/xray/config', (req: AuthedRequest, res) => {
   );
   const generatedConfig = JSON.stringify(configObj, null, 2);
   const validation = validateXrayConfig(configObj);
-  const includedUsers = assignedUsers
+  const includedUsers = visibleAssignedUsers
     .filter((u) => isUserEligibleForConfig(u, now))
     .map((u) => ({ id: u.id, name: u.name, uuid: u.uuid }));
-  const excludedUsers = assignedUsers
+  const excludedUsers = visibleAssignedUsers
     .filter((u) => !isUserEligibleForConfig(u, now))
     .map((u) => ({ id: u.id, name: u.name, reason: getUserStatus(u, now) }));
 
-  const appliedConfig = db.appliedConfigByServer[srv.id] || (srv.isPrimary ? db.appliedConfigJson : null);
+  const appliedConfig = isOwner
+    ? db.appliedConfigByServer[srv.id] || (srv.isPrimary ? db.appliedConfigJson : null)
+    : null;
 
   res.json({
     serverId: srv.id,
     serverName: srv.name,
     generatedConfig,
     appliedConfig,
-    pendingChanges: appliedConfig !== generatedConfig,
+    pendingChanges: isOwner ? appliedConfig !== generatedConfig : false,
     includedUsers,
     excludedUsers,
-    backups: db.backups.map(({ configJson: _omit, ...rest }) => rest),
+    backups: isOwner ? db.backups.map(({ configJson: _omit, ...rest }) => rest) : [],
     validation,
     xrayBinaryAvailable: detectXrayBinary().available,
     lastAppliedAt: db.lastAppliedByServer[srv.id] || db.lastAppliedAt,
@@ -6237,8 +6616,12 @@ app.get('/api/xray/config', (req: AuthedRequest, res) => {
 
 app.post('/api/xray/apply', (req: AuthedRequest, res) => {
   const db = loadDb();
-  const serverId = typeof req.body?.serverId === 'string' ? req.body.serverId : '';
-  const srv = db.servers.find((s) => s.id === serverId) || getPrimaryServer();
+  const serverId = typeof req.body?.serverId === 'string' ? req.body.serverId.trim() : '';
+  const srv = serverId ? db.servers.find((s) => s.id === serverId) : getPrimaryServer();
+  if (serverId && !srv) {
+    res.status(404).json({ error: 'Сервер не найден.' });
+    return;
+  }
   if (!srv) {
     res.status(400).json({ error: 'Сначала добавьте хотя бы один сервер.' });
     return;
@@ -6612,11 +6995,11 @@ app.delete('/api/backups/:id', requireOwner, (req: AuthedRequest, res) => {
   res.json({ ok: true, id: removed.id });
 });
 
-app.get('/api/export/vps-files', (_req, res) => {
+app.get('/api/export/vps-files', requireOwner, (_req, res) => {
   res.json({ files: listVpsBundleFiles() });
 });
 
-app.get('/api/export/python-repo', async (req: AuthedRequest, res) => {
+app.get('/api/export/python-repo', requireOwner, async (req: AuthedRequest, res) => {
   try {
     const zipBuffer = await buildVpsBundleZip();
     addAudit({
@@ -6635,6 +7018,11 @@ app.get('/api/export/python-repo', async (req: AuthedRequest, res) => {
     const msg = err instanceof Error ? err.message : 'Failed to build VPS zip archive';
     res.status(500).json({ error: msg });
   }
+});
+
+// Return clean JSON 404 for unmatched /api routes instead of HTML fallback
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API-маршрут не найден.' });
 });
 
 // =========================================================================

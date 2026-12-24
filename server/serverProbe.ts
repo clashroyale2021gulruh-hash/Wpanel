@@ -108,10 +108,13 @@ export function isBlockedMetadataUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return true;
-    const h = parsed.hostname.toLowerCase();
+    const h = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     if (h === '169.254.169.254' || h === 'metadata.google.internal' || h === 'metadata.goog') {
       return true;
     }
+    // Block IPv4-mapped IPv6 link-local/metadata and integer/hex IP encodings
+    if (h.startsWith('::ffff:169.254.') || h.startsWith('::ffff:a9fe:')) return true;
+    if (/^(?:0x[0-9a-f]+|\d+)$/i.test(h)) return true;
     return false;
   } catch {
     return true;
@@ -252,6 +255,7 @@ export async function probeRemoteAgent(
     const res = await fetch(targetUrl, {
       method: 'GET',
       headers,
+      redirect: 'manual',
       signal: controller.signal,
     });
     const latencyMs = Math.max(1, Date.now() - start);

@@ -268,6 +268,9 @@ export interface UserSubscriptionInfo {
   lastUserAgent: string | null;
   fetchCount: number;
   rotatedAt: string | null;
+  subTitle?: string | null;
+  subUpdateIntervalHours?: number | null;
+  userUpdatedAt?: string | null;
 }
 
 export interface VpnUser {
@@ -289,6 +292,8 @@ export interface VpnUser {
   hy2Password: string;
   trojanPassword?: string;
   maxDevices: number | null;
+  subTitle?: string | null;
+  subUpdateIntervalHours?: number | null;
   onHold: boolean;
   onHoldDays: number | null;
   trafficResetStrategy?: TrafficResetStrategy;
@@ -597,6 +602,7 @@ export interface AuthStatus {
   permissions?: AdminPermissions;
   limits?: AdminLimits;
   encryptionEnvConfigured?: boolean;
+  persistence?: 'local' | 'blobs' | 'ephemeral';
 }
 
 export interface DashboardData {
@@ -820,10 +826,33 @@ export interface BackupsOverview {
   lastBackupAt: string | null;
 }
 
+export type DriveLinkKind = 'user' | 'server' | 'bundle';
+export type DriveLinkFormat = 'happ_base64' | 'links_txt' | 'clash_yaml' | 'singbox_json' | 'bundle_json';
+
+export interface DrivePublishedLink {
+  id: string;
+  kind: DriveLinkKind;
+  targetId: string;
+  targetName: string;
+  format: DriveLinkFormat;
+  driveFileId: string;
+  folderId: string | null;
+  fileName: string;
+  directUrl: string;
+  altDirectUrl: string;
+  viewUrl: string;
+  happDeepLink: string;
+  isPublic: boolean;
+  updatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type NavSection =
   | 'dashboard'
   | 'users'
   | 'subscriptions'
+  | 'drive'
   | 'servers'
   | 'admins'
   | 'config'

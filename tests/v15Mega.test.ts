@@ -362,3 +362,58 @@ test('renderPublicSubPage hides protocol tabs when only a single protocol is pre
   assert.equal(html.includes('id="proto-tabs"'), false);
   assert.equal(html.includes('id="country-tabs"'), true);
 });
+
+test('isPrivateOrLocalIp blocks IPv4-mapped IPv6, numeric/hex/octal IPs, and metadata hosts', async () => {
+  const { isPrivateOrLocalIp } = await import('../server/v15Mega.ts');
+  assert.equal(isPrivateOrLocalIp('::ffff:127.0.0.1'), true);
+  assert.equal(isPrivateOrLocalIp('::ffff:169.254.169.254'), true);
+  assert.equal(isPrivateOrLocalIp('::ffff:7f00:1'), true);
+  assert.equal(isPrivateOrLocalIp('::ffff:a9fe:a9fe'), true);
+  assert.equal(isPrivateOrLocalIp('2130706433'), true);
+  assert.equal(isPrivateOrLocalIp('0x7f000001'), true);
+  assert.equal(isPrivateOrLocalIp('0177.0.0.1'), true);
+  assert.equal(isPrivateOrLocalIp('metadata.google.internal'), true);
+  assert.equal(isPrivateOrLocalIp('1.1.1.1'), false);
+  assert.equal(isPrivateOrLocalIp('example.com'), false);
+});
+
+test('isBlockedMetadataUrl blocks IPv4-mapped IPv6 and integer IP encodings', async () => {
+  const { isBlockedMetadataUrl } = await import('../server/serverProbe.ts');
+  assert.equal(isBlockedMetadataUrl('http://[::ffff:169.254.169.254]/latest/meta-data/'), true);
+  assert.equal(isBlockedMetadataUrl('http://[::ffff:a9fe:a9fe]/latest/meta-data/'), true);
+  assert.equal(isBlockedMetadataUrl('http://2852039166/latest/meta-data/'), true);
+  assert.equal(isBlockedMetadataUrl('https://node.example.org/health'), false);
+});
+
+test('store persistence adapter supports mode reporting, sync hook, and awaited flush', async () => {
+  const {
+    flushPersistence,
+    getPersistenceMode,
+    setPersistenceAdapter,
+    syncPersistenceBeforeRequest,
+  } = await import('../server/store.ts');
+  let synced = 0;
+  let flushed = 0;
+  setPersistenceAdapter({
+    getMode: () => 'blobs',
+    syncBeforeRequest: async () => {
+      synced += 1;
+    },
+    flush: async () => {
+      flushed += 1;
+      return { ok: false, mode: 'blobs', error: 'simulated failure' };
+    },
+  });
+  try {
+    assert.equal(getPersistenceMode(), 'blobs');
+    await syncPersistenceBeforeRequest();
+    assert.equal(synced, 1);
+    const res = await flushPersistence({ force: true, httpMethod: 'POST' });
+    assert.equal(flushed, 1);
+    assert.equal(res.ok, false);
+    assert.equal(res.mode, 'blobs');
+  } finally {
+    setPersistenceAdapter(null);
+  }
+});
+

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import net from 'node:net';
 import type {
   AccentPreset,
@@ -140,20 +141,51 @@ export function parseBulkUsersInput(
   return { rows, errors };
 }
 
-function isPrivateOrLocalIp(host: string): boolean {
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 10 || a === 127 || a === 0) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+export function isPrivateOrLocalIp(host: string): boolean {
   const lower = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!lower) return true;
   if (lower === 'localhost' || lower.endsWith('.local') || lower.endsWith('.internal')) return true;
-  if (lower === '::1' || lower === '0.0.0.0' || lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd')) {
-    return true;
-  }
+  if (lower === 'metadata.google.internal' || lower === 'metadata.goog') return true;
+  // Block single-number/hex/octal IPv4 obfuscation (e.g. 2130706433, 0x7f000001, 0177.0.0.1)
+  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(lower)) return true;
+  if (/^\d+(?:\.\d+){1,3}$/.test(lower) && !net.isIPv4(lower)) return true;
+  if (lower.split('.').some((seg) => /^0\d+$/.test(seg) || /^0x/i.test(seg))) return true;
   if (net.isIPv4(lower)) {
-    const [a, b] = lower.split('.').map(Number);
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
+    return isPrivateOrReservedIpv4(lower);
+  }
+  if (net.isIPv6(lower)) {
+    if (lower === '::1' || lower === '::' || lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd')) {
+      return true;
+    }
+    if (lower.startsWith('::ffff:')) {
+      const mapped = lower.slice('::ffff:'.length);
+      if (net.isIPv4(mapped)) return isPrivateOrReservedIpv4(mapped);
+      // Hex form like ::ffff:7f00:1 or ::ffff:a9fe:a9fe
+      const hexParts = mapped.split(':');
+      if (hexParts.length === 2 && /^[0-9a-f]{1,4}$/.test(hexParts[0]) && /^[0-9a-f]{1,4}$/.test(hexParts[1])) {
+        const hi = parseInt(hexParts[0], 16);
+        const lo = parseInt(hexParts[1], 16);
+        const ipv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+        return isPrivateOrReservedIpv4(ipv4);
+      }
+      return true;
+    }
+    return false;
   }
   return false;
 }
@@ -174,6 +206,29 @@ export function validateWebhookUrl(
     return { ok: false, error: 'Локальные и приватные адреса заблокированы в целях безопасности.' };
   }
   return { ok: true, url: parsed };
+}
+
+export async function validateWebhookUrlAsync(
+  rawUrl: string
+): Promise<{ ok: true; url: URL } | { ok: false; error: string }> {
+  const syncCheck = validateWebhookUrl(rawUrl);
+  if (!syncCheck.ok) return syncCheck;
+  const host = syncCheck.url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (net.isIP(host)) return syncCheck;
+  try {
+    const records = await dns.lookup(host, { all: true });
+    if (!records.length) {
+      return { ok: false, error: 'Не удалось разрешить домен.' };
+    }
+    for (const rec of records) {
+      if (isPrivateOrLocalIp(rec.address)) {
+        return { ok: false, error: 'Домен указывает на локальный или приватный IP-адрес.' };
+      }
+    }
+  } catch {
+    return { ok: false, error: 'Домен недоступен (ошибка DNS).' };
+  }
+  return syncCheck;
 }
 
 export function maskWebhookUrl(rawUrl: string): string {

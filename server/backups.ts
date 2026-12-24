@@ -32,6 +32,7 @@ export function getBackupConfig() {
     process.env.SERVERLESS === 'true' ||
     Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
   const baseDataDir =
+    process.env.PANEL_DATA_DIR?.trim() ||
     process.env.DATA_DIR?.trim() ||
     (isServerless ? path.join(os.tmpdir(), 'vpn-panel-data') : path.join(process.cwd(), 'data'));
   const dir = path.resolve(process.env.BACKUP_DIR?.trim() || path.join(baseDataDir, 'backups'));
@@ -307,7 +308,8 @@ function uploadViaSftp(
   fileName: string
 ): { status: BackupRemoteStatus; error: string | null } {
   const host = process.env.BACKUP_SFTP_HOST?.trim() || '';
-  const port = String(Number(process.env.BACKUP_SFTP_PORT || 22));
+  const portNum = Number(process.env.BACKUP_SFTP_PORT || 22);
+  const port = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? String(portNum) : '22';
   const user = process.env.BACKUP_SFTP_USER?.trim() || '';
   const keyPath = process.env.BACKUP_SFTP_KEY_PATH?.trim() || '';
   const remoteDir = (process.env.BACKUP_SFTP_REMOTE_DIR || '/backups/xray-panel').replace(/\/+$/, '');
@@ -315,11 +317,15 @@ function uploadViaSftp(
   if (!host || !user || !keyPath) {
     return { status: 'local_only', error: null };
   }
+  if (/[\r\n\0"']/.test(remoteDir) || /[\r\n\0"']/.test(filePath) || /[\r\n\0]/.test(host) || /[\r\n\0]/.test(user)) {
+    return { status: 'failed', error: 'Invalid SFTP path or host characters.' };
+  }
 
   const batchFile = path.join(os.tmpdir(), `xray-sftp-${crypto.randomBytes(6).toString('hex')}.batch`);
   try {
-    const remotePath = `${remoteDir}/${path.basename(fileName)}`;
-    fs.writeFileSync(batchFile, `put ${filePath} ${remotePath}\n`, { mode: 0o600 });
+    const safeRemoteName = path.basename(fileName).replace(/[^a-zA-Z0-9._-]/g, '');
+    const remotePath = `${remoteDir}/${safeRemoteName}`;
+    fs.writeFileSync(batchFile, `put "${filePath}" "${remotePath}"\n`, { mode: 0o600 });
     execFileSync(
       'sftp',
       ['-i', keyPath, '-P', port, '-o', 'StrictHostKeyChecking=accept-new', '-o', 'BatchMode=yes', '-b', batchFile, `${user}@${host}`],

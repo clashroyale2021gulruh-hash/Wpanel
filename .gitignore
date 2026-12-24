@@ -9,3 +9,7 @@ coverage/
 
 # Local Netlify folder
 .netlify
+
+# Runtime data (private keys, owner database, sessions, backups)
+data/
+server.js

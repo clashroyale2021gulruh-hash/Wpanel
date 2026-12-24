@@ -16,6 +16,7 @@ import {
 import { api, type UserWithMeta } from '../api';
 import type {
   AccessSquad,
+  DrivePublishedLink,
   ProtocolType,
   ServicePlan,
   SubProfile,
@@ -32,6 +33,7 @@ import {
   getStatusLabel,
 } from '../utils';
 import { ConfirmModal } from './ConfirmModal';
+import { GoogleDrivePublishCard } from './GoogleDrivePublishButton';
 import { Sheet, Skeleton } from './ui';
 
 interface UsersViewProps {
@@ -47,6 +49,13 @@ interface UsersViewProps {
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   welcomeMessageTemplate?: string;
+  driveLinks?: DrivePublishedLink[];
+  driveToken?: string | null;
+  driveUserEmail?: string | null;
+  isSigningInDrive?: boolean;
+  onDriveSignIn?: () => Promise<string | null>;
+  onDriveUnauthorized?: () => void;
+  onRefreshDriveLinks?: () => Promise<void>;
 }
 
 const STATUS_TABS: Array<{ id: 'all' | 'expiring' | UserStatus; label: string }> = [
@@ -111,6 +120,13 @@ export function UsersView({
   onRefresh,
   onNotify,
   welcomeMessageTemplate,
+  driveLinks = [],
+  driveToken = null,
+  driveUserEmail = null,
+  isSigningInDrive = false,
+  onDriveSignIn,
+  onDriveUnauthorized,
+  onRefreshDriveLinks,
 }: UsersViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'expiring' | UserStatus>('all');
@@ -135,6 +151,8 @@ export function UsersView({
   const [selectedServers, setSelectedServers] = useState<string[]>([]);
   const [protocol, setProtocol] = useState<ProtocolType>('vless-reality');
   const [maxDevices, setMaxDevices] = useState('');
+  const [subTitle, setSubTitle] = useState('');
+  const [subUpdateInterval, setSubUpdateInterval] = useState('');
   const [onHold, setOnHold] = useState(false);
   const [onHoldDays, setOnHoldDays] = useState('30');
   const [resetStrategy, setResetStrategy] = useState<TrafficResetStrategy>('no_reset');
@@ -195,9 +213,15 @@ export function UsersView({
     }
   };
 
+  const getUserDriveLink = (userId: string) => {
+    const matches = driveLinks.filter((d) => d.kind === 'user' && d.targetId === userId);
+    return matches.find((d) => d.format === 'happ_base64') || matches[0] || null;
+  };
+
   const copyWelcomeMessage = async (u: UserWithMeta) => {
-    const subUrl = u.subscription?.subscriptionUrl || '';
-    const happUrl = subUrl ? `happ://add/${subUrl}` : '';
+    const drv = getUserDriveLink(u.id);
+    const subUrl = drv?.directUrl || u.subscription?.subscriptionUrl || '';
+    const happUrl = drv?.happDeepLink || (subUrl ? `happ://add/${encodeURIComponent(subUrl)}` : '');
     const template =
       welcomeMessageTemplate ||
       'Привет, {name}!\n\nТвой VPN-доступ готов:\n• Лимит трафика: {limit}\n• Срок: {expires}\n\nСсылка подписки:\n{sub_url}\n\nОткрыть в Happ:\n{happ_url}';
@@ -208,7 +232,7 @@ export function UsersView({
       .replaceAll('{sub_url}', subUrl)
       .replaceAll('{happ_url}', happUrl);
     await copyText('welcome-msg', text);
-    onNotify('Приветственное сообщение скопировано.');
+    onNotify(drv ? 'Приветственное сообщение (Google Drive) скопировано.' : 'Приветственное сообщение скопировано.');
   };
 
   useEffect(() => {
@@ -369,6 +393,8 @@ export function UsersView({
     setSelectedServers(servers.slice(0, 1).map((s) => s.id));
     setProtocol(allowedProtocols[0] || 'vless-reality');
     setMaxDevices('');
+    setSubTitle('');
+    setSubUpdateInterval('');
     setOnHold(false);
     setOnHoldDays('30');
     setResetStrategy('no_reset');
@@ -391,6 +417,8 @@ export function UsersView({
     setSelectedServers([...(user.allowedServerIds || [])]);
     setProtocol(user.protocol || 'vless-reality');
     setMaxDevices(user.maxDevices ? String(user.maxDevices) : '');
+    setSubTitle(user.subTitle || '');
+    setSubUpdateInterval(user.subUpdateIntervalHours ? String(user.subUpdateIntervalHours) : '');
     setOnHold(Boolean(user.onHold));
     setOnHoldDays(user.onHoldDays ? String(user.onHoldDays) : '30');
     setResetStrategy(user.trafficResetStrategy || 'no_reset');
@@ -420,6 +448,11 @@ export function UsersView({
     }
 
     const parsedDevices = maxDevices.trim() === '' ? null : Math.max(1, Math.round(Number(maxDevices)));
+    const parsedSubTitle = subTitle.trim() === '' ? null : subTitle.trim().slice(0, 25);
+    const parsedSubInterval =
+      subUpdateInterval.trim() === ''
+        ? null
+        : Math.max(1, Math.min(168, Math.round(Number(subUpdateInterval) || 1)));
     const parsedOnHoldDays = onHold ? Math.max(1, Math.round(Number(onHoldDays) || 30)) : null;
 
     setSaving(true);
@@ -434,6 +467,8 @@ export function UsersView({
           allowedServerIds: selectedServers,
           protocol,
           maxDevices: parsedDevices,
+          subTitle: parsedSubTitle,
+          subUpdateIntervalHours: parsedSubInterval,
           onHold,
           onHoldDays: parsedOnHoldDays,
           trafficResetStrategy: resetStrategy,
@@ -460,6 +495,8 @@ export function UsersView({
               allowedServerIds: selectedServers,
               protocol,
               maxDevices: parsedDevices,
+              subTitle: parsedSubTitle,
+              subUpdateIntervalHours: parsedSubInterval,
               onHold,
               onHoldDays: parsedOnHoldDays,
               trafficResetStrategy: resetStrategy,
@@ -492,6 +529,8 @@ export function UsersView({
           allowedServerIds: selectedServers,
           protocol,
           maxDevices: parsedDevices,
+          subTitle: parsedSubTitle,
+          subUpdateIntervalHours: parsedSubInterval,
           onHold,
           onHoldDays: parsedOnHoldDays,
           trafficResetStrategy: resetStrategy,
@@ -623,7 +662,7 @@ export function UsersView({
       u.onHold ? 'да' : 'нет',
       u.maxDevices ? `${u.subscription?.deviceCount ?? 0}/${u.maxDevices}` : `${u.subscription?.deviceCount ?? 0}/∞`,
       (u.allowedServerIds || []).length,
-      u.subscription?.subscriptionUrl || '',
+      getUserDriveLink(u.id)?.directUrl || u.subscription?.subscriptionUrl || '',
       u.notes || '',
     ]);
     const csv = `\uFEFF${[headers, ...rows].map((row) => row.map(csvCell).join(',')).join('\n')}`;
@@ -640,6 +679,9 @@ export function UsersView({
   };
 
   const buildClientMessage = (cfg: UserConfigPayload): string => {
+    const drv = getUserDriveLink(cfg.userId);
+    const primaryUrl = drv?.directUrl || cfg.subscriptionUrl;
+    const primaryHapp = drv?.happDeepLink || cfg.happDeepLink;
     const lines = [
       `VPN доступ — ${cfg.name}`,
       `Серверов доступно: ${cfg.vlessLinks.length}`,
@@ -648,8 +690,8 @@ export function UsersView({
         : null,
       '',
       `Личный кабинет и QR: ${cfg.subPageUrl}`,
-      `Быстрый импорт в Happ: ${cfg.happDeepLink}`,
-      `Ссылка подписки: ${cfg.subscriptionUrl}`,
+      `Быстрый импорт в Happ: ${primaryHapp}`,
+      `Ссылка подписки${drv ? ' (Google Drive)' : ''}: ${primaryUrl}`,
     ].filter((line): line is string => line !== null);
     return lines.join('\n');
   };
@@ -720,6 +762,7 @@ export function UsersView({
       onNotify(`Удалён «${deleteTarget.name}», подписка отозвана, синк ${res.syncedServers} серв.`);
       if (configDrawer?.userId === deleteTarget.id) setConfigDrawer(null);
       if (detailUserId === deleteTarget.id) setDetailUserId(null);
+      setSelectedIds((prev) => prev.filter((id) => id !== deleteTarget.id));
       setDeleteTarget(null);
       await onRefresh();
     } catch (err) {
@@ -796,6 +839,9 @@ export function UsersView({
                             ? configDrawer.hysteria2ServerYaml
                             : configDrawer.vlessLinks.map((x) => x.link).join('\n\n');
 
+            const activeDriveLink = getUserDriveLink(configDrawer.userId);
+            const primarySubUrl = activeDriveLink?.directUrl || configDrawer.subscriptionUrl;
+            const primaryHappLink = activeDriveLink?.happDeepLink || configDrawer.happDeepLink;
             return (
               <div className="space-y-4">
                 <div className="glass small flex flex-col items-center p-5">
@@ -828,7 +874,7 @@ export function UsersView({
                 </div>
 
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <a href={configDrawer.happDeepLink} className="liquid-btn sm block">
+                  <a href={primaryHappLink} className="liquid-btn sm block">
                     Открыть в Happ
                   </a>
                   <button
@@ -856,7 +902,7 @@ export function UsersView({
                 <div>
                   <div className="liquid-label mb-1.5">Быстрый импорт в клиент</div>
                   <div className="flex flex-wrap gap-1.5">
-                    {buildClientDeepLinks(configDrawer.subscriptionUrl, configDrawer.name).clients.map((c) => (
+                    {buildClientDeepLinks(primarySubUrl, configDrawer.name).clients.map((c) => (
                       <a key={c.id} href={c.href} className="liquid-chip">
                         {c.label}
                       </a>
@@ -865,18 +911,20 @@ export function UsersView({
                 </div>
 
                 <div>
-                  <div className="mb-1.5 flex items-center justify-between">
-                    <span className="liquid-label">Единая ссылка подписки</span>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="liquid-label">
+                      {activeDriveLink ? 'Единая ссылка подписки · Google Drive' : 'Единая ссылка подписки'}
+                    </span>
                     <button
                       type="button"
-                      onClick={() => copyText('sub', configDrawer.subscriptionUrl)}
-                      className="liquid-chip"
+                      onClick={() => copyText('sub', primarySubUrl)}
+                      className="liquid-chip on"
                     >
                       {copiedKey === 'sub' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                       {copiedKey === 'sub' ? 'Скопировано' : 'Копировать'}
                     </button>
                   </div>
-                  <input readOnly value={configDrawer.subscriptionUrl} className="liquid-input font-mono text-[12px]" />
+                  <input readOnly value={primarySubUrl} className="liquid-input font-mono text-[12px]" />
                   {configDrawer.onHold && (
                     <p className="liquid-muted mt-1 text-[12px]">
                       Отложенный старт: срок {configDrawer.onHoldDays || 30} дн. начнётся при первом запросе подписки.
@@ -888,6 +936,28 @@ export function UsersView({
                     </p>
                   )}
                 </div>
+
+                {onDriveSignIn && onDriveUnauthorized && onRefreshDriveLinks && (
+                  <GoogleDrivePublishCard
+                    payload={{
+                      kind: 'user',
+                      targetId: configDrawer.userId,
+                      targetName: configDrawer.name,
+                      happSubscriptionText: configDrawer.happSubscriptionText,
+                      allLinksText: configDrawer.allLinks.map((l) => l.link).join('\n'),
+                      clashYaml: configDrawer.clashYaml,
+                      singboxJson: configDrawer.singboxJson,
+                    }}
+                    driveLinks={driveLinks}
+                    driveToken={driveToken}
+                    driveUserEmail={driveUserEmail}
+                    isSigningIn={isSigningInDrive}
+                    onSignIn={onDriveSignIn}
+                    onDriveUnauthorized={onDriveUnauthorized}
+                    onRefreshDriveLinks={onRefreshDriveLinks}
+                    onNotify={onNotify}
+                  />
+                )}
 
                 <div>
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -1109,6 +1179,61 @@ export function UsersView({
                   >
                     ∞
                   </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="glass small space-y-3 p-3.5">
+              <div>
+                <div className="text-[14px] font-medium">Отображение и обновление в Happ</div>
+                <div className="liquid-dim text-[12px]">
+                  Индивидуальное название подписки и частота автообновления (пусто = общие настройки панели).
+                </div>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="liquid-field">
+                  <span>Название в Happ (до 25 символов)</span>
+                  <input
+                    type="text"
+                    maxLength={25}
+                    value={subTitle}
+                    onChange={(e) => setSubTitle(e.target.value)}
+                    placeholder="Например, VIP Europe"
+                    className="liquid-input"
+                  />
+                </label>
+                <div>
+                  <label className="liquid-field">
+                    <span>Автообновление (часов, 1–168)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={168}
+                      value={subUpdateInterval}
+                      onChange={(e) => setSubUpdateInterval(e.target.value)}
+                      placeholder="По умолчанию"
+                      className="liquid-input tabular-nums"
+                    />
+                  </label>
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {[1, 2, 6, 12, 24].map((h) => (
+                      <button
+                        key={h}
+                        type="button"
+                        onClick={() => setSubUpdateInterval(String(h))}
+                        className={`liquid-chip py-0.5 text-[11px] tabular-nums ${subUpdateInterval === String(h) ? 'on' : ''}`}
+                      >
+                        {h} ч
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setSubUpdateInterval('')}
+                      className={`liquid-chip py-0.5 text-[11px] ${subUpdateInterval === '' ? 'on' : ''}`}
+                    >
+                      Общ.
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1552,16 +1677,20 @@ export function UsersView({
             VLESS-Reality, VMess, Shadowsocks 2022, Hysteria2, Clash, sing-box и Happ.
           </p>
           <div className="flex flex-wrap gap-2">
-            {detailUser.subscription?.subscriptionUrl && (
-              <button
-                type="button"
-                onClick={() => copyText('detail-sub', detailUser.subscription!.subscriptionUrl)}
-                className="liquid-btn"
-              >
-                <Copy className="h-4 w-4" />
-                Копировать ссылку
-              </button>
-            )}
+            {(detailUser.subscription?.subscriptionUrl || getUserDriveLink(detailUser.id)) && (() => {
+              const drv = getUserDriveLink(detailUser.id);
+              const url = drv?.directUrl || detailUser.subscription!.subscriptionUrl;
+              return (
+                <button
+                  type="button"
+                  onClick={() => copyText('detail-sub', url)}
+                  className="liquid-btn"
+                >
+                  <Copy className="h-4 w-4" />
+                  {drv ? 'Копировать (Google Drive)' : 'Копировать ссылку'}
+                </button>
+              );
+            })()}
             <button type="button" onClick={() => openConfig(detailUser)} className="liquid-btn ghost">
               <QrCode className="h-4 w-4" />
               QR и протоколы

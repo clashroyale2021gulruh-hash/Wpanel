@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Activity, Check, Copy, Download, ExternalLink, Filter, Flag, Globe, Link2, PenLine, Plus, QrCode, RefreshCw, Trash2 } from 'lucide-react';
+import { Activity, Check, Copy, Download, ExternalLink, Filter, Flag, Globe, Link2, Pause, PenLine, Play, Plus, QrCode, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api';
-import type { AdminRole, ExternalSubscriptionSource, ServerSharePayload, VpnServer } from '../types';
+import type { AdminRole, DrivePublishedLink, ExternalSubscriptionSource, ServerSharePayload, VpnServer } from '../types';
 import {
   buildClientDeepLinks,
   downloadTextFile,
@@ -11,6 +11,7 @@ import {
   getMetricsSourceLabel,
 } from '../utils';
 import { ConfirmModal } from './ConfirmModal';
+import { GoogleDrivePublishCard } from './GoogleDrivePublishButton';
 import { Sheet } from './ui';
 
 interface ServersViewProps {
@@ -24,6 +25,13 @@ interface ServersViewProps {
   onConsumeInitial?: () => void;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
+  driveLinks?: DrivePublishedLink[];
+  driveToken?: string | null;
+  driveUserEmail?: string | null;
+  isSigningInDrive?: boolean;
+  onDriveSignIn?: () => Promise<string | null>;
+  onDriveUnauthorized?: () => void;
+  onRefreshDriveLinks?: () => Promise<void>;
 }
 
 const REALITY_SNI_PRESETS = [
@@ -47,6 +55,13 @@ export function ServersView({
   onConsumeInitial,
   onRefresh,
   onNotify,
+  driveLinks = [],
+  driveToken = null,
+  driveUserEmail = null,
+  isSigningInDrive = false,
+  onDriveSignIn,
+  onDriveUnauthorized,
+  onRefreshDriveLinks,
 }: ServersViewProps) {
   const isOwner = role === 'owner';
   const allowImport = isOwner || Boolean(canImportNodes);
@@ -681,6 +696,26 @@ export function ServersView({
     }
   };
 
+  const handleToggleServerEnabled = async (srv: VpnServer) => {
+    setBusyId(`toggle:${srv.id}`);
+    const nextEnabled = !srv.enabled;
+    try {
+      await api.updateServer(srv.id, { enabled: nextEnabled });
+      await onRefresh();
+      onNotify(
+        nextEnabled
+          ? `Сервер «${srv.name}» снова включён в подписки.`
+          : srv.nodeMode === 'external'
+            ? `Сервер «${srv.name}» остановлен в подписках (внешний узел больше не выдаётся клиентам).`
+            : `Сервер «${srv.name}» приостановлен и исключён из подписок.`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось изменить статус сервера.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const openHy2Yaml = async (srv: VpnServer) => {
     setBusyId(`hy2:${srv.id}`);
     try {
@@ -1292,7 +1327,14 @@ export function ServersView({
                       ? shareModal.clashYaml
                       : shareModal.singboxJson;
 
-        const clientLinks = buildClientDeepLinks(shareModal.subscriptionUrl, shareModal.serverName);
+        const serverDriveMatches = driveLinks.filter(
+          (d) => d.kind === 'server' && d.targetId === shareModal.serverId
+        );
+        const activeServerDriveLink =
+          serverDriveMatches.find((d) => d.format === 'happ_base64') || serverDriveMatches[0] || null;
+        const primaryShareUrl = activeServerDriveLink?.directUrl || shareModal.subscriptionUrl;
+        const primaryShareHapp = activeServerDriveLink?.happDeepLink || shareModal.happDeepLink;
+        const clientLinks = buildClientDeepLinks(primaryShareUrl, shareModal.serverName);
 
         return (
           <Sheet
@@ -1334,7 +1376,7 @@ export function ServersView({
               </div>
 
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <a href={shareModal.happDeepLink} className="liquid-btn sm block">
+                <a href={primaryShareHapp} className="liquid-btn sm block">
                   Открыть в Happ
                 </a>
                 <a
@@ -1361,10 +1403,22 @@ export function ServersView({
 
               <div>
                 <div className="mb-1.5 flex items-center justify-between gap-2">
-                  <span className="liquid-label">Ссылка подписки сервера</span>
+                  <span className="liquid-label">
+                    {activeServerDriveLink
+                      ? 'Ссылка подписки сервера · Google Drive'
+                      : 'Ссылка подписки сервера'}
+                  </span>
                   <button
                     type="button"
-                    onClick={() => copyShareText('url', shareModal.subscriptionUrl, 'Ссылка подписки скопирована')}
+                    onClick={() =>
+                      copyShareText(
+                        'url',
+                        primaryShareUrl,
+                        activeServerDriveLink
+                          ? 'Ссылка Google Drive скопирована'
+                          : 'Ссылка подписки скопирована'
+                      )
+                    }
                     className="liquid-chip on"
                   >
                     {shareCopied === 'url' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
@@ -1373,15 +1427,37 @@ export function ServersView({
                 </div>
                 <input
                   readOnly
-                  value={shareModal.subscriptionUrl}
+                  value={primaryShareUrl}
                   className="liquid-input font-mono text-[12px]"
                 />
-                {!shareModal.shareEnabled && (
+                {!shareModal.shareEnabled && !activeServerDriveLink && (
                   <p className="mt-1 text-[12px] text-[var(--ink-2)]">
                     Доступ по ссылке сейчас отключён — клиенты получат 404.
                   </p>
                 )}
               </div>
+
+              {onDriveSignIn && onDriveUnauthorized && onRefreshDriveLinks && (
+                <GoogleDrivePublishCard
+                  payload={{
+                    kind: 'server',
+                    targetId: shareModal.serverId,
+                    targetName: shareModal.serverName,
+                    happSubscriptionText: shareModal.happSubscriptionText,
+                    allLinksText: shareModal.allLinks.map((l) => l.link).join('\n'),
+                    clashYaml: shareModal.clashYaml,
+                    singboxJson: shareModal.singboxJson,
+                  }}
+                  driveLinks={driveLinks}
+                  driveToken={driveToken}
+                  driveUserEmail={driveUserEmail}
+                  isSigningIn={isSigningInDrive}
+                  onSignIn={onDriveSignIn}
+                  onDriveUnauthorized={onDriveUnauthorized}
+                  onRefreshDriveLinks={onRefreshDriveLinks}
+                  onNotify={onNotify}
+                />
+              )}
 
               <div className="glass small flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
                 <div className="flex items-center gap-3">
@@ -2198,6 +2274,21 @@ export function ServersView({
           </button>
           <button
             type="button"
+            disabled={busyId === `toggle:${detailServer.id}`}
+            onClick={() => void handleToggleServerEnabled(detailServer)}
+            className={`liquid-btn sm ${detailServer.enabled ? 'ghost' : ''}`}
+          >
+            {detailServer.enabled ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+            {busyId === `toggle:${detailServer.id}`
+              ? 'Обновление…'
+              : detailServer.enabled
+                ? detailServer.nodeMode === 'external'
+                  ? 'Остановить в подписках'
+                  : 'Остановить'
+                : 'Включить'}
+          </button>
+          <button
+            type="button"
             disabled={busyId === `hc:${detailServer.id}`}
             onClick={() => handleHealthCheck(detailServer)}
             className="liquid-btn ghost sm"
@@ -2558,8 +2649,8 @@ export function ServersView({
                   )}
                 </div>
                 <span className="liquid-status">
-                  <span className={`liquid-dot ${healthy ? '' : 'off'}`} />
-                  {getHealthLabel(srv.healthStatus)}
+                  <span className={`liquid-dot ${!srv.enabled || !healthy ? 'off' : ''}`} />
+                  {!srv.enabled ? 'Остановлен' : getHealthLabel(srv.healthStatus)}
                 </span>
               </div>
 
@@ -2588,20 +2679,36 @@ export function ServersView({
                 </button>
                 <button
                   type="button"
+                  disabled={busyId === `toggle:${srv.id}`}
+                  onClick={() => void handleToggleServerEnabled(srv)}
+                  className={`liquid-chip ${!srv.enabled ? 'on' : ''}`}
+                  title={
+                    srv.nodeMode === 'external'
+                      ? 'Внешний узел: пауза сразу убирает его из всех подписок'
+                      : 'Остановить или включить сервер'
+                  }
+                >
+                  {srv.enabled ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                  {srv.enabled ? 'Остановить' : 'Включить'}
+                </button>
+                <button
+                  type="button"
                   disabled={busyId === `hc:${srv.id}`}
                   onClick={() => handleHealthCheck(srv)}
                   className="liquid-chip"
                 >
                   {busyId === `hc:${srv.id}` ? 'Проверка…' : 'Проверить'}
                 </button>
-                <button
-                  type="button"
-                  disabled={busyId === `sync:${srv.id}`}
-                  onClick={() => handleSync(srv)}
-                  className="liquid-chip"
-                >
-                  {busyId === `sync:${srv.id}` ? 'Синхронизация…' : 'Синк'}
-                </button>
+                {srv.nodeMode !== 'external' && (
+                  <button
+                    type="button"
+                    disabled={busyId === `sync:${srv.id}`}
+                    onClick={() => handleSync(srv)}
+                    className="liquid-chip"
+                  >
+                    {busyId === `sync:${srv.id}` ? 'Синхронизация…' : 'Синк'}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {

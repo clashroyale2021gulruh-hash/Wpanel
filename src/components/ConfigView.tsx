@@ -347,7 +347,7 @@ export function ConfigView({
                   key={idx}
                   className={
                     line.kind === 'add'
-                      ? 'bg-[rgba(94,230,193,0.12)] text-[var(--accent)] px-3.5 py-0.5 whitespace-pre'
+                      ? 'bg-[color-mix(in_srgb,var(--accent)_14%,transparent)] text-[var(--accent)] px-3.5 py-0.5 whitespace-pre'
                       : line.kind === 'del'
                         ? 'bg-[rgba(255,255,255,0.05)] text-[var(--ink-3)] line-through px-3.5 py-0.5 whitespace-pre'
                         : 'px-3.5 py-0.5 text-[var(--ink-2)] whitespace-pre'

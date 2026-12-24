@@ -18,6 +18,8 @@ Netlify автоматически подхватывает `netlify.toml`:
 - Функции бэкенда: `netlify/functions` (`/api/*` и `/sub/*`)
 
 ## Важно про хранение данных на Netlify
-Функции Netlify работают в serverless-режиме с временным диском (`/tmp/vpn-panel-data`).
-- Вход по `ADMIN_USERNAME` и `ADMIN_PASSWORD` работает всегда после каждого холодного старта.
-- Для **постоянного** хранения клиентов, серверов, подписок и логов используйте `docker-compose.yml`, `render.yaml`, `railway.json` или VPS из папки `vps-deploy/`.
+Оба адаптера Netlify (`netlify/functions/api.ts` и `netlify/server/index.ts`) используют **Netlify Blobs (`consistency: 'strong'`)** для сохранения базы владельца, клиентов, серверов, сессий и ключа шифрования между запросами, контейнерами и холодными стартами.
+
+- После каждого обновления кода выполните **Deploys → Trigger deploy → Clear cache and deploy site**, чтобы Netlify подхватил новую сборку.
+- Если в сайте Netlify не включён Netlify Blobs, экран создания владельца вернёт ошибку **503** вместо ложного успеха. В этом случае включите Netlify Blobs **или** задайте `ADMIN_USERNAME`, `ADMIN_PASSWORD` и `ENCRYPTION_KEY` в **Environment variables**.
+- Для собственного сервера с обычным диском также доступны `docker-compose.yml`, `render.yaml`, `railway.json` и папка `vps-deploy/`.

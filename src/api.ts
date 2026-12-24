@@ -10,6 +10,9 @@ import type {
   BackupRecord,
   BackupsOverview,
   DashboardData,
+  DriveLinkFormat,
+  DriveLinkKind,
+  DrivePublishedLink,
   ExternalSubscriptionSource,
   InviteCode,
   LinkDiagnosticReport,
@@ -76,7 +79,10 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
     if (res.status === 401 && url !== '/api/auth/login' && url !== '/api/auth/setup') {
       memorySessionToken = null;
     }
-    let message = `Ошибка запроса (${res.status})`;
+    let message =
+      res.status === 404
+        ? 'Сервер API не найден (404). Проверьте деплой и маршрутизацию /api/*.'
+        : `Ошибка запроса (${res.status})`;
     let code: string | undefined;
     try {
       const data = await res.json();
@@ -529,6 +535,8 @@ export const api = {
     allowedServerIds: string[];
     protocol: ProtocolType;
     maxDevices?: number | null;
+    subTitle?: string | null;
+    subUpdateIntervalHours?: number | null;
     onHold?: boolean;
     onHoldDays?: number | null;
     trafficResetStrategy?: TrafficResetStrategy;
@@ -551,6 +559,8 @@ export const api = {
       allowedServerIds?: string[];
       protocol?: ProtocolType;
       maxDevices?: number | null;
+      subTitle?: string | null;
+      subUpdateIntervalHours?: number | null;
       onHold?: boolean;
       onHoldDays?: number | null;
       trafficResetStrategy?: TrafficResetStrategy;
@@ -606,9 +616,9 @@ export const api = {
       `/api/users/${encodeURIComponent(userId)}/subscription/rotate`,
       { method: 'POST' }
     ),
-  revokeSubscription: (userId: string) =>
+  revokeSubscription: (userId: string, mode: 'revoke' | 'delete' = 'revoke') =>
     request<{ ok: boolean; subscription: UserSubscriptionInfo }>(
-      `/api/users/${encodeURIComponent(userId)}/subscription`,
+      `/api/users/${encodeURIComponent(userId)}/subscription${mode === 'delete' ? '?mode=delete' : ''}`,
       { method: 'DELETE' }
     ),
   removeUserDevice: (userId: string, deviceId: string) =>
@@ -621,6 +631,25 @@ export const api = {
       `/api/users/${encodeURIComponent(userId)}/devices/reset`,
       { method: 'POST' }
     ),
+
+  // Google Drive published subscription metadata (tokens stay strictly in browser memory)
+  listDriveLinks: () => request<{ links: DrivePublishedLink[] }>('/api/drive-links'),
+  saveDriveLink: (payload: {
+    kind: DriveLinkKind;
+    targetId: string;
+    targetName: string;
+    format: DriveLinkFormat;
+    driveFileId: string;
+    folderId?: string | null;
+    fileName: string;
+    isPublic: boolean;
+  }) =>
+    request<{ link: DrivePublishedLink }>('/api/drive-links', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteDriveLink: (id: string) =>
+    request<{ ok: boolean }>(`/api/drive-links/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   // Settings & Xray
   getSettings: () => request<{ settings: SafeSettings }>('/api/settings'),

@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Copy, Download, ExternalLink, Search, Smartphone, Trash2 } from 'lucide-react';
+import { Check, Cloud, Copy, Download, ExternalLink, Search, Smartphone, Trash2 } from 'lucide-react';
 import { api } from '../api';
-import type { SubProfile, UserConfigPayload, UserSubscriptionInfo } from '../types';
+import type { DrivePublishedLink, SubProfile, UserConfigPayload, UserSubscriptionInfo } from '../types';
 import { buildClientDeepLinks, detectClientApp, downloadTextFile, formatRelativeTime, getStatusLabel } from '../utils';
 import { ConfirmModal } from './ConfirmModal';
+import { GoogleDrivePublishCard } from './GoogleDrivePublishButton';
 import { Sheet } from './ui';
 
 interface SubscriptionsViewProps {
@@ -12,6 +13,13 @@ interface SubscriptionsViewProps {
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   embedded?: boolean;
   onBack?: () => void;
+  driveLinks?: DrivePublishedLink[];
+  driveToken?: string | null;
+  driveUserEmail?: string | null;
+  isSigningInDrive?: boolean;
+  onDriveSignIn?: () => Promise<string | null>;
+  onDriveUnauthorized?: () => void;
+  onRefreshDriveLinks?: () => Promise<void>;
 }
 
 type PreviewTab = 'happ' | 'all' | 'vless' | 'vmess' | 'trojan' | 'ss' | 'hysteria2' | 'clash' | 'singbox';
@@ -33,6 +41,13 @@ export function SubscriptionsView({
   onNotify,
   embedded = false,
   onBack,
+  driveLinks = [],
+  driveToken = null,
+  driveUserEmail = null,
+  isSigningInDrive = false,
+  onDriveSignIn,
+  onDriveUnauthorized,
+  onRefreshDriveLinks,
 }: SubscriptionsViewProps) {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<SubFilter>('all');
@@ -40,6 +55,10 @@ export function SubscriptionsView({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [rotateTarget, setRotateTarget] = useState<UserSubscriptionInfo | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<UserSubscriptionInfo | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<UserSubscriptionInfo | null>(null);
+  const [happEditTarget, setHappEditTarget] = useState<UserSubscriptionInfo | null>(null);
+  const [happTitleInput, setHappTitleInput] = useState('');
+  const [happIntervalInput, setHappIntervalInput] = useState('');
   const [busy, setBusy] = useState(false);
 
   const [previewPayload, setPreviewPayload] = useState<UserConfigPayload | null>(null);
@@ -117,6 +136,14 @@ export function SubscriptionsView({
       return (a.userName || '').localeCompare(b.userName || '', 'ru');
     });
 
+  const getUserDriveLink = (userId: string) => {
+    const matches = driveLinks.filter((d) => d.kind === 'user' && d.targetId === userId);
+    return matches.find((d) => d.format === 'happ_base64') || matches[0] || null;
+  };
+
+  const getPrimarySubUrl = (sub: UserSubscriptionInfo) =>
+    getUserDriveLink(sub.userId)?.directUrl || sub.subscriptionUrl;
+
   const exportableSubs = filtered.filter((s) => !s.revoked && Boolean(s.subscriptionUrl));
 
   const handleCopyAllSubs = async () => {
@@ -124,7 +151,7 @@ export function SubscriptionsView({
       onNotify('Нет активных ссылок для копирования.', 'error');
       return;
     }
-    const text = exportableSubs.map((s) => `${s.userName || s.userId}: ${s.subscriptionUrl}`).join('\n');
+    const text = exportableSubs.map((s) => `${s.userName || s.userId}: ${getPrimarySubUrl(s)}`).join('\n');
     try {
       await navigator.clipboard.writeText(text);
       onNotify(`Скопировано ссылок: ${exportableSubs.length}`);
@@ -138,7 +165,7 @@ export function SubscriptionsView({
       onNotify('Нет активных ссылок для экспорта.', 'error');
       return;
     }
-    const text = exportableSubs.map((s) => `${s.userName || s.userId}: ${s.subscriptionUrl}`).join('\n');
+    const text = exportableSubs.map((s) => `${s.userName || s.userId}: ${getPrimarySubUrl(s)}`).join('\n');
     downloadTextFile(`vpn-subscriptions-${new Date().toISOString().slice(0, 10)}.txt`, text, 'text/plain;charset=utf-8');
     onNotify(`Экспортировано ссылок: ${exportableSubs.length}`);
   };
@@ -185,12 +212,57 @@ export function SubscriptionsView({
     if (!revokeTarget) return;
     setBusy(true);
     try {
-      await api.revokeSubscription(revokeTarget.userId);
+      await api.revokeSubscription(revokeTarget.userId, 'revoke');
       onNotify(`Подписка отозвана: ${revokeTarget.userName}.`);
       setRevokeTarget(null);
       await onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Ошибка отзыва.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmDeleteSubscription = async () => {
+    if (!deleteTarget) return;
+    setBusy(true);
+    try {
+      await api.revokeSubscription(deleteTarget.userId, 'delete');
+      onNotify(`Подписка удалена, устройства сброшены: ${deleteTarget.userName}.`);
+      setDeleteTarget(null);
+      await onRefresh();
+      await onRefreshDriveLinks?.();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Ошибка удаления подписки.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openHappEdit = (sub: UserSubscriptionInfo) => {
+    setHappEditTarget(sub);
+    setHappTitleInput(sub.subTitle || '');
+    setHappIntervalInput(sub.subUpdateIntervalHours ? String(sub.subUpdateIntervalHours) : '');
+  };
+
+  const saveHappSettings = async () => {
+    if (!happEditTarget) return;
+    setBusy(true);
+    try {
+      const nextTitle = happTitleInput.trim() === '' ? null : happTitleInput.trim().slice(0, 25);
+      const nextInterval =
+        happIntervalInput.trim() === ''
+          ? null
+          : Math.max(1, Math.min(168, Math.round(Number(happIntervalInput) || 1)));
+      await api.updateUser(happEditTarget.userId, {
+        subTitle: nextTitle,
+        subUpdateIntervalHours: nextInterval,
+      });
+      onNotify(`Настройки Happ сохранены для «${happEditTarget.userName || happEditTarget.userId}».`);
+      setHappEditTarget(null);
+      await onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось сохранить настройки Happ.', 'error');
     } finally {
       setBusy(false);
     }
@@ -395,30 +467,55 @@ export function SubscriptionsView({
                         {sub.deviceCount ?? 0}/{sub.maxDevices ?? '∞'} устр.
                       </>
                     )}
+                    {sub.subTitle ? ` · «${sub.subTitle}»` : ''}
+                    {sub.subUpdateIntervalHours ? ` · авто ${sub.subUpdateIntervalHours} ч` : ''}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {!sub.revoked && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => copyText(sub.id, sub.subscriptionUrl)}
-                        className="liquid-chip on"
-                      >
-                        {copiedId === sub.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                        {copiedId === sub.id ? 'Готово' : 'Копировать'}
-                      </button>
-                      <a
-                        href={getPortalUrl(sub.subscriptionUrl)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="liquid-chip"
-                        title="Открыть портал клиента"
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />
-                      </a>
-                    </>
-                  )}
+                  {!sub.revoked && (() => {
+                    const drv = getUserDriveLink(sub.userId);
+                    const primaryUrl = drv?.directUrl || sub.subscriptionUrl;
+                    const driveStale =
+                      Boolean(drv && sub.userUpdatedAt && Date.parse(sub.userUpdatedAt) > Date.parse(drv.updatedAt));
+                    return (
+                      <>
+                        {driveStale && (
+                          <button
+                            type="button"
+                            onClick={() => openPreview(sub)}
+                            className="liquid-chip py-0.5 text-[10px]"
+                            title="Подписка в панели обновилась — перевыгрузите файл на Google Drive"
+                          >
+                            Drive устарел
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => copyText(sub.id, primaryUrl)}
+                          className="liquid-chip on"
+                          title={drv ? `Скопировать ссылку Google Drive (${drv.fileName})` : 'Скопировать ссылку панели'}
+                        >
+                          {copiedId === sub.id ? (
+                            <Check className="h-3.5 w-3.5" />
+                          ) : drv ? (
+                            <Cloud className="h-3.5 w-3.5" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                          {copiedId === sub.id ? 'Готово' : drv ? 'Drive' : 'Копировать'}
+                        </button>
+                        <a
+                          href={getPortalUrl(sub.subscriptionUrl)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="liquid-chip"
+                          title="Открыть портал клиента"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </a>
+                      </>
+                    );
+                  })()}
                   <button
                     type="button"
                     onClick={() => setDevicesUserId(sub.userId)}
@@ -428,6 +525,9 @@ export function SubscriptionsView({
                   >
                     <Smartphone className="h-3.5 w-3.5" />
                     {sub.deviceCount ?? 0}/{sub.maxDevices ?? '∞'}
+                  </button>
+                  <button type="button" onClick={() => openHappEdit(sub)} className="liquid-chip">
+                    Happ
                   </button>
                   <button type="button" onClick={() => openPreview(sub)} className="liquid-chip">
                     Форматы
@@ -440,6 +540,9 @@ export function SubscriptionsView({
                       Отозвать
                     </button>
                   )}
+                  <button type="button" onClick={() => setDeleteTarget(sub)} className="liquid-chip">
+                    Удалить
+                  </button>
                 </div>
               </div>
             );
@@ -481,14 +584,19 @@ export function SubscriptionsView({
         }
       >
         {previewPayload && (() => {
+          const previewDriveLink = selectedProfileId ? null : getUserDriveLink(previewPayload.userId);
           const activeSubUrl = selectedProfileId
             ? `${previewPayload.subscriptionUrl}${previewPayload.subscriptionUrl.includes('?') ? '&' : '?'}profile=${encodeURIComponent(selectedProfileId)}`
-            : previewPayload.subscriptionUrl;
-          const activePortalUrl = getPortalUrl(activeSubUrl);
+            : previewDriveLink?.directUrl || previewPayload.subscriptionUrl;
+          const activePortalUrl = getPortalUrl(
+            selectedProfileId
+              ? `${previewPayload.subscriptionUrl}${previewPayload.subscriptionUrl.includes('?') ? '&' : '?'}profile=${encodeURIComponent(selectedProfileId)}`
+              : previewPayload.subscriptionUrl
+          );
           const deepLinks = buildClientDeepLinks(activeSubUrl, previewPayload.name);
           const activeHappLink = selectedProfileId
             ? `happ://add/${encodeURIComponent(activeSubUrl)}`
-            : previewPayload.happDeepLink;
+            : previewDriveLink?.happDeepLink || previewPayload.happDeepLink;
           return (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -575,6 +683,28 @@ export function SubscriptionsView({
               ))}
             </div>
 
+            {onDriveSignIn && onDriveUnauthorized && onRefreshDriveLinks && (
+              <GoogleDrivePublishCard
+                payload={{
+                  kind: 'user',
+                  targetId: previewPayload.userId,
+                  targetName: previewPayload.name,
+                  happSubscriptionText: previewPayload.happSubscriptionText,
+                  allLinksText: previewPayload.allLinks.map((l) => l.link).join('\n'),
+                  clashYaml: previewPayload.clashYaml,
+                  singboxJson: previewPayload.singboxJson,
+                }}
+                driveLinks={driveLinks}
+                driveToken={driveToken}
+                driveUserEmail={driveUserEmail}
+                isSigningIn={isSigningInDrive}
+                onSignIn={onDriveSignIn}
+                onDriveUnauthorized={onDriveUnauthorized}
+                onRefreshDriveLinks={onRefreshDriveLinks}
+                onNotify={onNotify}
+              />
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap gap-1.5">
                 {([
@@ -633,6 +763,83 @@ export function SubscriptionsView({
         onConfirm={confirmRevoke}
         onCancel={() => setRevokeTarget(null)}
       />
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title={`Удалить подписку «${deleteTarget?.userName || ''}»?`}
+        description="Старая ссылка и токен будут полностью аннулированы, привязанные устройства сброшены, а запись ссылки Google Drive удалена из панели."
+        confirmLabel="Удалить подписку"
+        cancelLabel="Отмена"
+        busy={busy}
+        onConfirm={confirmDeleteSubscription}
+        onCancel={() => setDeleteTarget(null)}
+      />
+
+      <Sheet
+        open={Boolean(happEditTarget)}
+        onClose={() => !busy && setHappEditTarget(null)}
+        center
+        title={happEditTarget ? `Happ · ${happEditTarget.userName || happEditTarget.userId}` : ''}
+        description="Индивидуальное название подписки и автообновление (часов)."
+      >
+        <div className="space-y-3.5">
+          <label className="liquid-field">
+            <span>Название подписки в Happ (до 25 символов)</span>
+            <input
+              type="text"
+              maxLength={25}
+              value={happTitleInput}
+              onChange={(e) => setHappTitleInput(e.target.value)}
+              placeholder="По умолчанию из настроек панели"
+              className="liquid-input"
+            />
+          </label>
+          <div>
+            <label className="liquid-field">
+              <span>Автообновление (часов, 1–168)</span>
+              <input
+                type="number"
+                min={1}
+                max={168}
+                value={happIntervalInput}
+                onChange={(e) => setHappIntervalInput(e.target.value)}
+                placeholder="По умолчанию"
+                className="liquid-input tabular-nums"
+              />
+            </label>
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {[1, 2, 6, 12, 24].map((h) => (
+                <button
+                  key={h}
+                  type="button"
+                  onClick={() => setHappIntervalInput(String(h))}
+                  className={`liquid-chip py-1 text-[11px] tabular-nums ${happIntervalInput === String(h) ? 'on' : ''}`}
+                >
+                  {h} ч
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => setHappIntervalInput('')}
+                className={`liquid-chip py-1 text-[11px] ${happIntervalInput === '' ? 'on' : ''}`}
+              >
+                Общее
+              </button>
+            </div>
+          </div>
+          <p className="liquid-dim text-[12px]">
+            Изменения сразу применяются к ссылке подписки панели (/api/sub/…). Если вы используете статическую ссылку Google Drive — перевыгрузите файл на Диск после сохранения.
+          </p>
+          <div className="flex gap-2">
+            <button type="button" disabled={busy} onClick={() => void saveHappSettings()} className="liquid-btn block">
+              Сохранить
+            </button>
+            <button type="button" disabled={busy} onClick={() => setHappEditTarget(null)} className="liquid-btn ghost block">
+              Отмена
+            </button>
+          </div>
+        </div>
+      </Sheet>
 
       {devicesSub && (() => {
         const devices = devicesSub.devices || [];

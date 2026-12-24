@@ -11,6 +11,7 @@ import type {
   AuditEntry,
   BackupRecord,
   ConfigBackup,
+  DrivePublishedLink,
   ExternalSubscriptionSource,
   HealthStatus,
   InviteCode,
@@ -267,6 +268,7 @@ export interface DatabaseState {
   users: VpnUser[];
   userServerTraffic: Record<string, UserServerTrafficRecord>;
   subscriptions: StoredSubscription[];
+  driveLinks?: DrivePublishedLink[];
   appliedConfigJson: string | null;
   appliedConfigByServer: Record<string, string>;
   lastAppliedAt: string | null;
@@ -299,11 +301,53 @@ let dbState: DatabaseState | null = null;
 let lastDbMtimeMs = 0;
 let lastDbSize = 0;
 
+export type PersistenceMode = 'local' | 'blobs' | 'ephemeral';
+
+export interface PersistenceFlushResult {
+  ok: boolean;
+  mode: PersistenceMode;
+  error?: string;
+}
+
+export interface PersistenceAdapter {
+  getMode: () => PersistenceMode;
+  syncBeforeRequest: () => Promise<void>;
+  flush: (opts?: { force?: boolean; httpMethod?: string }) => Promise<PersistenceFlushResult>;
+}
+
 type PersistHook = (file: 'panel-db.json' | 'sessions.json', payload: string) => void;
 let persistHook: PersistHook | null = null;
+let persistenceAdapter: PersistenceAdapter | null = null;
 
 export function setPersistHook(hook: PersistHook | null) {
   persistHook = hook;
+}
+
+export function setPersistenceAdapter(adapter: PersistenceAdapter | null) {
+  persistenceAdapter = adapter;
+}
+
+export function getPersistenceMode(): PersistenceMode {
+  if (persistenceAdapter) return persistenceAdapter.getMode();
+  return IS_SERVERLESS ? 'ephemeral' : 'local';
+}
+
+export async function syncPersistenceBeforeRequest(): Promise<void> {
+  if (!persistenceAdapter) return;
+  await persistenceAdapter.syncBeforeRequest();
+}
+
+export async function flushPersistence(opts?: {
+  force?: boolean;
+  httpMethod?: string;
+}): Promise<PersistenceFlushResult> {
+  if (!persistenceAdapter) {
+    return {
+      ok: true,
+      mode: IS_SERVERLESS ? 'ephemeral' : 'local',
+    };
+  }
+  return persistenceAdapter.flush(opts);
 }
 
 function ensureDirs() {
@@ -1117,42 +1161,44 @@ export function replaceDbStateForRestore(
 }
 
 function loadSessions() {
-  if (fs.existsSync(SESSIONS_FILE)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8')) as Partial<StoredSession>[];
-      const now = Date.now();
-      const db = loadDb();
-      const validAdminById = new Map(db.admins.filter((a) => a.enabled).map((a) => [a.id, a]));
-      const beforeLen = Array.isArray(parsed) ? parsed.length : 0;
-      sessions = Array.isArray(parsed)
-        ? parsed
-            .filter(
-              (s) =>
-                typeof s.tokenHash === 'string' &&
-                typeof s.expiresAt === 'number' &&
-                s.expiresAt > now &&
-                typeof s.adminId === 'string' &&
-                validAdminById.has(s.adminId)
-            )
-            .map((s) => {
-              const admin = validAdminById.get(s.adminId!)!;
-              return {
-                tokenHash: s.tokenHash!,
-                adminId: admin.id,
-                username: admin.username,
-                role: admin.role,
-                createdAt: s.createdAt || now,
-                expiresAt: s.expiresAt!,
-                ip: s.ip || 'unknown',
-              };
-            })
-        : [];
-      if (sessions.length !== beforeLen) {
-        saveSessions();
-      }
-    } catch {
-      sessions = [];
+  if (!fs.existsSync(SESSIONS_FILE)) {
+    sessions = [];
+    return;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8')) as Partial<StoredSession>[];
+    const now = Date.now();
+    const db = loadDb();
+    const validAdminById = new Map(db.admins.filter((a) => a.enabled).map((a) => [a.id, a]));
+    const beforeLen = Array.isArray(parsed) ? parsed.length : 0;
+    sessions = Array.isArray(parsed)
+      ? parsed
+          .filter(
+            (s) =>
+              typeof s.tokenHash === 'string' &&
+              typeof s.expiresAt === 'number' &&
+              s.expiresAt > now &&
+              typeof s.adminId === 'string' &&
+              validAdminById.has(s.adminId)
+          )
+          .map((s) => {
+            const admin = validAdminById.get(s.adminId!)!;
+            return {
+              tokenHash: s.tokenHash!,
+              adminId: admin.id,
+              username: admin.username,
+              role: admin.role,
+              createdAt: s.createdAt || now,
+              expiresAt: s.expiresAt!,
+              ip: s.ip || 'unknown',
+            };
+          })
+      : [];
+    if (sessions.length !== beforeLen) {
+      saveSessions();
     }
+  } catch {
+    sessions = [];
   }
 }
 
@@ -1454,6 +1500,9 @@ export function toSubscriptionInfo(
     lastUserAgent: sub.lastUserAgent,
     fetchCount: sub.fetchCount,
     rotatedAt: sub.rotatedAt,
+    subTitle: user.subTitle ?? null,
+    subUpdateIntervalHours: user.subUpdateIntervalHours ?? null,
+    userUpdatedAt: user.updatedAt || null,
   };
 }
 
@@ -1513,10 +1562,21 @@ export function resetSubscriptionDevices(user: VpnUser): { clearedCount: number;
   return { clearedCount, sub };
 }
 
+function pruneFailedLoginMap(now: number) {
+  if (failedLoginAttempts.size <= 500) return;
+  for (const [key, list] of failedLoginAttempts.entries()) {
+    const fresh = list.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
+    if (fresh.length === 0) failedLoginAttempts.delete(key);
+    else failedLoginAttempts.set(key, fresh);
+  }
+}
+
 export function checkLoginRateLimit(ip: string): { allowed: boolean; retryAfterSeconds: number } {
   const now = Date.now();
+  pruneFailedLoginMap(now);
   const attempts = (failedLoginAttempts.get(ip) || []).filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
-  failedLoginAttempts.set(ip, attempts);
+  if (attempts.length > 0) failedLoginAttempts.set(ip, attempts);
+  else failedLoginAttempts.delete(ip);
   if (attempts.length >= RATE_LIMIT_MAX_ATTEMPTS) {
     const oldest = attempts[0];
     const retryAfterSeconds = Math.max(1, Math.ceil((RATE_LIMIT_WINDOW_MS - (now - oldest)) / 1000));
@@ -1527,6 +1587,7 @@ export function checkLoginRateLimit(ip: string): { allowed: boolean; retryAfterS
 
 export function recordFailedLogin(ip: string) {
   const now = Date.now();
+  pruneFailedLoginMap(now);
   const attempts = (failedLoginAttempts.get(ip) || []).filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
   attempts.push(now);
   failedLoginAttempts.set(ip, attempts);

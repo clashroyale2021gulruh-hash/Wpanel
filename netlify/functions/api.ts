@@ -1,11 +1,11 @@
 // Netlify Functions entry point: runs the Express API (server.ts) via serverless-http.
-// Local disk in /tmp is ephemeral on AWS Lambda/Netlify Functions and multiple containers
-// can serve requests simultaneously. We use strong-consistency Netlify Blobs for:
+// Uses strong-consistency Netlify Blobs for:
 //   1. encryption-key  (stable ENCRYPTION_KEY across cold starts)
 //   2. panel-db.json   (owner account, admins, users, servers, plans, settings)
 //   3. sessions.json   (active login sessions across reloads and containers)
 // Every invocation syncs from Blobs before handling the request and awaits all writes
-// to Blobs before returning the HTTP response so no state is ever lost on freeze.
+// to Blobs before returning. If a Blobs write fails during owner setup, flush() returns
+// { ok: false } so the API fails loudly with HTTP 503 instead of silently losing state.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,6 +16,7 @@ const DATA_DIR = '/tmp/panel-data';
 process.env.PANEL_DATA_DIR = DATA_DIR;
 process.env.BACKUP_DIR ||= path.join(DATA_DIR, 'backups');
 process.env.PANEL_API_ONLY = '1';
+process.env.SERVERLESS = 'true';
 process.env.NODE_ENV ||= 'production';
 
 const STORE_NAME = 'panel-data';
@@ -41,10 +42,25 @@ let initialized: Promise<{
 
 const lastSynced = new Map<PersistedFile, string>();
 const pendingWrites = new Map<PersistedFile, string>();
+let currentBlobs: BlobsStore | null = null;
+let currentBlobsAvailable = false;
+let currentHttpMethod = 'GET';
 let requestChain: Promise<unknown> = Promise.resolve();
 
 function getBlobsStore(): BlobsStore {
   return getStore({ name: STORE_NAME, consistency: 'strong' });
+}
+
+function normalizeEventHeaders(event: LambdaLikeEvent): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (event && event.headers && typeof event.headers === 'object') {
+    for (const [k, v] of Object.entries(event.headers)) {
+      if (typeof v === 'string') {
+        out[k.toLowerCase()] = v;
+      }
+    }
+  }
+  return out;
 }
 
 function writeAtomicLocal(file: PersistedFile, content: string) {
@@ -106,35 +122,61 @@ async function syncFromBlobs(blobs: BlobsStore, storeMod: StoreModule): Promise<
   }
 }
 
-async function flushPendingWrites(blobs: BlobsStore, httpMethod: string): Promise<void> {
-  if (pendingWrites.size === 0) return;
+async function flushPendingWrites(
+  opts?: { force?: boolean; httpMethod?: string }
+): Promise<{ ok: boolean; mode: 'local' | 'blobs' | 'ephemeral'; error?: string }> {
+  if (!currentBlobsAvailable || !currentBlobs) {
+    if (pendingWrites.size > 0 && opts?.force) {
+      return {
+        ok: false,
+        mode: 'ephemeral',
+        error: 'Netlify Blobs недоступен для этого запуска функции.',
+      };
+    }
+    return { ok: true, mode: 'ephemeral' };
+  }
+
+  if (pendingWrites.size === 0) {
+    return { ok: true, mode: 'blobs' };
+  }
+
+  const blobs = currentBlobs;
   const entries = Array.from(pendingWrites.entries());
   pendingWrites.clear();
 
-  const isReadMethod = httpMethod === 'GET' || httpMethod === 'HEAD' || httpMethod === 'OPTIONS';
-  const tasks: Array<Promise<unknown>> = [];
+  const method = (opts?.httpMethod || currentHttpMethod || 'GET').toUpperCase();
+  const isReadMethod = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+  const errors: string[] = [];
 
-  for (const [file, payload] of entries) {
-    if (file === 'panel-db.json') {
-      const existing = lastSynced.get('panel-db.json');
-      const incomingHasPw = dbJsonHasOwnerPassword(payload);
-      // Never let a read-only request or cold blank DB overwrite a configured owner account.
-      if (existing && dbJsonHasOwnerPassword(existing) && !incomingHasPw) {
-        continue;
+  await Promise.all(
+    entries.map(async ([file, payload]) => {
+      if (file === 'panel-db.json') {
+        const existing = lastSynced.get('panel-db.json');
+        const incomingHasPw = dbJsonHasOwnerPassword(payload);
+        // Never let a read-only request or cold blank DB overwrite a configured owner account.
+        if (existing && dbJsonHasOwnerPassword(existing) && !incomingHasPw) {
+          return;
+        }
+        if (isReadMethod && !incomingHasPw && !opts?.force) {
+          return;
+        }
       }
-      if (isReadMethod && !incomingHasPw) {
-        continue;
-      }
-    }
-    lastSynced.set(file, payload);
-    tasks.push(
-      blobs.set(file, payload).catch((err) => {
+      try {
+        await blobs.set(file, payload);
+        // Only mark as synced AFTER Netlify Blobs confirms durable write.
+        lastSynced.set(file, payload);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
         console.error(`[netlify-blobs] Failed to persist ${file}:`, err);
-      })
-    );
-  }
+        errors.push(`${file}: ${msg}`);
+      }
+    })
+  );
 
-  await Promise.all(tasks);
+  if (errors.length > 0) {
+    return { ok: false, mode: 'blobs', error: errors.join('; ') };
+  }
+  return { ok: true, mode: 'blobs' };
 }
 
 async function initRuntime(blobs: BlobsStore | null) {
@@ -149,14 +191,23 @@ async function initRuntime(blobs: BlobsStore | null) {
         }
       }
 
-      // Dynamic imports guarantee PANEL_DATA_DIR and ENCRYPTION_KEY are set before store.ts loads.
+      // Dynamic imports guarantee PANEL_DATA_DIR, SERVERLESS, and ENCRYPTION_KEY are set before store.ts loads.
       const storeMod = await import('../../server/store.ts');
       storeMod.setPersistHook((file, payload) => {
         pendingWrites.set(file, payload);
       });
+      storeMod.setPersistenceAdapter({
+        getMode: () => (currentBlobsAvailable && currentBlobs ? 'blobs' : 'ephemeral'),
+        syncBeforeRequest: async () => {
+          // Already synced before invoking serverlessHandler.
+        },
+        flush: (opts) => flushPendingWrites(opts),
+      });
 
       const { app } = await import('../../server.ts');
-      const handler = serverless(app);
+      const handler = serverless(app, {
+        basePath: '/.netlify/functions/api',
+      });
       return { handler, storeMod };
     })().catch((err) => {
       initialized = null;
@@ -166,19 +217,65 @@ async function initRuntime(blobs: BlobsStore | null) {
   return initialized;
 }
 
+function normalizeNetlifyEvent(event: LambdaLikeEvent): LambdaLikeEvent {
+  const fnPrefix = '/.netlify/functions/api';
+  const httpMethod = String(
+    event?.httpMethod || event?.requestContext?.http?.method || 'GET'
+  ).toUpperCase();
+  const rawPathCandidate =
+    typeof event?.path === 'string' && event.path
+      ? event.path
+      : typeof (event as { rawPath?: unknown })?.rawPath === 'string'
+        ? String((event as { rawPath?: string }).rawPath)
+        : typeof (event?.requestContext?.http as { path?: unknown } | undefined)?.path === 'string'
+          ? String((event.requestContext?.http as { path?: string }).path)
+          : '';
+
+  if (!rawPathCandidate) {
+    return { ...event, httpMethod };
+  }
+
+  let normalizedPath = rawPathCandidate;
+  if (normalizedPath === fnPrefix) {
+    normalizedPath = '/';
+  } else if (normalizedPath.startsWith(`${fnPrefix}/`)) {
+    normalizedPath = normalizedPath.slice(fnPrefix.length);
+  }
+  if (!normalizedPath.startsWith('/')) {
+    normalizedPath = `/${normalizedPath}`;
+  }
+
+  // If a caller hit /.netlify/functions/api/auth/* directly without the /api prefix, restore it.
+  if (normalizedPath.startsWith('/auth/')) {
+    normalizedPath = `/api${normalizedPath}`;
+  }
+
+  return {
+    ...event,
+    httpMethod,
+    path: normalizedPath,
+  };
+}
+
 export const handler = async (event: LambdaLikeEvent, context: Record<string, unknown>) => {
   const run = async () => {
     let blobsAvailable = false;
     let blobs: BlobsStore | null = null;
     try {
       if (event && typeof event.blobs === 'string') {
-        connectLambda(event as unknown as Parameters<typeof connectLambda>[0]);
+        const normalizedHeaders = normalizeEventHeaders(event);
+        connectLambda({ blobs: event.blobs, headers: normalizedHeaders });
       }
       blobs = getBlobsStore();
       blobsAvailable = true;
     } catch (err) {
       console.warn('[netlify-blobs] Blobs context unavailable for this invocation:', err);
     }
+
+    currentBlobs = blobs;
+    currentBlobsAvailable = blobsAvailable;
+    const normalizedEvent = normalizeNetlifyEvent(event);
+    currentHttpMethod = String(normalizedEvent.httpMethod || 'GET').toUpperCase();
 
     const { handler: serverlessHandler, storeMod } = await initRuntime(blobs);
 
@@ -188,18 +285,16 @@ export const handler = async (event: LambdaLikeEvent, context: Record<string, un
         await syncFromBlobs(blobs, storeMod);
       } catch (err) {
         console.error('[netlify-blobs] Sync before request failed:', err);
+        // Mark Blobs degraded for this request so setup won't pretend persistence succeeded.
+        currentBlobsAvailable = false;
       }
     }
 
     pendingWrites.clear();
-    const httpMethod = String(
-      event?.httpMethod || event?.requestContext?.http?.method || 'GET'
-    ).toUpperCase();
+    const response = await serverlessHandler(normalizedEvent, context);
 
-    const response = await serverlessHandler(event, context);
-
-    if (blobsAvailable && blobs) {
-      await flushPendingWrites(blobs, httpMethod);
+    if (currentBlobsAvailable && currentBlobs) {
+      await flushPendingWrites({ httpMethod: currentHttpMethod });
     } else {
       pendingWrites.clear();
     }

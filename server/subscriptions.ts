@@ -502,6 +502,10 @@ export function buildHappHeaders(meta: HappMetaOptions): Record<string, string> 
   const safeTitle = (meta.profileTitle || 'Xray Panel').trim().slice(0, 25);
   const routingB64 = Buffer.from(JSON.stringify(buildHappRoutingProfile(meta.routingPreset)), 'utf8').toString('base64');
   const headers: Record<string, string> = {
+    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+    Pragma: 'no-cache',
+    Expires: '0',
+    Vary: 'User-Agent, X-HWID, X-Device-Id',
     'Profile-Title': `base64:${b64Utf8(safeTitle)}`,
     'Profile-Update-Interval': String(Math.max(1, Math.min(168, Math.round(meta.updateIntervalHours || 6)))),
     'Subscription-Userinfo': `upload=${Math.max(0, Math.round(meta.uploadBytes))}; download=${Math.max(0, Math.round(meta.downloadBytes))}; total=${Math.max(0, Math.round(meta.totalBytes))}; expire=${Math.max(0, Math.round(meta.expireEpoch))}`,
