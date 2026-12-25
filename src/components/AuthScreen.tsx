@@ -7,6 +7,7 @@ interface AuthScreenProps {
   mustChangePassword?: boolean;
   adminUsername: string;
   persistence?: 'local' | 'blobs' | 'ephemeral';
+  persistenceError?: string;
   connectionError?: string | null;
   onRetryStatus?: () => Promise<void> | void;
   onAuthRefresh?: () => Promise<void> | void;
@@ -19,6 +20,7 @@ export function AuthScreen({
   mustChangePassword = false,
   adminUsername,
   persistence,
+  persistenceError,
   connectionError,
   onRetryStatus,
   onAuthRefresh,
@@ -142,10 +144,18 @@ export function AuthScreen({
         )}
 
         {needsSetup && persistence === 'ephemeral' && (
-          <div className="glass small mb-4 px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ink-2)]">
-            Временное хранилище без Netlify Blobs: для постоянного входа включите Netlify Blobs или задайте{' '}
-            <code className="font-mono text-[var(--ink)]">ADMIN_USERNAME</code> и{' '}
-            <code className="font-mono text-[var(--ink)]">ADMIN_PASSWORD</code> в настройках хостинга.
+          <div className="glass small mb-4 space-y-1.5 px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ink-2)]">
+            <p>
+              Временное хранилище без Netlify Blobs: для постоянного входа выполните{' '}
+              <span className="text-[var(--ink)]">Clear cache and deploy site</span> (включает
+              Functions v2 + Blobs) или задайте{' '}
+              <code className="font-mono text-[var(--ink)]">ADMIN_USERNAME</code> и{' '}
+              <code className="font-mono text-[var(--ink)]">ADMIN_PASSWORD</code> в настройках
+              хостинга.
+            </p>
+            {persistenceError && (
+              <p className="font-mono text-[11px] text-[var(--ink-3)]">{persistenceError}</p>
+            )}
           </div>
         )}
 

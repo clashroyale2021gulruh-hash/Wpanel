@@ -46,6 +46,7 @@ import {
   getOrCreateSubscription,
   getOwnerAdmin,
   getPaths,
+  getPersistenceError,
   getPersistenceMode,
   getServerShareClient,
   hashPassword,
@@ -909,10 +910,12 @@ if (!IS_SERVERLESS) {
 // =========================================================================
 
 app.get('/api/health', (_req, res) => {
+  const persistenceError = getPersistenceError();
   res.json({
     ok: true,
     runtime: IS_SERVERLESS ? 'serverless' : 'node',
     persistence: getPersistenceMode(),
+    ...(persistenceError ? { persistenceError } : {}),
     timestamp: new Date().toISOString(),
   });
 });
@@ -926,11 +929,13 @@ app.get('/api/auth/status', (req, res) => {
   const mustChangePassword = Boolean(
     safe?.mustChangePassword && !(safe.role === 'owner' && envManaged)
   );
+  const persistenceError = getPersistenceError();
   res.json({
     needsSetup: needsAdminSetup(),
     authenticated: Boolean(admin && admin.enabled),
     envManaged,
     persistence: getPersistenceMode(),
+    ...(persistenceError ? { persistenceError } : {}),
     adminId: safe?.id,
     adminUsername: safe?.username || getAdminUsername(),
     role: safe?.role,
@@ -999,10 +1004,12 @@ app.post('/api/auth/setup', verifyCsrfProtection, async (req, res) => {
     owner.updatedAt = prevOwner.updatedAt;
     db.admin = prevAdmin;
     saveDb();
+    const detail = flushed.error || getPersistenceError() || undefined;
     res.status(503).json({
       error:
-        'Не удалось постоянно сохранить аккаунт владельца в облачном хранилище (Netlify Blobs). Включите Netlify Blobs или задайте ADMIN_USERNAME и ADMIN_PASSWORD в переменных окружения сайта.',
+        'Не удалось постоянно сохранить аккаунт владельца в облачном хранилище (Netlify Blobs). Обновите деплой (Functions v2) или задайте ADMIN_USERNAME и ADMIN_PASSWORD в переменных окружения сайта.',
       code: 'PERSISTENCE_UNAVAILABLE',
+      ...(detail ? { detail } : {}),
     });
     return;
   }

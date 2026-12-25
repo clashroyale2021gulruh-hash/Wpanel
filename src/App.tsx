@@ -509,6 +509,7 @@ export default function App() {
         mustChangePassword={Boolean(auth.authenticated && auth.mustChangePassword)}
         adminUsername={auth.adminUsername}
         persistence={auth.persistence}
+        persistenceError={auth.persistenceError}
         connectionError={authError}
         onRetryStatus={async () => {
           try {

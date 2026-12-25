@@ -311,6 +311,7 @@ export interface PersistenceFlushResult {
 
 export interface PersistenceAdapter {
   getMode: () => PersistenceMode;
+  getError?: () => string | null;
   syncBeforeRequest: () => Promise<void>;
   flush: (opts?: { force?: boolean; httpMethod?: string }) => Promise<PersistenceFlushResult>;
 }
@@ -330,6 +331,11 @@ export function setPersistenceAdapter(adapter: PersistenceAdapter | null) {
 export function getPersistenceMode(): PersistenceMode {
   if (persistenceAdapter) return persistenceAdapter.getMode();
   return IS_SERVERLESS ? 'ephemeral' : 'local';
+}
+
+export function getPersistenceError(): string | null {
+  if (persistenceAdapter?.getError) return persistenceAdapter.getError();
+  return null;
 }
 
 export async function syncPersistenceBeforeRequest(): Promise<void> {

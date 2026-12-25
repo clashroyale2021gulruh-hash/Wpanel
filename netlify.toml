@@ -11,30 +11,9 @@
   included_files = ["vps-deploy/**"]
   external_node_modules = ["vite", "@vitejs/plugin-react", "esbuild"]
 
-[[redirects]]
-  from = "/api/*"
-  to = "/.netlify/functions/api/api/:splat"
-  status = 200
-  force = true
-
-[[redirects]]
-  from = "/sub/*"
-  to = "/.netlify/functions/api/sub/:splat"
-  status = 200
-  force = true
-
-[[redirects]]
-  from = "/redeem/*"
-  to = "/.netlify/functions/api/redeem/:splat"
-  status = 200
-  force = true
-
-[[redirects]]
-  from = "/status"
-  to = "/.netlify/functions/api/status"
-  status = 200
-  force = true
-
+# API routes (/api/*, /sub/*, /redeem/*, /status) are matched natively by
+# Netlify Functions v2 `config.path` in netlify/functions/api.ts.
+# Keep only the non-forced SPA fallback for client-side routes.
 [[redirects]]
   from = "/*"
   to = "/index.html"

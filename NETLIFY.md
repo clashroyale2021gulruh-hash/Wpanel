@@ -1,25 +1,26 @@
 # Деплой на Netlify
 
-Проект настроен для запуска на **Netlify** через Netlify Functions (`netlify/functions/api.ts` + `netlify.toml`).
+Проект настроен для запуска на **Netlify** через **Netlify Functions v2** (`netlify/functions/api.ts` + `netlify.toml`) с нативным контекстом **Netlify Blobs**.
 
-## 1. Настройка переменных окружения в Netlify
-В **Site configuration → Environment variables** добавьте:
+## 1. Настройка переменных окружения в Netlify (опционально)
+При работе с **Netlify Blobs** (рекомендуемый режим) база владельца, клиенты, серверы, сессии и ключ шифрования сохраняются автоматически. Дополнительно в **Site configuration → Environment variables** можно задать:
 
-- `ADMIN_USERNAME` — логин владельца (например, `Emin`)
+- `ADMIN_USERNAME` — логин владельца (обходит экран первого запуска)
 - `ADMIN_PASSWORD` — пароль владельца
 - `ENCRYPTION_KEY` — длинная случайная строка для шифрования ключей и ссылок узлов
 - `SESSION_SECRET` — длинная случайная строка для сессий
-- `PANEL_PUBLIC_URL` — адрес вашего сайта Netlify (например, `https://my-panel.netlify.app`)
+- `PANEL_PUBLIC_URL` — адрес вашего сайта Netlify (например, `https://wpanell.netlify.app`)
+- `NETLIFY_SITE_ID` + `NETLIFY_BLOBS_TOKEN` — запасной способ подключения к Netlify Blobs через REST API, если окружение запуска не передаёт контекст Blobs автоматически
 
-## 2. Сборка
+## 2. Сборка и маршрутизация
 Netlify автоматически подхватывает `netlify.toml`:
 - Команда сборки: `npm run build`
 - Папка публикации: `dist`
-- Функции бэкенда: `netlify/functions` (`/api/*` и `/sub/*`)
+- Функции бэкенда: `netlify/functions/api.ts` (Functions v2 `config.path`: `/api/*`, `/sub/*`, `/redeem/*`, `/status`)
+- SPA fallback: `/* → /index.html` (не перекрывает Functions v2)
 
-## Важно про хранение данных на Netlify
-Оба адаптера Netlify (`netlify/functions/api.ts` и `netlify/server/index.ts`) используют **Netlify Blobs (`consistency: 'strong'`)** для сохранения базы владельца, клиентов, серверов, сессий и ключа шифрования между запросами, контейнерами и холодными стартами.
-
-- После каждого обновления кода выполните **Deploys → Trigger deploy → Clear cache and deploy site**, чтобы Netlify подхватил новую сборку.
-- Если в сайте Netlify не включён Netlify Blobs, экран создания владельца вернёт ошибку **503** вместо ложного успеха. В этом случае включите Netlify Blobs **или** задайте `ADMIN_USERNAME`, `ADMIN_PASSWORD` и `ENCRYPTION_KEY` в **Environment variables**.
-- Для собственного сервера с обычным диском также доступны `docker-compose.yml`, `render.yaml`, `railway.json` и папка `vps-deploy/`.
+## Важно про Netlify Blobs
+1. `netlify/functions/api.ts` переведён на **Netlify Functions v2** (`export default` + `export const config`), потому что старый Lambda v1 режим (`connectLambda`) не передавал `uncachedEdgeURL` для `consistency: 'strong'`.
+2. Если в legacy-окружении `uncachedEdgeURL` всё же отсутствует, адаптер автоматически переключается на `consistency: 'eventual'` вместо падения.
+3. После обновления выполните **Deploys → Trigger deploy → Clear cache and deploy site**, чтобы Netlify задействовал новую сборку и маршруты Functions v2.
+4. Для собственного сервера с обычным диском также доступны `docker-compose.yml`, `render.yaml`, `railway.json` и папка `vps-deploy/`.

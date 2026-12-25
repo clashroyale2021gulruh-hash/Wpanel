@@ -86,8 +86,13 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
     let code: string | undefined;
     try {
       const data = await res.json();
-      if (data?.error) message = String(data.error);
-      else if (data?.detail) message = String(data.detail);
+      if (data?.error) {
+        message = data?.detail
+          ? `${String(data.error)} (${String(data.detail)})`
+          : String(data.error);
+      } else if (data?.detail) {
+        message = String(data.detail);
+      }
       if (data?.code) code = String(data.code);
     } catch {
       // ignore parse error

@@ -603,6 +603,7 @@ export interface AuthStatus {
   limits?: AdminLimits;
   encryptionEnvConfigured?: boolean;
   persistence?: 'local' | 'blobs' | 'ephemeral';
+  persistenceError?: string;
 }
 
 export interface DashboardData {
