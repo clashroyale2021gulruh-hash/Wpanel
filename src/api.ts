@@ -637,7 +637,42 @@ export const api = {
       { method: 'POST' }
     ),
 
-  // Google Drive published subscription metadata (tokens stay strictly in browser memory)
+  // Google Drive auto-upload via server-side Apps Script webhook (works on any domain, no Firebase)
+  getDriveStatus: () =>
+    request<{ configured: boolean; folderName: string; hasSecret: boolean }>('/api/drive/status'),
+  listDriveFiles: () =>
+    request<{
+      folderId: string | null;
+      folderUrl: string | null;
+      files: Array<{
+        id: string;
+        name: string;
+        mimeType: string;
+        size?: string;
+        modifiedTime?: string;
+        webViewLink?: string;
+        shared?: boolean;
+      }>;
+    }>('/api/drive/files'),
+  uploadToDrive: (payload: {
+    kind: DriveLinkKind;
+    targetId: string;
+    targetName: string;
+    format: DriveLinkFormat;
+    fileName: string;
+    mimeType: string;
+    content: string;
+    existingFileId?: string | null;
+    makePublic?: boolean;
+  }) =>
+    request<{ link: DrivePublishedLink }>('/api/drive/upload', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteDriveRemoteFile: (fileId: string) =>
+    request<{ ok: boolean }>(`/api/drive/files/${encodeURIComponent(fileId)}`, {
+      method: 'DELETE',
+    }),
   listDriveLinks: () => request<{ links: DrivePublishedLink[] }>('/api/drive-links'),
   saveDriveLink: (payload: {
     kind: DriveLinkKind;

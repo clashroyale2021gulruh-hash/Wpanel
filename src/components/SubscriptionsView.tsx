@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Cloud, Copy, Download, ExternalLink, Search, Smartphone, Trash2 } from 'lucide-react';
+import { Check, Cloud, Copy, Download, Search, Smartphone, Trash2 } from 'lucide-react';
+import QRCode from 'qrcode';
 import { api } from '../api';
-import type { DrivePublishedLink, SubProfile, UserConfigPayload, UserSubscriptionInfo } from '../types';
+import type { DrivePublishedLink, UserConfigPayload, UserSubscriptionInfo } from '../types';
 import { buildClientDeepLinks, detectClientApp, downloadTextFile, formatRelativeTime, getStatusLabel } from '../utils';
 import { ConfirmModal } from './ConfirmModal';
 import { GoogleDrivePublishCard } from './GoogleDrivePublishButton';
@@ -14,11 +15,7 @@ interface SubscriptionsViewProps {
   embedded?: boolean;
   onBack?: () => void;
   driveLinks?: DrivePublishedLink[];
-  driveToken?: string | null;
-  driveUserEmail?: string | null;
-  isSigningInDrive?: boolean;
-  onDriveSignIn?: () => Promise<string | null>;
-  onDriveUnauthorized?: () => void;
+  driveConfigured?: boolean;
   onRefreshDriveLinks?: () => Promise<void>;
 }
 
@@ -42,11 +39,7 @@ export function SubscriptionsView({
   embedded = false,
   onBack,
   driveLinks = [],
-  driveToken = null,
-  driveUserEmail = null,
-  isSigningInDrive = false,
-  onDriveSignIn,
-  onDriveUnauthorized,
+  driveConfigured = false,
   onRefreshDriveLinks,
 }: SubscriptionsViewProps) {
   const [search, setSearch] = useState('');
@@ -63,20 +56,12 @@ export function SubscriptionsView({
 
   const [previewPayload, setPreviewPayload] = useState<UserConfigPayload | null>(null);
   const [previewTab, setPreviewTab] = useState<PreviewTab>('happ');
-  const [selectedProfileId, setSelectedProfileId] = useState<string>('');
-  const [profiles, setProfiles] = useState<SubProfile[]>([]);
   const [appFilter, setAppFilter] = useState<string>('all');
   const [showQr, setShowQr] = useState(true);
+  const [driveQrDataUrl, setDriveQrDataUrl] = useState<string>('');
   const [devicesUserId, setDevicesUserId] = useState<string | null>(null);
   const [devicesBusy, setDevicesBusy] = useState(false);
   const [resetDevicesTarget, setResetDevicesTarget] = useState<UserSubscriptionInfo | null>(null);
-
-  useEffect(() => {
-    api
-      .listSubProfiles()
-      .then((res) => setProfiles(res.profiles || []))
-      .catch(() => {});
-  }, []);
 
   const appCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -141,20 +126,46 @@ export function SubscriptionsView({
     return matches.find((d) => d.format === 'happ_base64') || matches[0] || null;
   };
 
-  const getPrimarySubUrl = (sub: UserSubscriptionInfo) =>
-    getUserDriveLink(sub.userId)?.directUrl || sub.subscriptionUrl;
+  const activePreviewDriveUrl = previewPayload
+    ? getUserDriveLink(previewPayload.userId)?.directUrl || ''
+    : '';
 
-  const exportableSubs = filtered.filter((s) => !s.revoked && Boolean(s.subscriptionUrl));
+  useEffect(() => {
+    if (!activePreviewDriveUrl) {
+      setDriveQrDataUrl('');
+      return;
+    }
+    let alive = true;
+    void QRCode.toDataURL(activePreviewDriveUrl, {
+      margin: 1,
+      width: 340,
+      color: { dark: '#0c0f13', light: '#ffffff' },
+    })
+      .then((url) => {
+        if (alive) setDriveQrDataUrl(url);
+      })
+      .catch(() => {
+        if (alive) setDriveQrDataUrl('');
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activePreviewDriveUrl]);
+
+  const getPrimarySubUrl = (sub: UserSubscriptionInfo) =>
+    getUserDriveLink(sub.userId)?.directUrl || '';
+
+  const exportableSubs = filtered.filter((s) => !s.revoked && Boolean(getUserDriveLink(s.userId)));
 
   const handleCopyAllSubs = async () => {
     if (exportableSubs.length === 0) {
-      onNotify('Нет активных ссылок для копирования.', 'error');
+      onNotify('Сначала загрузите подписки в Google Drive.', 'error');
       return;
     }
     const text = exportableSubs.map((s) => `${s.userName || s.userId}: ${getPrimarySubUrl(s)}`).join('\n');
     try {
       await navigator.clipboard.writeText(text);
-      onNotify(`Скопировано ссылок: ${exportableSubs.length}`);
+      onNotify(`Скопировано ссылок Google Drive: ${exportableSubs.length}`);
     } catch {
       onNotify('Не удалось скопировать ссылки.', 'error');
     }
@@ -162,12 +173,12 @@ export function SubscriptionsView({
 
   const handleExportSubsTxt = () => {
     if (exportableSubs.length === 0) {
-      onNotify('Нет активных ссылок для экспорта.', 'error');
+      onNotify('Сначала загрузите подписки в Google Drive.', 'error');
       return;
     }
     const text = exportableSubs.map((s) => `${s.userName || s.userId}: ${getPrimarySubUrl(s)}`).join('\n');
-    downloadTextFile(`vpn-subscriptions-${new Date().toISOString().slice(0, 10)}.txt`, text, 'text/plain;charset=utf-8');
-    onNotify(`Экспортировано ссылок: ${exportableSubs.length}`);
+    downloadTextFile(`vpn-drive-links-${new Date().toISOString().slice(0, 10)}.txt`, text, 'text/plain;charset=utf-8');
+    onNotify(`Экспортировано ссылок Google Drive: ${exportableSubs.length}`);
   };
 
   const copyText = async (id: string, value: string) => {
@@ -185,7 +196,6 @@ export function SubscriptionsView({
     try {
       const data = await api.getUserConfig(sub.userId);
       setPreviewTab('happ');
-      setSelectedProfileId('');
       setShowQr(true);
       setPreviewPayload(data);
     } catch (err) {
@@ -333,8 +343,6 @@ export function SubscriptionsView({
                   : previewPayload.vlessLinks.map((l) => l.link).join('\n\n')
     : '';
 
-  const getPortalUrl = (subUrl: string) => subUrl.replace('/api/sub/', '/sub/');
-
   const body = (
     <div className="glass p-[18px] space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -474,7 +482,6 @@ export function SubscriptionsView({
                 <div className="flex flex-wrap items-center gap-1.5">
                   {!sub.revoked && (() => {
                     const drv = getUserDriveLink(sub.userId);
-                    const primaryUrl = drv?.directUrl || sub.subscriptionUrl;
                     const driveStale =
                       Boolean(drv && sub.userUpdatedAt && Date.parse(sub.userUpdatedAt) > Date.parse(drv.updatedAt));
                     return (
@@ -489,30 +496,31 @@ export function SubscriptionsView({
                             Drive устарел
                           </button>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => copyText(sub.id, primaryUrl)}
-                          className="liquid-chip on"
-                          title={drv ? `Скопировать ссылку Google Drive (${drv.fileName})` : 'Скопировать ссылку панели'}
-                        >
-                          {copiedId === sub.id ? (
-                            <Check className="h-3.5 w-3.5" />
-                          ) : drv ? (
+                        {drv ? (
+                          <button
+                            type="button"
+                            onClick={() => copyText(sub.id, drv.directUrl)}
+                            className="liquid-chip on"
+                            title={`Скопировать ссылку Google Drive (${drv.fileName})`}
+                          >
+                            {copiedId === sub.id ? (
+                              <Check className="h-3.5 w-3.5" />
+                            ) : (
+                              <Cloud className="h-3.5 w-3.5" />
+                            )}
+                            {copiedId === sub.id ? 'Готово' : 'Drive'}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openPreview(sub)}
+                            className="liquid-chip on"
+                            title="Загрузить подписку в Google Drive"
+                          >
                             <Cloud className="h-3.5 w-3.5" />
-                          ) : (
-                            <Copy className="h-3.5 w-3.5" />
-                          )}
-                          {copiedId === sub.id ? 'Готово' : drv ? 'Drive' : 'Копировать'}
-                        </button>
-                        <a
-                          href={getPortalUrl(sub.subscriptionUrl)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="liquid-chip"
-                          title="Открыть портал клиента"
-                        >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                        </a>
+                            В Drive
+                          </button>
+                        )}
                       </>
                     );
                   })()}
@@ -584,43 +592,15 @@ export function SubscriptionsView({
         }
       >
         {previewPayload && (() => {
-          const previewDriveLink = selectedProfileId ? null : getUserDriveLink(previewPayload.userId);
-          const activeSubUrl = selectedProfileId
-            ? `${previewPayload.subscriptionUrl}${previewPayload.subscriptionUrl.includes('?') ? '&' : '?'}profile=${encodeURIComponent(selectedProfileId)}`
-            : previewDriveLink?.directUrl || previewPayload.subscriptionUrl;
-          const activePortalUrl = getPortalUrl(
-            selectedProfileId
-              ? `${previewPayload.subscriptionUrl}${previewPayload.subscriptionUrl.includes('?') ? '&' : '?'}profile=${encodeURIComponent(selectedProfileId)}`
-              : previewPayload.subscriptionUrl
-          );
-          const deepLinks = buildClientDeepLinks(activeSubUrl, previewPayload.name);
-          const activeHappLink = selectedProfileId
-            ? `happ://add/${encodeURIComponent(activeSubUrl)}`
-            : previewDriveLink?.happDeepLink || previewPayload.happDeepLink;
+          const previewDriveLink = getUserDriveLink(previewPayload.userId);
+          const activeSubUrl = previewDriveLink?.directUrl || '';
+          const deepLinks = activeSubUrl
+            ? buildClientDeepLinks(activeSubUrl, previewPayload.name)
+            : null;
+          const activeHappLink = previewDriveLink?.happDeepLink || '';
           return (
           <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              {profiles.length > 0 ? (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedProfileId('')}
-                    className={`liquid-chip py-1 text-[11px] ${selectedProfileId === '' ? 'on' : ''}`}
-                  >
-                    Все узлы
-                  </button>
-                  {profiles.map((prof) => (
-                    <button
-                      key={prof.id}
-                      type="button"
-                      onClick={() => setSelectedProfileId(prof.id)}
-                      className={`liquid-chip py-1 text-[11px] ${selectedProfileId === prof.id ? 'on' : ''}`}
-                    >
-                      {prof.name}
-                    </button>
-                  ))}
-                </div>
-              ) : <span />}
+            <div className="flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setShowQr((v) => !v)}
@@ -630,60 +610,55 @@ export function SubscriptionsView({
               </button>
             </div>
 
-            {selectedProfileId && (
-              <div className="glass small flex items-center justify-between gap-2 px-3 py-2">
-                <span className="truncate font-mono text-[11px] liquid-muted">{activeSubUrl}</span>
-                <button
-                  type="button"
-                  onClick={() => void copyText('prof-sub', activeSubUrl)}
-                  className="liquid-chip on shrink-0 py-0.5 text-[11px]"
-                >
-                  {copiedId === 'prof-sub' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                  Копировать
-                </button>
-              </div>
-            )}
-
-            {showQr && previewPayload.happQrDataUrl && (
-              <div className="flex flex-col items-center rounded-[18px] border border-[var(--edge-soft)] bg-[var(--field-bg)] p-4">
-                <img
-                  src={previewPayload.happQrDataUrl}
-                  alt={`QR-код подписки ${previewPayload.name}`}
-                  className="h-44 w-44 rounded-[18px] bg-white p-2 shadow-lg"
-                />
-                <div className="liquid-muted mt-2 text-center text-[12px]">
-                  Сканируйте в Happ, v2rayNG, Shadowrocket или Streisand
+            {showQr && (
+              previewDriveLink && driveQrDataUrl ? (
+                <div className="flex flex-col items-center rounded-[18px] border border-[var(--edge-soft)] bg-[var(--field-bg)] p-4">
+                  <img
+                    src={driveQrDataUrl}
+                    alt={`QR-код Google Drive ${previewPayload.name}`}
+                    className="h-44 w-44 rounded-[18px] bg-white p-2 shadow-lg"
+                  />
+                  <div className="liquid-muted mt-2 text-center text-[12px]">
+                    Прямой QR-код Google Drive (без адреса панели)
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="flex flex-col items-center justify-center rounded-[18px] border border-dashed border-[var(--edge)] bg-[var(--field-bg)] p-5 text-center">
+                  <div className="text-[13px] font-medium">Ссылка ещё не загружена в Google Drive</div>
+                  <div className="liquid-muted mt-1 text-[12px]">
+                    Ссылки с доменом панели отключены. Нажмите «Загрузить в Google Drive» ниже.
+                  </div>
+                </div>
+              )
             )}
 
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <a href={activeHappLink} className="liquid-btn sm block">
-                Открыть в Happ
-              </a>
-              <a href={previewPayload.happRoutingDeepLink} className="liquid-btn ghost sm block">
-                Роутинг Happ
-              </a>
-              <a
-                href={activePortalUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="liquid-btn ghost sm block"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                Портал клиента
-              </a>
-            </div>
+            {previewDriveLink && deepLinks && (
+              <>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <a href={activeHappLink} className="liquid-btn sm block">
+                    Открыть в Happ
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => void copyText('preview-drive', activeSubUrl)}
+                    className="liquid-btn ghost sm block"
+                  >
+                    {copiedId === 'preview-drive' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedId === 'preview-drive' ? 'Скопировано' : 'Копировать ссылку Drive'}
+                  </button>
+                </div>
 
-            <div className="flex flex-wrap gap-1.5">
-              {deepLinks.clients.map((c) => (
-                <a key={c.id} href={c.href} className="liquid-chip">
-                  {c.label}
-                </a>
-              ))}
-            </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {deepLinks.clients.map((c) => (
+                    <a key={c.id} href={c.href} className="liquid-chip">
+                      {c.label}
+                    </a>
+                  ))}
+                </div>
+              </>
+            )}
 
-            {onDriveSignIn && onDriveUnauthorized && onRefreshDriveLinks && (
+            {onRefreshDriveLinks && (
               <GoogleDrivePublishCard
                 payload={{
                   kind: 'user',
@@ -695,11 +670,7 @@ export function SubscriptionsView({
                   singboxJson: previewPayload.singboxJson,
                 }}
                 driveLinks={driveLinks}
-                driveToken={driveToken}
-                driveUserEmail={driveUserEmail}
-                isSigningIn={isSigningInDrive}
-                onSignIn={onDriveSignIn}
-                onDriveUnauthorized={onDriveUnauthorized}
+                driveConfigured={driveConfigured}
                 onRefreshDriveLinks={onRefreshDriveLinks}
                 onNotify={onNotify}
               />
@@ -828,7 +799,7 @@ export function SubscriptionsView({
             </div>
           </div>
           <p className="liquid-dim text-[12px]">
-            Изменения сразу применяются к ссылке подписки панели (/api/sub/…). Если вы используете статическую ссылку Google Drive — перевыгрузите файл на Диск после сохранения.
+            После сохранения перевыгрузите файл подписки на Google Drive, чтобы обновились название и интервал автообновления.
           </p>
           <div className="flex gap-2">
             <button type="button" disabled={busy} onClick={() => void saveHappSettings()} className="liquid-btn block">

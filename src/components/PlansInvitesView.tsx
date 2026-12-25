@@ -15,14 +15,17 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type {
+  DrivePublishedLink,
   InviteCode,
   ProtocolType,
   ServicePlan,
   TrafficResetStrategy,
+  UserConfigPayload,
   VpnServer,
 } from '../types';
 import { csvCell, downloadTextFile } from '../utils';
 import { ConfirmModal } from './ConfirmModal';
+import { GoogleDrivePublishCard } from './GoogleDrivePublishButton';
 import { Sheet } from './ui';
 
 interface PlansInvitesViewProps {
@@ -34,6 +37,9 @@ interface PlansInvitesViewProps {
   onRefreshCore?: () => Promise<void>;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   onBack: () => void;
+  driveLinks?: DrivePublishedLink[];
+  driveConfigured?: boolean;
+  onRefreshDriveLinks?: () => Promise<void>;
 }
 
 type InviteWithUrl = InviteCode & { redeemUrl: string };
@@ -73,6 +79,9 @@ export function PlansInvitesView({
   onRefreshCore,
   onNotify,
   onBack,
+  driveLinks = [],
+  driveConfigured = false,
+  onRefreshDriveLinks,
 }: PlansInvitesViewProps) {
   const [tab, setTab] = useState<'plans' | 'invites'>('plans');
   const [plans, setPlans] = useState<ServicePlan[]>([]);
@@ -118,10 +127,9 @@ export function PlansInvitesView({
   const [quickBusy, setQuickBusy] = useState(false);
   const [quickResult, setQuickResult] = useState<{
     name: string;
-    subUrl: string;
-    portalUrl: string;
-    happUrl: string;
-    welcomeText: string;
+    config: UserConfigPayload;
+    limitLabel: string;
+    expLabel: string;
   } | null>(null);
 
   const inactiveInviteCount = useMemo(
@@ -406,23 +414,13 @@ export function PlansInvitesView({
       const expLabel = quickPlan.onHold
         ? `On Hold (${quickPlan.durationDays || 30} дн.)`
         : expiresAt || 'Бессрочно';
-      const template =
-        welcomeMessageTemplate?.trim() ||
-        'Привет, {name}!\n\nТвой VPN-доступ готов:\n• Лимит трафика: {limit}\n• Срок: {expires}\n\nСсылка подписки:\n{sub_url}\n\nОткрыть в Happ:\n{happ_url}';
-      const welcomeText = template
-        .replace(/\{name\}/g, created.user.name)
-        .replace(/\{limit\}/g, limitLabel)
-        .replace(/\{expires\}/g, expLabel)
-        .replace(/\{sub_url\}/g, cfg.subscriptionUrl)
-        .replace(/\{happ_url\}/g, cfg.happDeepLink);
       setQuickResult({
         name: created.user.name,
-        subUrl: cfg.subscriptionUrl,
-        portalUrl: cfg.subPageUrl,
-        happUrl: cfg.happDeepLink,
-        welcomeText,
+        config: cfg,
+        limitLabel,
+        expLabel,
       });
-      onNotify(`Клиент «${created.user.name}» создан по тарифу «${quickPlan.name}».`);
+      onNotify(`Клиент «${created.user.name}» создан. Загрузите подписку в Google Drive, чтобы получить ссылку.`);
       if (onRefreshCore) void onRefreshCore();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Не удалось создать клиента.', 'error');
@@ -1022,44 +1020,86 @@ export function PlansInvitesView({
             : undefined
         }
       >
-        {quickResult ? (
-          <div className="space-y-3">
-            <div className="glass small p-3.5 space-y-1.5">
-              <div className="text-[14px] font-semibold">Готово: {quickResult.name}</div>
-              <div className="liquid-dim break-all font-mono text-[11px]">{quickResult.subUrl}</div>
-            </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <button
-                type="button"
-                className="liquid-btn sm block"
-                onClick={() =>
-                  void copyText('quick-welcome', quickResult.welcomeText, 'Приветствие с инструкцией скопировано.')
-                }
-              >
-                <Copy className="h-4 w-4" />
-                Копировать приветствие
-              </button>
-              <button
-                type="button"
-                className="liquid-btn ghost sm block"
-                onClick={() =>
-                  void copyText('quick-sub', quickResult.subUrl, 'Ссылка подписки скопирована.')
-                }
-              >
-                <Copy className="h-4 w-4" />
-                Только ссылку
-              </button>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <a
-                href={quickResult.portalUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="liquid-btn ghost sm block"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                Портал /sub
-              </a>
+        {quickResult ? (() => {
+          const matches = driveLinks.filter(
+            (d) => d.kind === 'user' && d.targetId === quickResult.config.userId
+          );
+          const drv = matches.find((d) => d.format === 'happ_base64') || matches[0] || null;
+          const template =
+            welcomeMessageTemplate?.trim() ||
+            'Привет, {name}!\n\nТвой VPN-доступ готов:\n• Лимит трафика: {limit}\n• Срок: {expires}\n\nСсылка подписки (Google Drive):\n{sub_url}\n\nОткрыть в Happ:\n{happ_url}';
+          const welcomeText = drv
+            ? template
+                .replace(/\{name\}/g, quickResult.name)
+                .replace(/\{limit\}/g, quickResult.limitLabel)
+                .replace(/\{expires\}/g, quickResult.expLabel)
+                .replace(/\{sub_url\}/g, drv.directUrl)
+                .replace(/\{happ_url\}/g, drv.happDeepLink)
+            : '';
+          return (
+            <div className="space-y-3">
+              <div className="glass small p-3.5 space-y-1.5">
+                <div className="text-[14px] font-semibold">Готово: {quickResult.name}</div>
+                {drv ? (
+                  <div className="liquid-dim break-all font-mono text-[11px]">{drv.directUrl}</div>
+                ) : (
+                  <div className="liquid-muted text-[12px]">
+                    Ссылки с доменом панели отключены. Выгрузите подписку в Google Drive ниже, чтобы получить ссылку, кнопку Happ и приветствие.
+                  </div>
+                )}
+              </div>
+
+              {onRefreshDriveLinks && (
+                <GoogleDrivePublishCard
+                  payload={{
+                    kind: 'user',
+                    targetId: quickResult.config.userId,
+                    targetName: quickResult.name,
+                    happSubscriptionText: quickResult.config.happSubscriptionText,
+                    allLinksText: quickResult.config.allLinks.map((l) => l.link).join('\n'),
+                    clashYaml: quickResult.config.clashYaml,
+                    singboxJson: quickResult.config.singboxJson,
+                  }}
+                  driveLinks={driveLinks}
+                  driveConfigured={driveConfigured}
+                  onRefreshDriveLinks={onRefreshDriveLinks}
+                  onNotify={onNotify}
+                />
+              )}
+
+              {drv && (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    className="liquid-btn sm block"
+                    onClick={() =>
+                      void copyText(
+                        'quick-welcome',
+                        welcomeText,
+                        'Приветствие (Google Drive) скопировано.'
+                      )
+                    }
+                  >
+                    <Copy className="h-4 w-4" />
+                    Копировать приветствие
+                  </button>
+                  <button
+                    type="button"
+                    className="liquid-btn ghost sm block"
+                    onClick={() =>
+                      void copyText(
+                        'quick-sub',
+                        drv.directUrl,
+                        'Ссылка Google Drive скопирована.'
+                      )
+                    }
+                  >
+                    <Copy className="h-4 w-4" />
+                    Только ссылку Drive
+                  </button>
+                </div>
+              )}
+
               <button
                 type="button"
                 className="liquid-btn ghost sm block"
@@ -1068,8 +1108,8 @@ export function PlansInvitesView({
                 Закрыть
               </button>
             </div>
-          </div>
-        ) : (
+          );
+        })() : (
           <form onSubmit={handleCreateQuickClient} className="space-y-3">
             <label className="liquid-field">
               <span>Имя клиента</span>

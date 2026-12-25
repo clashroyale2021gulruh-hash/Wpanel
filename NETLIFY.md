@@ -11,6 +11,9 @@
 - `SESSION_SECRET` — длинная случайная строка для сессий
 - `PANEL_PUBLIC_URL` — адрес вашего сайта Netlify (например, `https://wpanell.netlify.app`)
 - `NETLIFY_SITE_ID` + `NETLIFY_BLOBS_TOKEN` — запасной способ подключения к Netlify Blobs через REST API, если окружение запуска не передаёт контекст Blobs автоматически
+- `GOOGLE_DRIVE_WEBHOOK_URL` — URL веб-приложения Google Apps Script (`https://script.google.com/macros/s/…/exec`) для автозагрузки подписок в Google Drive с любого домена (без Firebase)
+- `GOOGLE_DRIVE_WEBHOOK_SECRET` — необязательный секретный пароль, дублируется в Script Properties (`WEBHOOK_SECRET`)
+- `GOOGLE_DRIVE_FOLDER_NAME` — имя папки на Google Drive (по умолчанию `VPN Panel Subscriptions`)
 
 ## 2. Сборка и маршрутизация
 Netlify автоматически подхватывает `netlify.toml`:

@@ -4,7 +4,6 @@ import {
   Copy,
   CopyPlus,
   Download,
-  ExternalLink,
   MessageSquare,
   Plus,
   QrCode,
@@ -13,13 +12,13 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import QRCode from 'qrcode';
 import { api, type UserWithMeta } from '../api';
 import type {
   AccessSquad,
   DrivePublishedLink,
   ProtocolType,
   ServicePlan,
-  SubProfile,
   TrafficResetStrategy,
   UserConfigPayload,
   UserStatus,
@@ -50,11 +49,7 @@ interface UsersViewProps {
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   welcomeMessageTemplate?: string;
   driveLinks?: DrivePublishedLink[];
-  driveToken?: string | null;
-  driveUserEmail?: string | null;
-  isSigningInDrive?: boolean;
-  onDriveSignIn?: () => Promise<string | null>;
-  onDriveUnauthorized?: () => void;
+  driveConfigured?: boolean;
   onRefreshDriveLinks?: () => Promise<void>;
 }
 
@@ -121,11 +116,7 @@ export function UsersView({
   onNotify,
   welcomeMessageTemplate,
   driveLinks = [],
-  driveToken = null,
-  driveUserEmail = null,
-  isSigningInDrive = false,
-  onDriveSignIn,
-  onDriveUnauthorized,
+  driveConfigured = false,
   onRefreshDriveLinks,
 }: UsersViewProps) {
   const [search, setSearch] = useState('');
@@ -162,12 +153,13 @@ export function UsersView({
   const [batchCount, setBatchCount] = useState(3);
   const [batchProgress, setBatchProgress] = useState<string | null>(null);
   const [batchResults, setBatchResults] = useState<{
-    items: Array<{ name: string; subscriptionUrl: string }>;
+    items: Array<{ name: string }>;
     errors: string[];
   } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
   const [configDrawer, setConfigDrawer] = useState<UserConfigPayload | null>(null);
+  const [driveQrDataUrl, setDriveQrDataUrl] = useState<string>('');
   const [drawerTab, setDrawerTab] = useState<'happ' | 'vless' | 'vmess' | 'trojan' | 'ss' | 'hysteria2' | 'clash' | 'singbox' | 'hy2yaml'>('happ');
   const [qrMode, setQrMode] = useState<'happ' | 'node'>('happ');
   const [configLoading, setConfigLoading] = useState(false);
@@ -178,7 +170,6 @@ export function UsersView({
   const [resetDevicesTarget, setResetDevicesTarget] = useState<UserWithMeta | null>(null);
   const [resettingDevices, setResettingDevices] = useState(false);
   const [servicePlans, setServicePlans] = useState<ServicePlan[]>([]);
-  const [subProfiles, setSubProfiles] = useState<SubProfile[]>([]);
   const [bulkImportOpen, setBulkImportOpen] = useState(false);
   const [bulkImportText, setBulkImportText] = useState('');
   const [bulkImportLimitGb, setBulkImportLimitGb] = useState('100');
@@ -218,13 +209,44 @@ export function UsersView({
     return matches.find((d) => d.format === 'happ_base64') || matches[0] || null;
   };
 
+  const activeDrawerDriveUrl = configDrawer
+    ? getUserDriveLink(configDrawer.userId)?.directUrl || ''
+    : '';
+
+  useEffect(() => {
+    if (!activeDrawerDriveUrl) {
+      setDriveQrDataUrl('');
+      return;
+    }
+    let alive = true;
+    void QRCode.toDataURL(activeDrawerDriveUrl, {
+      margin: 1,
+      width: 340,
+      color: { dark: '#0c0f13', light: '#ffffff' },
+    })
+      .then((url) => {
+        if (alive) setDriveQrDataUrl(url);
+      })
+      .catch(() => {
+        if (alive) setDriveQrDataUrl('');
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeDrawerDriveUrl]);
+
   const copyWelcomeMessage = async (u: UserWithMeta) => {
     const drv = getUserDriveLink(u.id);
-    const subUrl = drv?.directUrl || u.subscription?.subscriptionUrl || '';
-    const happUrl = drv?.happDeepLink || (subUrl ? `happ://add/${encodeURIComponent(subUrl)}` : '');
+    if (!drv) {
+      onNotify('Сначала загрузите подписку клиента на Google Drive.', 'error');
+      void openConfig(u);
+      return;
+    }
+    const subUrl = drv.directUrl;
+    const happUrl = drv.happDeepLink;
     const template =
       welcomeMessageTemplate ||
-      'Привет, {name}!\n\nТвой VPN-доступ готов:\n• Лимит трафика: {limit}\n• Срок: {expires}\n\nСсылка подписки:\n{sub_url}\n\nОткрыть в Happ:\n{happ_url}';
+      'Привет, {name}!\n\nТвой VPN-доступ готов:\n• Лимит трафика: {limit}\n• Срок: {expires}\n\nСсылка подписки (Google Drive):\n{sub_url}\n\nОткрыть в Happ:\n{happ_url}';
     const text = template
       .replaceAll('{name}', u.name)
       .replaceAll('{limit}', u.trafficLimitGb ? `${u.trafficLimitGb} ГБ` : 'безлимит')
@@ -232,19 +254,13 @@ export function UsersView({
       .replaceAll('{sub_url}', subUrl)
       .replaceAll('{happ_url}', happUrl);
     await copyText('welcome-msg', text);
-    onNotify(drv ? 'Приветственное сообщение (Google Drive) скопировано.' : 'Приветственное сообщение скопировано.');
+    onNotify('Приветственное сообщение (Google Drive) скопировано.');
   };
 
   useEffect(() => {
     api
       .listPlans()
       .then((res) => setServicePlans(res.plans || []))
-      .catch(() => {
-        // non-blocking
-      });
-    api
-      .listSubProfiles()
-      .then((res) => setSubProfiles(res.profiles || []))
       .catch(() => {
         // non-blocking
       });
@@ -480,13 +496,13 @@ export function UsersView({
       } else if (batchMode) {
         const prefix = name.trim();
         const total = Math.max(2, Math.min(20, Math.round(batchCount) || 2));
-        const items: Array<{ name: string; subscriptionUrl: string }> = [];
+        const items: Array<{ name: string }> = [];
         const errors: string[] = [];
         for (let i = 1; i <= total; i += 1) {
           const itemName = `${prefix}-${String(i).padStart(2, '0')}`;
           setBatchProgress(`${i} / ${total}`);
           try {
-            const res = await api.createUser({
+            await api.createUser({
               name: itemName,
               trafficLimitGb: parsedLimit,
               expiresAt: onHold ? null : expiresAt.trim() || null,
@@ -502,10 +518,7 @@ export function UsersView({
               trafficResetStrategy: resetStrategy,
               squadIds: selectedSquadIds,
             });
-            items.push({
-              name: itemName,
-              subscriptionUrl: res.user.subscription?.subscriptionUrl || '',
-            });
+            items.push({ name: itemName });
           } catch (err) {
             errors.push(`${itemName}: ${err instanceof Error ? err.message : 'ошибка'}`);
           }
@@ -662,7 +675,7 @@ export function UsersView({
       u.onHold ? 'да' : 'нет',
       u.maxDevices ? `${u.subscription?.deviceCount ?? 0}/${u.maxDevices}` : `${u.subscription?.deviceCount ?? 0}/∞`,
       (u.allowedServerIds || []).length,
-      getUserDriveLink(u.id)?.directUrl || u.subscription?.subscriptionUrl || '',
+      getUserDriveLink(u.id)?.directUrl || '',
       u.notes || '',
     ]);
     const csv = `\uFEFF${[headers, ...rows].map((row) => row.map(csvCell).join(',')).join('\n')}`;
@@ -680,8 +693,9 @@ export function UsersView({
 
   const buildClientMessage = (cfg: UserConfigPayload): string => {
     const drv = getUserDriveLink(cfg.userId);
-    const primaryUrl = drv?.directUrl || cfg.subscriptionUrl;
-    const primaryHapp = drv?.happDeepLink || cfg.happDeepLink;
+    if (!drv) {
+      return `VPN доступ — ${cfg.name}\nСерверов доступно: ${cfg.vlessLinks.length}\n\nЗагрузите подписку на Google Drive, чтобы получить ссылку.`;
+    }
     const lines = [
       `VPN доступ — ${cfg.name}`,
       `Серверов доступно: ${cfg.vlessLinks.length}`,
@@ -689,9 +703,8 @@ export function UsersView({
         ? `Срок: ${cfg.onHoldDays || 30} дн. (начнётся при первом подключении)`
         : null,
       '',
-      `Личный кабинет и QR: ${cfg.subPageUrl}`,
-      `Быстрый импорт в Happ: ${primaryHapp}`,
-      `Ссылка подписки${drv ? ' (Google Drive)' : ''}: ${primaryUrl}`,
+      `Быстрый импорт в Happ: ${drv.happDeepLink}`,
+      `Ссылка подписки (Google Drive): ${drv.directUrl}`,
     ].filter((line): line is string => line !== null);
     return lines.join('\n');
   };
@@ -840,8 +853,8 @@ export function UsersView({
                             : configDrawer.vlessLinks.map((x) => x.link).join('\n\n');
 
             const activeDriveLink = getUserDriveLink(configDrawer.userId);
-            const primarySubUrl = activeDriveLink?.directUrl || configDrawer.subscriptionUrl;
-            const primaryHappLink = activeDriveLink?.happDeepLink || configDrawer.happDeepLink;
+            const primarySubUrl = activeDriveLink?.directUrl || '';
+            const primaryHappLink = activeDriveLink?.happDeepLink || '';
             return (
               <div className="space-y-4">
                 <div className="glass small flex flex-col items-center p-5">
@@ -851,7 +864,7 @@ export function UsersView({
                       onClick={() => setQrMode('happ')}
                       className={`liquid-chip ${qrMode === 'happ' ? 'on' : ''}`}
                     >
-                      Happ / Подписка
+                      Google Drive QR
                     </button>
                     <button
                       type="button"
@@ -861,83 +874,100 @@ export function UsersView({
                       Основной узел
                     </button>
                   </div>
-                  <img
-                    src={qrMode === 'happ' ? configDrawer.happQrDataUrl : configDrawer.qrDataUrl}
-                    alt={`QR-код для ${configDrawer.name}`}
-                    className="h-52 w-52 rounded-[20px] bg-white p-2.5 shadow-lg"
-                  />
-                  <p className="liquid-muted mt-3 text-center text-[12px]">
-                    {qrMode === 'happ'
-                      ? 'Сканируйте в Happ, v2rayNG, Shadowrocket или Streisand (VLESS + VMess + SS-2022 + Hysteria2)'
-                      : 'Прямой QR для основного VLESS-Reality узла'}
-                  </p>
+                  {qrMode === 'happ' ? (
+                    activeDriveLink && driveQrDataUrl ? (
+                      <>
+                        <img
+                          src={driveQrDataUrl}
+                          alt={`QR-код Google Drive для ${configDrawer.name}`}
+                          className="h-52 w-52 rounded-[20px] bg-white p-2.5 shadow-lg"
+                        />
+                        <p className="liquid-muted mt-3 text-center text-[12px]">
+                          Прямой QR-код на файл подписки в Google Drive (без адреса панели).
+                        </p>
+                      </>
+                    ) : (
+                      <div className="flex h-40 w-full flex-col items-center justify-center rounded-[20px] border border-dashed border-[var(--edge)] px-4 text-center">
+                        <p className="text-[13px] font-medium">Ссылка ещё не загружена в Google Drive</p>
+                        <p className="liquid-muted mt-1 text-[12px]">
+                          Загрузите подписку ниже — здесь сразу появятся прямая ссылка Drive и QR-код.
+                        </p>
+                      </div>
+                    )
+                  ) : (
+                    <>
+                      <img
+                        src={configDrawer.qrDataUrl}
+                        alt={`QR-код узла для ${configDrawer.name}`}
+                        className="h-52 w-52 rounded-[20px] bg-white p-2.5 shadow-lg"
+                      />
+                      <p className="liquid-muted mt-3 text-center text-[12px]">
+                        Прямой QR для основного узла (без адреса панели).
+                      </p>
+                    </>
+                  )}
                 </div>
 
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <a href={primaryHappLink} className="liquid-btn sm block">
-                    Открыть в Happ
-                  </a>
-                  <button
-                    type="button"
-                    onClick={() => copyText('client-msg', buildClientMessage(configDrawer))}
-                    className="liquid-btn ghost sm block"
-                  >
-                    {copiedKey === 'client-msg' ? <Check className="h-3.5 w-3.5" /> : <MessageSquare className="h-3.5 w-3.5" />}
-                    {copiedKey === 'client-msg' ? 'Сообщение скопировано' : 'Сообщение клиенту'}
-                  </button>
-                  <a href={configDrawer.happRoutingDeepLink} className="liquid-btn ghost sm block">
-                    Роутинг Happ
-                  </a>
-                  <a
-                    href={configDrawer.subPageUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="liquid-btn ghost sm block"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    Открыть портал
-                  </a>
-                </div>
-
-                <div>
-                  <div className="liquid-label mb-1.5">Быстрый импорт в клиент</div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {buildClientDeepLinks(primarySubUrl, configDrawer.name).clients.map((c) => (
-                      <a key={c.id} href={c.href} className="liquid-chip">
-                        {c.label}
+                {activeDriveLink ? (
+                  <>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <a href={primaryHappLink} className="liquid-btn sm block">
+                        Открыть в Happ
                       </a>
-                    ))}
-                  </div>
-                </div>
+                      <button
+                        type="button"
+                        onClick={() => copyText('client-msg', buildClientMessage(configDrawer))}
+                        className="liquid-btn ghost sm block"
+                      >
+                        {copiedKey === 'client-msg' ? <Check className="h-3.5 w-3.5" /> : <MessageSquare className="h-3.5 w-3.5" />}
+                        {copiedKey === 'client-msg' ? 'Сообщение скопировано' : 'Сообщение клиенту'}
+                      </button>
+                    </div>
 
-                <div>
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="liquid-label">
-                      {activeDriveLink ? 'Единая ссылка подписки · Google Drive' : 'Единая ссылка подписки'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => copyText('sub', primarySubUrl)}
-                      className="liquid-chip on"
-                    >
-                      {copiedKey === 'sub' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                      {copiedKey === 'sub' ? 'Скопировано' : 'Копировать'}
-                    </button>
-                  </div>
-                  <input readOnly value={primarySubUrl} className="liquid-input font-mono text-[12px]" />
-                  {configDrawer.onHold && (
-                    <p className="liquid-muted mt-1 text-[12px]">
-                      Отложенный старт: срок {configDrawer.onHoldDays || 30} дн. начнётся при первом запросе подписки.
-                    </p>
-                  )}
-                  {configDrawer.subscriptionRevoked && (
-                    <p className="mt-1 text-[12px] text-[var(--ink-2)]">
-                      Подписка отозвана. Смените токен в разделе «Доступ → Подписки».
-                    </p>
-                  )}
-                </div>
+                    <div>
+                      <div className="liquid-label mb-1.5">Быстрый импорт в клиент</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {buildClientDeepLinks(primarySubUrl, configDrawer.name).clients.map((c) => (
+                          <a key={c.id} href={c.href} className="liquid-chip">
+                            {c.label}
+                          </a>
+                        ))}
+                      </div>
+                    </div>
 
-                {onDriveSignIn && onDriveUnauthorized && onRefreshDriveLinks && (
+                    <div>
+                      <div className="mb-1.5 flex items-center justify-between gap-2">
+                        <span className="liquid-label">Ссылка подписки · Google Drive</span>
+                        <button
+                          type="button"
+                          onClick={() => copyText('sub', primarySubUrl)}
+                          className="liquid-chip on"
+                        >
+                          {copiedKey === 'sub' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                          {copiedKey === 'sub' ? 'Скопировано' : 'Копировать'}
+                        </button>
+                      </div>
+                      <input readOnly value={primarySubUrl} className="liquid-input font-mono text-[12px]" />
+                    </div>
+                  </>
+                ) : (
+                  <div className="glass small px-3.5 py-2.5 text-[12px] text-[var(--ink-2)]">
+                    Ссылки с доменом панели отключены. Выгрузите подписку клиента на Google Drive ниже, чтобы получить ссылку, кнопку Happ и QR-код.
+                  </div>
+                )}
+
+                {configDrawer.onHold && (
+                  <p className="liquid-muted text-[12px]">
+                    Отложенный старт: срок {configDrawer.onHoldDays || 30} дн. начнётся при первом подключении.
+                  </p>
+                )}
+                {configDrawer.subscriptionRevoked && (
+                  <p className="text-[12px] text-[var(--ink-2)]">
+                    Подписка отозвана.
+                  </p>
+                )}
+
+                {onRefreshDriveLinks && (
                   <GoogleDrivePublishCard
                     payload={{
                       kind: 'user',
@@ -949,11 +979,7 @@ export function UsersView({
                       singboxJson: configDrawer.singboxJson,
                     }}
                     driveLinks={driveLinks}
-                    driveToken={driveToken}
-                    driveUserEmail={driveUserEmail}
-                    isSigningIn={isSigningInDrive}
-                    onSignIn={onDriveSignIn}
-                    onDriveUnauthorized={onDriveUnauthorized}
+                    driveConfigured={driveConfigured}
                     onRefreshDriveLinks={onRefreshDriveLinks}
                     onNotify={onNotify}
                   />
@@ -1396,16 +1422,9 @@ export function UsersView({
     );
   };
 
-  // Batch creation results sheet
+  // Batch creation results sheet (Google Drive links only — no panel-domain URLs)
   const renderBatchResultsSheet = () => {
     if (!batchResults) return null;
-    const allLines = batchResults.items
-      .map((item) => `${item.name}: ${item.subscriptionUrl}`)
-      .join('\n');
-    const urlsOnly = batchResults.items
-      .map((item) => item.subscriptionUrl)
-      .filter(Boolean)
-      .join('\n');
 
     return (
       <Sheet
@@ -1413,27 +1432,11 @@ export function UsersView({
         onClose={() => setBatchResults(null)}
         wide
         title={`Создано аккаунтов: ${batchResults.items.length}`}
-        description="Скопируйте все ссылки подписки одним нажатием."
+        description="Ссылки выдаются только через Google Drive — выгрузите их в разделе «Google Drive»."
       >
         <div>
-
-          <div className="mb-3 flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => copyText('batch-all', allLines)}
-              className="liquid-btn sm"
-            >
-              {copiedKey === 'batch-all' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              {copiedKey === 'batch-all' ? 'Скопировано' : 'Копировать всё (имя + ссылка)'}
-            </button>
-            <button
-              type="button"
-              onClick={() => copyText('batch-urls', urlsOnly)}
-              className="liquid-btn ghost sm"
-            >
-              {copiedKey === 'batch-urls' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              Только ссылки
-            </button>
+          <div className="glass small mb-3 px-3.5 py-2.5 text-[12px] text-[var(--ink-2)]">
+            Ссылки с доменом панели отключены. Откройте раздел «Google Drive» → «Клиенты», чтобы загрузить все созданные подписки на Диск и получить прямые ссылки.
           </div>
 
           <div className="glass small max-h-64 overflow-auto divide-y divide-white/5">
@@ -1441,15 +1444,8 @@ export function UsersView({
               <div key={item.name} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
                 <div className="min-w-0 flex-1">
                   <div className="text-[14px] font-semibold">{item.name}</div>
-                  <div className="liquid-dim truncate font-mono text-[11px]">{item.subscriptionUrl}</div>
+                  <div className="liquid-dim text-[11px]">Ожидает выгрузки на Google Drive</div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => copyText(`b-${item.name}`, item.subscriptionUrl)}
-                  className="liquid-chip"
-                >
-                  {copiedKey === `b-${item.name}` ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                </button>
               </div>
             ))}
           </div>
@@ -1672,66 +1668,52 @@ export function UsersView({
         })()}
 
         <div className="glass p-[18px]">
-          <div className="liquid-section-title mb-1.5">Подписка и QR</div>
+          <div className="liquid-section-title mb-1.5">Подписка и QR · Google Drive</div>
           <p className="liquid-muted mb-3.5 text-[13px]">
-            VLESS-Reality, VMess, Shadowsocks 2022, Hysteria2, Clash, sing-box и Happ.
+            Ссылки выдаются только через загрузку в Google Drive (без адреса панели).
           </p>
           <div className="flex flex-wrap gap-2">
-            {(detailUser.subscription?.subscriptionUrl || getUserDriveLink(detailUser.id)) && (() => {
+            {(() => {
               const drv = getUserDriveLink(detailUser.id);
-              const url = drv?.directUrl || detailUser.subscription!.subscriptionUrl;
+              if (drv) {
+                return (
+                  <button
+                    type="button"
+                    onClick={() => copyText('detail-sub', drv.directUrl)}
+                    className="liquid-btn"
+                  >
+                    <Copy className="h-4 w-4" />
+                    Копировать (Google Drive)
+                  </button>
+                );
+              }
               return (
                 <button
                   type="button"
-                  onClick={() => copyText('detail-sub', url)}
+                  onClick={() => openConfig(detailUser)}
                   className="liquid-btn"
                 >
-                  <Copy className="h-4 w-4" />
-                  {drv ? 'Копировать (Google Drive)' : 'Копировать ссылку'}
+                  <Upload className="h-4 w-4" />
+                  Загрузить в Google Drive
                 </button>
               );
             })()}
             <button type="button" onClick={() => openConfig(detailUser)} className="liquid-btn ghost">
               <QrCode className="h-4 w-4" />
-              QR и протоколы
+              QR и Google Drive
             </button>
-            {detailUser.subscription?.subscriptionUrl && (
+            {getUserDriveLink(detailUser.id) && (
               <button
                 type="button"
                 onClick={() => void copyWelcomeMessage(detailUser)}
                 className="liquid-btn ghost"
-                title="Скопировать готовое сообщение клиенту по шаблону"
+                title="Скопировать готовое сообщение клиенту со ссылкой Google Drive"
               >
                 <MessageSquare className="h-4 w-4" />
                 {copiedKey === 'welcome-msg' ? 'Скопировано' : 'Сообщение'}
               </button>
             )}
           </div>
-          {detailUser.subscription?.subscriptionUrl && subProfiles.length > 0 && (
-            <div className="mt-3 pt-3 border-t border-[var(--hairline)] space-y-1.5">
-              <div className="liquid-dim text-[11px] font-semibold uppercase tracking-wide">
-                Ссылки по профилям
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {subProfiles.map((p) => {
-                  const baseSubUrl = detailUser.subscription!.subscriptionUrl;
-                  const urlWithProfile = `${baseSubUrl}${baseSubUrl.includes('?') ? '&' : '?'}profile=${encodeURIComponent(p.id)}`;
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => copyText(`prof-${p.id}`, urlWithProfile)}
-                      className="liquid-chip cursor-pointer"
-                      title={`Скопировать подписку для профиля «${p.name}»`}
-                    >
-                      <Copy className="mr-1 inline h-3 w-3" />
-                      {copiedKey === `prof-${p.id}` ? 'Скопировано' : p.name}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
         </div>
 
         <div className="glass p-[18px] space-y-3">
@@ -2134,25 +2116,9 @@ export function UsersView({
                 Создано: {bulkImportResult.created.length} · Ошибок: {bulkImportResult.errors.length}
               </div>
               {bulkImportResult.created.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const txt = bulkImportResult.created
-                      .map((c) => `${c.name}: ${c.subscriptionUrl}`)
-                      .join('\n');
-                    const blob = new Blob([txt], { type: 'text/plain;charset=utf-8' });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = `imported-clients-${new Date().toISOString().slice(0, 10)}.txt`;
-                    a.click();
-                    URL.revokeObjectURL(url);
-                  }}
-                  className="liquid-chip on cursor-pointer"
-                >
-                  <Download className="mr-1 inline h-3.5 w-3.5" />
-                  Скачать ссылки (.txt)
-                </button>
+                <div className="liquid-muted text-[12px]">
+                  Ссылки подписки создаются только через Google Drive — выгрузите клиентов в разделе «Google Drive».
+                </div>
               )}
               {bulkImportResult.errors.length > 0 && (
                 <div className="max-h-24 overflow-auto text-rose-300 space-y-0.5">

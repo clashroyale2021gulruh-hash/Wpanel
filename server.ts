@@ -6287,6 +6287,342 @@ app.delete('/api/drive-links/:id', (req: AuthedRequest, res) => {
 });
 
 // =========================================================================
+// Domain-independent Google Drive Auto-Upload Proxy (Google Apps Script)
+// Works from any domain without Firebase or Google Cloud domain allowlists.
+// =========================================================================
+const DRIVE_ALLOWED_WEBHOOK_HOSTS = new Set(['script.google.com', 'script.googleusercontent.com']);
+const DRIVE_ALLOWED_MIME_TYPES = new Set([
+  'text/plain',
+  'text/yaml',
+  'application/json',
+  'application/x-yaml',
+]);
+
+function getValidatedDriveWebhookUrl(): URL | null {
+  const raw = (process.env.GOOGLE_DRIVE_WEBHOOK_URL || '').trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:') return null;
+    if (!DRIVE_ALLOWED_WEBHOOK_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function getDriveFolderName(): string {
+  const raw = (process.env.GOOGLE_DRIVE_FOLDER_NAME || '').trim();
+  return raw ? raw.slice(0, 80) : 'VPN Panel Subscriptions';
+}
+
+async function callGoogleDriveWebhook<T = Record<string, unknown>>(
+  body: Record<string, unknown>
+): Promise<T> {
+  const initialUrl = getValidatedDriveWebhookUrl();
+  if (!initialUrl) {
+    throw new Error(
+      'Серверная автозагрузка Google Drive не настроена. Задайте GOOGLE_DRIVE_WEBHOOK_URL (https://script.google.com/...) в переменных окружения хостинга.'
+    );
+  }
+  const secret = (process.env.GOOGLE_DRIVE_WEBHOOK_SECRET || '').trim();
+  const payload = JSON.stringify({
+    ...body,
+    folderName: getDriveFolderName(),
+    ...(secret ? { secret } : {}),
+  });
+
+  let currentUrl = initialUrl;
+  let method: 'POST' | 'GET' = 'POST';
+  let reqBody: string | undefined = payload;
+
+  for (let hop = 0; hop <= 3; hop += 1) {
+    const response = await fetch(currentUrl.toString(), {
+      method,
+      headers: method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
+      body: reqBody,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(20000),
+    });
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location || hop === 3) {
+        throw new Error('Скрипт Google Apps Script вернул слишком много перенаправлений.');
+      }
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(location, currentUrl);
+      } catch {
+        throw new Error('Некорректный адрес перенаправления от Google Apps Script.');
+      }
+      if (
+        nextUrl.protocol !== 'https:' ||
+        !DRIVE_ALLOWED_WEBHOOK_HOSTS.has(nextUrl.hostname.toLowerCase())
+      ) {
+        throw new Error('Запрещённое перенаправление за пределы доменов Google Apps Script.');
+      }
+      currentUrl = nextUrl;
+      if (response.status === 301 || response.status === 302 || response.status === 303) {
+        method = 'GET';
+        reqBody = undefined;
+      }
+      continue;
+    }
+
+    const rawText = await response.text();
+    let json: (T & { ok?: boolean; error?: string }) | null = null;
+    try {
+      json = rawText ? (JSON.parse(rawText) as T & { ok?: boolean; error?: string }) : null;
+    } catch {
+      throw new Error(
+        `Google Apps Script вернул не-JSON ответ (HTTP ${response.status}). Проверьте права доступа веб-приложения: «Кто имеет доступ: Все».`
+      );
+    }
+
+    if (!response.ok || !json || json.ok === false) {
+      throw new Error(
+        json?.error
+          ? `Ошибка Google Drive скрипта: ${String(json.error).slice(0, 200)}`
+          : `Ошибка Google Apps Script (HTTP ${response.status}).`
+      );
+    }
+    return json;
+  }
+
+  throw new Error('Не удалось выполнить запрос к Google Apps Script.');
+}
+
+const driveUploadProxySchema = z.object({
+  kind: driveLinkKindEnum,
+  targetId: z.string().trim().min(1).max(128),
+  targetName: z.string().trim().min(1).max(120),
+  format: driveLinkFormatEnum,
+  fileName: z.string().trim().min(1).max(160),
+  mimeType: z.string().trim().min(1).max(100),
+  content: z.string().min(1).max(2_000_000),
+  existingFileId: z.string().trim().regex(driveFileIdRegex).nullable().optional(),
+  makePublic: z.boolean().default(true),
+});
+
+app.get('/api/drive/status', (_req: AuthedRequest, res) => {
+  const configured = Boolean(getValidatedDriveWebhookUrl());
+  const hasSecret = Boolean((process.env.GOOGLE_DRIVE_WEBHOOK_SECRET || '').trim());
+  res.json({
+    configured,
+    folderName: getDriveFolderName(),
+    hasSecret,
+  });
+});
+
+app.get('/api/drive/files', async (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (actor.role !== 'owner') {
+    res.status(403).json({ error: 'Просмотр всех файлов папки Google Drive доступен только владельцу.' });
+    return;
+  }
+  try {
+    const data = await callGoogleDriveWebhook<{
+      folderId?: string | null;
+      folderUrl?: string | null;
+      files?: Array<{
+        id: string;
+        name: string;
+        mimeType?: string;
+        size?: string;
+        modifiedTime?: string;
+        webViewLink?: string;
+        shared?: boolean;
+      }>;
+    }>({ action: 'list' });
+    res.json({
+      folderId: data.folderId || null,
+      folderUrl: data.folderUrl || null,
+      files: Array.isArray(data.files) ? data.files : [],
+    });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Не удалось получить список файлов Google Drive.',
+    });
+  }
+});
+
+app.post('/api/drive/upload', async (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  const parsed = driveUploadProxySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Неверные данные выгрузки.' });
+    return;
+  }
+
+  const db = loadDb();
+  if (!Array.isArray(db.driveLinks)) db.driveLinks = [];
+
+  const { kind, targetId, targetName, format, fileName, mimeType, content, existingFileId, makePublic } =
+    parsed.data;
+
+  if (kind === 'bundle' && actor.role !== 'owner') {
+    res.status(403).json({ error: 'Публикация сводного экспорта панели доступна только владельцу.' });
+    return;
+  }
+  if (kind === 'server') {
+    const srv = db.servers.find((s) => s.id === targetId);
+    if (!srv) {
+      res.status(404).json({ error: 'Сервер не найден.' });
+      return;
+    }
+    if (!canAdminAccessServer(actor, srv.id)) {
+      res.status(403).json({ error: 'Нет доступа к этому серверу.' });
+      return;
+    }
+  }
+  if (kind === 'user') {
+    const user = db.users.find((u) => u.id === targetId);
+    if (!user) {
+      res.status(404).json({ error: 'Клиент не найден.' });
+      return;
+    }
+    if (!canAdminAccessUser(actor, user)) {
+      res.status(403).json({ error: 'Нет доступа к этому клиенту.' });
+      return;
+    }
+    if (!hasAdminPermission(actor, 'canManageSubscriptions')) {
+      res.status(403).json({ error: 'Недостаточно прав для публикации подписок.' });
+      return;
+    }
+  }
+
+  const baseMime = mimeType.split(';')[0].trim().toLowerCase();
+  const safeMime = DRIVE_ALLOWED_MIME_TYPES.has(baseMime) ? baseMime : 'text/plain';
+  const safeFileName = fileName.replace(/[\\/\r\n\0]+/g, '_').slice(0, 160);
+
+  try {
+    const uploaded = await callGoogleDriveWebhook<{
+      fileId?: string;
+      fileName?: string;
+      folderId?: string | null;
+      isPublic?: boolean;
+    }>({
+      action: 'upload',
+      fileName: safeFileName,
+      mimeType: safeMime,
+      content,
+      existingFileId: existingFileId || null,
+      makePublic,
+    });
+
+    const returnedFileId = String(uploaded.fileId || '').trim();
+    if (!driveFileIdRegex.test(returnedFileId)) {
+      res.status(502).json({ error: 'Google Apps Script вернул некорректный ID файла.' });
+      return;
+    }
+
+    const latestDb = loadDb();
+    if (!Array.isArray(latestDb.driveLinks)) latestDb.driveLinks = [];
+    const nowIso = new Date().toISOString();
+    const urls = buildDriveUrlsFromId(returnedFileId);
+    const existing = latestDb.driveLinks.find(
+      (item) => item.kind === kind && item.targetId === targetId && item.format === format
+    );
+    const finalFileName = String(uploaded.fileName || safeFileName).slice(0, 160);
+    const finalFolderId =
+      uploaded.folderId && driveFileIdRegex.test(uploaded.folderId) ? uploaded.folderId : null;
+
+    let record: DrivePublishedLink;
+    if (existing) {
+      existing.targetName = targetName;
+      existing.driveFileId = returnedFileId;
+      existing.folderId = finalFolderId ?? existing.folderId ?? null;
+      existing.fileName = finalFileName;
+      existing.directUrl = urls.directUrl;
+      existing.altDirectUrl = urls.altDirectUrl;
+      existing.viewUrl = urls.viewUrl;
+      existing.happDeepLink = urls.happDeepLink;
+      existing.isPublic = uploaded.isPublic !== false;
+      existing.updatedBy = actor.username;
+      existing.updatedAt = nowIso;
+      record = existing;
+    } else {
+      record = {
+        id: `drv-${crypto.randomBytes(6).toString('hex')}`,
+        kind,
+        targetId,
+        targetName,
+        format,
+        driveFileId: returnedFileId,
+        folderId: finalFolderId,
+        fileName: finalFileName,
+        ...urls,
+        isPublic: uploaded.isPublic !== false,
+        updatedBy: actor.username,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      latestDb.driveLinks.unshift(record);
+    }
+
+    saveDb();
+    addAudit({
+      ...auditActor(req),
+      action: 'drive_link.published',
+      target: `${targetName} (${format})`,
+      objectType: 'drive_link',
+      objectId: record.id,
+      detail: `Uploaded ${finalFileName} to Google Drive via webhook (${returnedFileId})`,
+      outcome: 'success',
+    });
+    res.status(existing ? 200 : 201).json({ link: record });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Ошибка автозагрузки файла в Google Drive.',
+    });
+  }
+});
+
+app.delete('/api/drive/files/:fileId', async (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  const fileId = String(req.params.fileId || '').trim();
+  if (!driveFileIdRegex.test(fileId)) {
+    res.status(400).json({ error: 'Некорректный ID файла Google Drive.' });
+    return;
+  }
+
+  const db = loadDb();
+  if (!Array.isArray(db.driveLinks)) db.driveLinks = [];
+  const linked = db.driveLinks.find((item) => item.driveFileId === fileId);
+
+  if (actor.role !== 'owner') {
+    if (!linked || !canAdminAccessDriveLink(actor, linked, db)) {
+      res.status(403).json({ error: 'Нет прав на удаление этого файла Google Drive.' });
+      return;
+    }
+  }
+
+  try {
+    await callGoogleDriveWebhook({ action: 'delete', fileId });
+    const latestDb = loadDb();
+    if (Array.isArray(latestDb.driveLinks)) {
+      latestDb.driveLinks = latestDb.driveLinks.filter((item) => item.driveFileId !== fileId);
+      saveDb();
+    }
+    addAudit({
+      ...auditActor(req),
+      action: 'drive_link.removed',
+      target: linked?.fileName || fileId,
+      objectType: 'drive_link',
+      objectId: linked?.id || fileId,
+      detail: `Deleted file ${fileId} from Google Drive via webhook`,
+      outcome: 'warning',
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Не удалось удалить файл из Google Drive.',
+    });
+  }
+});
+
+// =========================================================================
 // Access Squads (Remnawave-style Internal Groups) & Scheduled Resets
 // =========================================================================
 

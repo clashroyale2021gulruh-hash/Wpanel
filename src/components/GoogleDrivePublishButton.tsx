@@ -5,14 +5,10 @@ import { api } from '../api';
 import type { DriveLinkFormat, DriveLinkKind, DrivePublishedLink } from '../types';
 import {
   DRIVE_FORMAT_META,
-  DriveApiError,
-  deleteDriveFile,
   formatSubscriptionPayloadForDrive,
   sanitizeDriveFileName,
-  uploadOrUpdateDriveFile,
 } from '../lib/googleDriveApi';
 import { ConfirmModal } from './ConfirmModal';
-import { GoogleSignInButton } from './GoogleSignInButton';
 import { Sheet } from './ui';
 
 export interface GoogleDrivePublishPayload {
@@ -28,11 +24,7 @@ export interface GoogleDrivePublishPayload {
 interface GoogleDrivePublishCardProps {
   payload: GoogleDrivePublishPayload;
   driveLinks: DrivePublishedLink[];
-  driveToken: string | null;
-  driveUserEmail?: string | null;
-  isSigningIn: boolean;
-  onSignIn: () => Promise<string | null>;
-  onDriveUnauthorized: () => void;
+  driveConfigured: boolean;
   onRefreshDriveLinks: () => Promise<void>;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
@@ -42,11 +34,7 @@ const FORMAT_OPTIONS: DriveLinkFormat[] = ['happ_base64', 'links_txt', 'clash_ya
 export function GoogleDrivePublishCard({
   payload,
   driveLinks,
-  driveToken,
-  driveUserEmail,
-  isSigningIn,
-  onSignIn,
-  onDriveUnauthorized,
+  driveConfigured,
   onRefreshDriveLinks,
   onNotify,
 }: GoogleDrivePublishCardProps) {
@@ -97,20 +85,7 @@ export function GoogleDrivePublishCard({
     }
   };
 
-  const handleRequestUpload = async () => {
-    if (!driveToken) {
-      const token = await onSignIn();
-      if (!token) return;
-    }
-    setConfirmUploadOpen(true);
-  };
-
   const executeUpload = async () => {
-    const token = driveToken;
-    if (!token) {
-      setConfirmUploadOpen(false);
-      return;
-    }
     setBusy(true);
     try {
       const formatted = formatSubscriptionPayloadForDrive(format, {
@@ -126,38 +101,26 @@ export function GoogleDrivePublishCard({
         `${payload.kind === 'server' ? 'srv' : 'sub'}_${payload.targetName}_${DRIVE_FORMAT_META[format].short}`,
         formatted.ext
       );
-      const uploaded = await uploadOrUpdateDriveFile(token, {
-        existingFileId: currentLink?.driveFileId || null,
-        folderId: currentLink?.folderId || null,
-        fileName,
-        mimeType: formatted.mimeType,
-        content: formatted.content,
-        makePublic: true,
-      });
-      await api.saveDriveLink({
+      const res = await api.uploadToDrive({
         kind: payload.kind,
         targetId: payload.targetId,
         targetName: payload.targetName,
         format,
-        driveFileId: uploaded.fileId,
-        folderId: uploaded.folderId,
-        fileName: uploaded.fileName,
-        isPublic: uploaded.isPublic,
+        fileName,
+        mimeType: formatted.mimeType,
+        content: formatted.content,
+        existingFileId: currentLink?.driveFileId || null,
+        makePublic: true,
       });
       await onRefreshDriveLinks();
       setConfirmUploadOpen(false);
       onNotify(
         currentLink
-          ? `Файл «${uploaded.fileName}» обновлён на Google Drive.`
-          : `Выгружено в Google Drive: ${uploaded.fileName}`
+          ? `Файл «${res.link.fileName}» обновлён на Google Drive.`
+          : `Выгружено в Google Drive: ${res.link.fileName}`
       );
     } catch (err) {
-      if (err instanceof DriveApiError && err.status === 401) {
-        onDriveUnauthorized();
-        onNotify('Сессия Google Drive истекла. Войдите снова.', 'error');
-      } else {
-        onNotify(err instanceof Error ? err.message : 'Ошибка выгрузки в Google Drive.', 'error');
-      }
+      onNotify(err instanceof Error ? err.message : 'Ошибка выгрузки в Google Drive.', 'error');
     } finally {
       setBusy(false);
     }
@@ -167,20 +130,16 @@ export function GoogleDrivePublishCard({
     if (!confirmDeleteTarget) return;
     setBusy(true);
     try {
-      if (driveToken) {
-        await deleteDriveFile(driveToken, confirmDeleteTarget.driveFileId);
+      if (driveConfigured) {
+        await api.deleteDriveRemoteFile(confirmDeleteTarget.driveFileId);
+      } else {
+        await api.deleteDriveLink(confirmDeleteTarget.id);
       }
-      await api.deleteDriveLink(confirmDeleteTarget.id);
       await onRefreshDriveLinks();
       setConfirmDeleteTarget(null);
       onNotify(`Ссылка Google Drive удалена (${confirmDeleteTarget.fileName}).`);
     } catch (err) {
-      if (err instanceof DriveApiError && err.status === 401) {
-        onDriveUnauthorized();
-        onNotify('Сессия Google Drive истекла. Войдите снова.', 'error');
-      } else {
-        onNotify(err instanceof Error ? err.message : 'Не удалось удалить файл из Google Drive.', 'error');
-      }
+      onNotify(err instanceof Error ? err.message : 'Не удалось удалить файл из Google Drive.', 'error');
     } finally {
       setBusy(false);
     }
@@ -195,9 +154,9 @@ export function GoogleDrivePublishCard({
             <span>Ссылка через Google Drive</span>
           </div>
           <div className="liquid-dim text-[11px]">
-            {driveToken
-              ? `Подключено: ${driveUserEmail || 'Google аккаунт'}`
-              : 'Выгрузка подписки на Диск — прямая ссылка вместо адреса панели'}
+            {driveConfigured
+              ? 'Серверная автозагрузка активна — работает на любом домене'
+              : 'Задайте GOOGLE_DRIVE_WEBHOOK_URL в настройках хостинга (раздел «Google Drive»)'}
           </div>
         </div>
         {primaryLink && (
@@ -282,20 +241,11 @@ export function GoogleDrivePublishCard({
         </div>
       )}
 
-      {!driveToken ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-          <GoogleSignInButton
-            onClick={() => void onSignIn()}
-            disabled={isSigningIn}
-            label={isSigningIn ? 'Подключение…' : 'Подключить Google Drive'}
-            className="h-9 px-4 text-[13px]"
-          />
-        </div>
-      ) : (
+      {driveConfigured ? (
         <button
           type="button"
           disabled={busy}
-          onClick={() => void handleRequestUpload()}
+          onClick={() => setConfirmUploadOpen(true)}
           className="liquid-btn ghost sm block"
         >
           {currentLink ? <RefreshCw className="h-3.5 w-3.5" /> : <CloudUpload className="h-3.5 w-3.5" />}
@@ -303,19 +253,24 @@ export function GoogleDrivePublishCard({
             ? `Обновить ${DRIVE_FORMAT_META[format].short} на Google Drive`
             : `Выгрузить ${DRIVE_FORMAT_META[format].short} в Google Drive`}
         </button>
+      ) : (
+        <div className="rounded-[12px] border border-dashed border-[var(--edge)] px-3 py-2 text-[11px] text-[var(--ink-2)]">
+          Откройте раздел «Система» → «Google Drive», скопируйте готовый скрипт Google Apps Script и задайте{' '}
+          <code className="font-mono text-[var(--ink)]">GOOGLE_DRIVE_WEBHOOK_URL</code> в настройках хостинга.
+        </div>
       )}
 
       <ConfirmModal
         open={confirmUploadOpen}
         title={
           currentLink
-            ? `Обновить файл на Google Drive?`
-            : `Выгрузить подписку в Google Drive?`
+            ? 'Обновить файл на Google Drive?'
+            : 'Выгрузить подписку в Google Drive?'
         }
         description={
           currentLink
             ? `Файл «${currentLink.fileName}» для «${payload.targetName}» будет перезаписан актуальной версией (${DRIVE_FORMAT_META[format].label}) и останется доступен по прямой ссылке для всех, у кого она есть.`
-            : `В папке «VPN Panel Subscriptions» на вашем Google Drive будет создан файл (${DRIVE_FORMAT_META[format].label}) для «${payload.targetName}» с доступом «Чтение по ссылке», чтобы VPN-клиенты могли скачивать его напрямую.`
+            : `На вашем Google Drive будет создан файл (${DRIVE_FORMAT_META[format].label}) для «${payload.targetName}» с доступом «Чтение по ссылке», чтобы VPN-клиенты могли скачивать его напрямую.`
         }
         confirmLabel={currentLink ? 'Обновить файл' : 'Выгрузить и открыть ссылку'}
         cancelLabel="Отмена"
@@ -328,9 +283,9 @@ export function GoogleDrivePublishCard({
         open={Boolean(confirmDeleteTarget)}
         title={`Удалить «${confirmDeleteTarget?.fileName || ''}»?`}
         description={
-          driveToken
-            ? 'Файл будет удалён из вашего Google Drive и из списка ссылок панели. Старая ссылка перестанет работать.'
-            : 'Запись будет удалена из панели. Чтобы удалить сам файл с Google Drive, сначала подключите Google-аккаунт.'
+          driveConfigured
+            ? 'Файл будет отправлен в корзину Google Drive и удалён из списка ссылок панели. Старая ссылка перестанет работать.'
+            : 'Запись будет удалена из панели.'
         }
         confirmLabel="Удалить"
         cancelLabel="Отмена"
@@ -343,7 +298,7 @@ export function GoogleDrivePublishCard({
         open={Boolean(qrLink)}
         onClose={() => setQrLink(null)}
         center
-        title={qrLink ? `QR · Google Drive` : ''}
+        title="QR · Google Drive"
         description={qrLink ? `${qrLink.targetName} · ${qrLink.fileName}` : undefined}
       >
         {qrLink && (

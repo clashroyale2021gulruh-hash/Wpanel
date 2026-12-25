@@ -14,23 +14,10 @@ export interface DriveFileItem {
   parents?: string[];
 }
 
-export class DriveApiError extends Error {
-  status: number;
-  constructor(message: string, status: number) {
-    super(message);
-    this.status = status;
-  }
-}
-
-export interface DriveUploadResult {
-  fileId: string;
-  fileName: string;
-  folderId: string | null;
-  directUrl: string;
-  altDirectUrl: string;
-  viewUrl: string;
-  happDeepLink: string;
-  isPublic: boolean;
+export interface DriveStatusResponse {
+  configured: boolean;
+  folderName: string;
+  hasSecret: boolean;
 }
 
 export const DRIVE_FORMAT_META: Record<
@@ -97,229 +84,157 @@ export function buildDriveDirectUrls(fileId: string) {
   return { directUrl, altDirectUrl, viewUrl, happDeepLink };
 }
 
-async function handleDriveResponse<T>(res: Response): Promise<T> {
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  const text = await res.text();
-  let json: any = null;
-  try {
-    json = text ? JSON.parse(text) : null;
-  } catch {
-    json = null;
-  }
-  if (!res.ok) {
-    const detail =
-      json?.error?.message ||
-      (res.status === 401
-        ? 'Сессия Google Drive истекла. Войдите снова.'
-        : `Ошибка Google Drive API (${res.status})`);
-    throw new DriveApiError(String(detail), res.status);
-  }
-  return json as T;
-}
-
-function escapeQueryValue(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-}
-
-export async function ensureDriveFolder(
-  accessToken: string,
-  folderName = DRIVE_FOLDER_NAME
-): Promise<string> {
-  const q = `mimeType = 'application/vnd.google-apps.folder' and name = '${escapeQueryValue(folderName)}' and trashed = false`;
-  const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=5`;
-  const listRes = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  const data = await handleDriveResponse<{ files?: Array<{ id: string; name: string }> }>(listRes);
-  if (data.files && data.files.length > 0) {
-    return data.files[0].id;
-  }
-
-  const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      name: folderName,
-      mimeType: 'application/vnd.google-apps.folder',
-    }),
-  });
-  const created = await handleDriveResponse<{ id: string }>(createRes);
-  return created.id;
-}
-
-export async function listDriveFolderFiles(
-  accessToken: string,
-  folderId: string
-): Promise<DriveFileItem[]> {
-  const q = `'${escapeQueryValue(folderId)}' in parents and trashed = false`;
-  const fields = 'files(id,name,mimeType,size,modifiedTime,webViewLink,webContentLink,shared,parents)';
-  const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&orderBy=modifiedTime%20desc&pageSize=100&fields=${encodeURIComponent(fields)}`;
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  const data = await handleDriveResponse<{ files?: DriveFileItem[] }>(res);
-  return data.files || [];
-}
-
-function buildMultipartBody(
-  metadata: Record<string, unknown>,
-  content: string,
-  contentType: string
-): { body: string; boundary: string } {
-  const boundary = `-------vpnpanel_${Math.random().toString(36).slice(2, 12)}`;
-  const body =
-    `--${boundary}\r\n` +
-    'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-    `${JSON.stringify(metadata)}\r\n` +
-    `--${boundary}\r\n` +
-    `Content-Type: ${contentType}\r\n\r\n` +
-    `${content}\r\n` +
-    `--${boundary}--`;
-  return { body, boundary };
-}
-
-export async function setDriveFilePublicReader(
-  accessToken: string,
-  fileId: string
-): Promise<void> {
-  const res = await fetch(
-    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/permissions`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        role: 'reader',
-        type: 'anyone',
-      }),
-    }
-  );
-  await handleDriveResponse(res);
-}
-
-export async function uploadOrUpdateDriveFile(
-  accessToken: string,
-  opts: {
-    existingFileId?: string | null;
-    folderId?: string | null;
-    fileName: string;
-    mimeType: string;
-    content: string;
-    makePublic?: boolean;
-  }
-): Promise<DriveUploadResult> {
-  const folderId = opts.folderId || (await ensureDriveFolder(accessToken));
-  const fields = 'id,name,webViewLink,webContentLink,shared,modifiedTime';
-
-  const createNew = async () => {
-    const metadata: Record<string, unknown> = {
-      name: opts.fileName,
-      mimeType: opts.mimeType,
-      parents: [folderId],
-    };
-    const { body, boundary } = buildMultipartBody(metadata, opts.content, opts.mimeType);
-    const res = await fetch(
-      `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=${encodeURIComponent(fields)}`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': `multipart/related; boundary=${boundary}`,
-        },
-        body,
-      }
-    );
-    return handleDriveResponse<{ id: string; name: string }>(res);
-  };
-
-  let uploaded: { id: string; name: string };
-  if (opts.existingFileId) {
-    const metadata: Record<string, unknown> = {
-      name: opts.fileName,
-      mimeType: opts.mimeType,
-    };
-    const { body, boundary } = buildMultipartBody(metadata, opts.content, opts.mimeType);
-    const res = await fetch(
-      `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(opts.existingFileId)}?uploadType=multipart&fields=${encodeURIComponent(fields)}`,
-      {
-        method: 'PATCH',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': `multipart/related; boundary=${boundary}`,
-        },
-        body,
-      }
-    );
-    if (res.status === 404) {
-      // File was deleted manually on Google Drive — recreate cleanly
-      uploaded = await createNew();
-    } else {
-      uploaded = await handleDriveResponse<{ id: string; name: string }>(res);
-    }
-  } else {
-    uploaded = await createNew();
-  }
-
-  let isPublic = false;
-  if (opts.makePublic !== false) {
-    await setDriveFilePublicReader(accessToken, uploaded.id);
-    isPublic = true;
-  }
-
-  const urls = buildDriveDirectUrls(uploaded.id);
-  return {
-    fileId: uploaded.id,
-    fileName: uploaded.name || opts.fileName,
-    folderId,
-    isPublic,
-    ...urls,
-  };
-}
-
-export async function deleteDriveFile(accessToken: string, fileId: string): Promise<void> {
-  const res = await fetch(
-    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`,
-    {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${accessToken}` },
-    }
-  );
-  if (res.status === 404) return;
-  await handleDriveResponse(res);
-}
-
 export function formatSubscriptionPayloadForDrive(
   format: DriveLinkFormat,
-  data: {
+  source: {
     happSubscriptionText?: string;
-    allLinksText: string;
+    allLinksText?: string;
     clashYaml?: string;
     singboxJson?: string;
     bundleJson?: string;
   }
-): { content: string; mimeType: string; ext: string } {
+): { content: string; ext: string; mimeType: string } {
   const meta = DRIVE_FORMAT_META[format];
-  if (format === 'clash_yaml') {
-    return { content: data.clashYaml || '', mimeType: meta.mimeType, ext: meta.ext };
-  }
-  if (format === 'singbox_json') {
-    return { content: data.singboxJson || '{}', mimeType: meta.mimeType, ext: meta.ext };
-  }
-  if (format === 'bundle_json') {
-    return { content: data.bundleJson || '{}', mimeType: meta.mimeType, ext: meta.ext };
+  if (format === 'happ_base64') {
+    const raw = (source.happSubscriptionText || '').trim();
+    const looksBase64 = /^[A-Za-z0-9+/=\s]+$/.test(raw) && !raw.includes('://');
+    const content = raw ? (looksBase64 ? raw : encodeUtf8Base64(raw)) : '';
+    return { content, ext: meta.ext, mimeType: meta.mimeType };
   }
   if (format === 'links_txt') {
-    return { content: data.allLinksText || '', mimeType: meta.mimeType, ext: meta.ext };
+    return { content: (source.allLinksText || '').trim(), ext: meta.ext, mimeType: meta.mimeType };
   }
-  // happ_base64: prefer raw text list base64-encoded for universal Happ / v2rayNG / Streisand compatibility
-  const raw = (data.happSubscriptionText || data.allLinksText || '').trim();
-  const base64 = raw ? encodeUtf8Base64(raw) : '';
-  return { content: base64, mimeType: meta.mimeType, ext: meta.ext };
+  if (format === 'clash_yaml') {
+    return { content: (source.clashYaml || '').trim(), ext: meta.ext, mimeType: meta.mimeType };
+  }
+  if (format === 'singbox_json') {
+    return { content: (source.singboxJson || '').trim(), ext: meta.ext, mimeType: meta.mimeType };
+  }
+  return { content: (source.bundleJson || '').trim(), ext: meta.ext, mimeType: meta.mimeType };
 }
+
+/**
+ * Ready-to-deploy Google Apps Script Web App code.
+ * Runs inside the owner's Google account — zero Firebase, zero domain allowlists.
+ * Optional: set script property WEBHOOK_SECRET to match GOOGLE_DRIVE_WEBHOOK_SECRET.
+ */
+export const GOOGLE_DRIVE_APPS_SCRIPT_CODE = `// Google Apps Script Web App for VPN Panel Subscriptions
+// Deploy -> New deployment -> Web app -> Execute as: Me -> Who has access: Anyone
+// Optional: Project Settings -> Script Properties -> add WEBHOOK_SECRET
+
+const DEFAULT_FOLDER = 'VPN Panel Subscriptions';
+
+function jsonOut(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function getOrCreateFolder(name) {
+  const folderName = String(name || DEFAULT_FOLDER).trim() || DEFAULT_FOLDER;
+  const it = DriveApp.getFoldersByName(folderName);
+  if (it.hasNext()) return it.next();
+  return DriveApp.createFolder(folderName);
+}
+
+function checkSecret(data) {
+  const expected = PropertiesService.getScriptProperties().getProperty('WEBHOOK_SECRET') || '';
+  if (!expected) return true;
+  return String(data.secret || '') === expected;
+}
+
+function doPost(e) {
+  try {
+    const data = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    if (!checkSecret(data)) {
+      return jsonOut({ ok: false, error: 'Unauthorized' });
+    }
+
+    const action = String(data.action || '');
+    const folder = getOrCreateFolder(data.folderName);
+
+    if (action === 'list') {
+      const files = [];
+      const it = folder.getFiles();
+      while (it.hasNext()) {
+        const f = it.next();
+        if (f.isTrashed()) continue;
+        files.push({
+          id: f.getId(),
+          name: f.getName(),
+          mimeType: f.getMimeType(),
+          size: String(f.getSize()),
+          modifiedTime: f.getLastUpdated().toISOString(),
+          webViewLink: f.getUrl(),
+          shared: f.getSharingAccess() === DriveApp.Access.ANYONE_WITH_LINK || f.getSharingAccess() === DriveApp.Access.ANYONE,
+        });
+      }
+      files.sort((a, b) => String(b.modifiedTime).localeCompare(String(a.modifiedTime)));
+      return jsonOut({
+        ok: true,
+        folderId: folder.getId(),
+        folderUrl: folder.getUrl(),
+        files,
+      });
+    }
+
+    if (action === 'upload') {
+      const fileName = String(data.fileName || 'subscription.txt').slice(0, 160);
+      const mimeType = String(data.mimeType || 'text/plain').split(';')[0].trim() || 'text/plain';
+      const content = String(data.content || '');
+      const existingId = data.existingFileId ? String(data.existingFileId).trim() : '';
+      let file = null;
+
+      if (existingId) {
+        try {
+          const candidate = DriveApp.getFileById(existingId);
+          if (!candidate.isTrashed()) {
+            candidate.setContent(content);
+            candidate.setName(fileName);
+            file = candidate;
+          }
+        } catch (err) {
+          file = null;
+        }
+      }
+
+      if (!file) {
+        const byName = folder.getFilesByName(fileName);
+        if (byName.hasNext()) {
+          file = byName.next();
+          file.setContent(content);
+        } else {
+          file = folder.createFile(Utilities.newBlob(content, mimeType, fileName));
+        }
+      }
+
+      if (data.makePublic !== false) {
+        file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+      }
+
+      return jsonOut({
+        ok: true,
+        fileId: file.getId(),
+        fileName: file.getName(),
+        folderId: folder.getId(),
+        isPublic: data.makePublic !== false,
+      });
+    }
+
+    if (action === 'delete') {
+      const fileId = String(data.fileId || '').trim();
+      if (!fileId) return jsonOut({ ok: false, error: 'Missing fileId' });
+      try {
+        DriveApp.getFileById(fileId).setTrashed(true);
+      } catch (err) {
+        // Already deleted
+      }
+      return jsonOut({ ok: true });
+    }
+
+    return jsonOut({ ok: false, error: 'Unknown action' });
+  } catch (err) {
+    return jsonOut({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
+}
+`;

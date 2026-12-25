@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Activity, Check, Copy, Download, ExternalLink, Filter, Flag, Globe, Link2, Pause, PenLine, Play, Plus, QrCode, RefreshCw, Trash2 } from 'lucide-react';
+import { Activity, Check, Copy, Download, Filter, Flag, Globe, Link2, Pause, PenLine, Play, Plus, QrCode, RefreshCw, Trash2 } from 'lucide-react';
+import QRCode from 'qrcode';
 import { api } from '../api';
 import type { AdminRole, DrivePublishedLink, ExternalSubscriptionSource, ServerSharePayload, VpnServer } from '../types';
 import {
@@ -26,11 +27,7 @@ interface ServersViewProps {
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   driveLinks?: DrivePublishedLink[];
-  driveToken?: string | null;
-  driveUserEmail?: string | null;
-  isSigningInDrive?: boolean;
-  onDriveSignIn?: () => Promise<string | null>;
-  onDriveUnauthorized?: () => void;
+  driveConfigured?: boolean;
   onRefreshDriveLinks?: () => Promise<void>;
 }
 
@@ -56,11 +53,7 @@ export function ServersView({
   onRefresh,
   onNotify,
   driveLinks = [],
-  driveToken = null,
-  driveUserEmail = null,
-  isSigningInDrive = false,
-  onDriveSignIn,
-  onDriveUnauthorized,
+  driveConfigured = false,
   onRefreshDriveLinks,
 }: ServersViewProps) {
   const isOwner = role === 'owner';
@@ -511,6 +504,7 @@ export function ServersView({
   const [confirmBusy, setConfirmBusy] = useState(false);
 
   const [shareModal, setShareModal] = useState<ServerSharePayload | null>(null);
+  const [serverDriveQrUrl, setServerDriveQrUrl] = useState<string>('');
   const [shareQrMode, setShareQrMode] = useState<'sub' | 'node'>('sub');
   const [shareTab, setShareTab] = useState<'happ' | 'vless' | 'vmess' | 'trojan' | 'ss' | 'hy2' | 'clash' | 'singbox'>('happ');
   const [shareCopied, setShareCopied] = useState<string | null>(null);
@@ -538,6 +532,37 @@ export function ServersView({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [rotateShareTarget, shareModal, hy2Modal, setupTarget, modalOpen, saving]);
+
+  const activeShareDriveUrl = shareModal
+    ? (() => {
+        const matches = driveLinks.filter(
+          (d) => d.kind === 'server' && d.targetId === shareModal.serverId
+        );
+        return (matches.find((d) => d.format === 'happ_base64') || matches[0])?.directUrl || '';
+      })()
+    : '';
+
+  useEffect(() => {
+    if (!activeShareDriveUrl) {
+      setServerDriveQrUrl('');
+      return;
+    }
+    let alive = true;
+    void QRCode.toDataURL(activeShareDriveUrl, {
+      margin: 1,
+      width: 340,
+      color: { dark: '#0c0f13', light: '#ffffff' },
+    })
+      .then((url) => {
+        if (alive) setServerDriveQrUrl(url);
+      })
+      .catch(() => {
+        if (alive) setServerDriveQrUrl('');
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeShareDriveUrl]);
 
   const openCreate = () => {
     setEditing(null);
@@ -1332,9 +1357,11 @@ export function ServersView({
         );
         const activeServerDriveLink =
           serverDriveMatches.find((d) => d.format === 'happ_base64') || serverDriveMatches[0] || null;
-        const primaryShareUrl = activeServerDriveLink?.directUrl || shareModal.subscriptionUrl;
-        const primaryShareHapp = activeServerDriveLink?.happDeepLink || shareModal.happDeepLink;
-        const clientLinks = buildClientDeepLinks(primaryShareUrl, shareModal.serverName);
+        const primaryShareUrl = activeServerDriveLink?.directUrl || '';
+        const primaryShareHapp = activeServerDriveLink?.happDeepLink || '';
+        const clientLinks = primaryShareUrl
+          ? buildClientDeepLinks(primaryShareUrl, shareModal.serverName)
+          : null;
 
         return (
           <Sheet
@@ -1353,7 +1380,7 @@ export function ServersView({
                     onClick={() => setShareQrMode('sub')}
                     className={`liquid-chip ${shareQrMode === 'sub' ? 'on' : ''}`}
                   >
-                    Подписка
+                    Google Drive QR
                   </button>
                   <button
                     type="button"
@@ -1363,81 +1390,85 @@ export function ServersView({
                     Прямой узел
                   </button>
                 </div>
-                <img
-                  src={shareQrMode === 'sub' ? shareModal.qrDataUrl : shareModal.nodeQrDataUrl}
-                  alt={`QR подписки сервера ${shareModal.serverName}`}
-                  className="h-48 w-48 rounded-[20px] bg-white p-2.5 shadow-lg"
-                />
-                <p className="liquid-muted mt-2.5 text-center text-[12px]">
-                  {shareQrMode === 'sub'
-                    ? 'Сканируйте в Happ, v2rayNG, Shadowrocket или Streisand — подтянет все активные протоколы сервера.'
-                    : 'Прямой VLESS-Reality QR этого сервера.'}
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <a href={primaryShareHapp} className="liquid-btn sm block">
-                  Открыть в Happ
-                </a>
-                <a
-                  href={shareModal.subPageUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="liquid-btn ghost sm block"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  Портал сервера
-                </a>
-              </div>
-
-              <div>
-                <div className="liquid-label mb-1.5">Импорт в клиент</div>
-                <div className="flex flex-wrap gap-1.5">
-                  {clientLinks.clients.map((c) => (
-                    <a key={c.id} href={c.href} className="liquid-chip">
-                      {c.label}
-                    </a>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <div className="mb-1.5 flex items-center justify-between gap-2">
-                  <span className="liquid-label">
-                    {activeServerDriveLink
-                      ? 'Ссылка подписки сервера · Google Drive'
-                      : 'Ссылка подписки сервера'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      copyShareText(
-                        'url',
-                        primaryShareUrl,
-                        activeServerDriveLink
-                          ? 'Ссылка Google Drive скопирована'
-                          : 'Ссылка подписки скопирована'
-                      )
-                    }
-                    className="liquid-chip on"
-                  >
-                    {shareCopied === 'url' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                    {shareCopied === 'url' ? 'Скопировано' : 'Копировать'}
-                  </button>
-                </div>
-                <input
-                  readOnly
-                  value={primaryShareUrl}
-                  className="liquid-input font-mono text-[12px]"
-                />
-                {!shareModal.shareEnabled && !activeServerDriveLink && (
-                  <p className="mt-1 text-[12px] text-[var(--ink-2)]">
-                    Доступ по ссылке сейчас отключён — клиенты получат 404.
-                  </p>
+                {shareQrMode === 'sub' ? (
+                  activeServerDriveLink && serverDriveQrUrl ? (
+                    <>
+                      <img
+                        src={serverDriveQrUrl}
+                        alt={`QR Google Drive сервера ${shareModal.serverName}`}
+                        className="h-48 w-48 rounded-[20px] bg-white p-2.5 shadow-lg"
+                      />
+                      <p className="liquid-muted mt-2.5 text-center text-[12px]">
+                        Прямой QR-код на файл подписки сервера в Google Drive (без адреса панели).
+                      </p>
+                    </>
+                  ) : (
+                    <div className="flex h-36 w-full flex-col items-center justify-center rounded-[18px] border border-dashed border-[var(--edge)] px-4 text-center">
+                      <p className="text-[13px] font-medium">Сервер ещё не загружен в Google Drive</p>
+                      <p className="liquid-muted mt-1 text-[12px]">
+                        Загрузите подписку сервера ниже — появятся ссылка Drive и QR-код.
+                      </p>
+                    </div>
+                  )
+                ) : (
+                  <>
+                    <img
+                      src={shareModal.nodeQrDataUrl}
+                      alt={`QR узла сервера ${shareModal.serverName}`}
+                      className="h-48 w-48 rounded-[20px] bg-white p-2.5 shadow-lg"
+                    />
+                    <p className="liquid-muted mt-2.5 text-center text-[12px]">
+                      Прямой QR узла (без адреса панели).
+                    </p>
+                  </>
                 )}
               </div>
 
-              {onDriveSignIn && onDriveUnauthorized && onRefreshDriveLinks && (
+              {activeServerDriveLink && clientLinks ? (
+                <>
+                  <a href={primaryShareHapp} className="liquid-btn sm block">
+                    Открыть в Happ
+                  </a>
+
+                  <div>
+                    <div className="liquid-label mb-1.5">Импорт в клиент</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {clientLinks.clients.map((c) => (
+                        <a key={c.id} href={c.href} className="liquid-chip">
+                          {c.label}
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <span className="liquid-label">Ссылка подписки сервера · Google Drive</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          copyShareText('url', primaryShareUrl, 'Ссылка Google Drive скопирована')
+                        }
+                        className="liquid-chip on"
+                      >
+                        {shareCopied === 'url' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                        {shareCopied === 'url' ? 'Скопировано' : 'Копировать'}
+                      </button>
+                    </div>
+                    <input
+                      readOnly
+                      value={primaryShareUrl}
+                      className="liquid-input font-mono text-[12px]"
+                    />
+                  </div>
+                </>
+              ) : (
+                <div className="glass small px-3.5 py-2.5 text-[12px] text-[var(--ink-2)]">
+                  Ссылки с доменом панели отключены. Загрузите подписку сервера на Google Drive ниже, чтобы получить ссылку и QR-код.
+                </div>
+              )}
+
+              {onRefreshDriveLinks && (
                 <GoogleDrivePublishCard
                   payload={{
                     kind: 'server',
@@ -1449,11 +1480,7 @@ export function ServersView({
                     singboxJson: shareModal.singboxJson,
                   }}
                   driveLinks={driveLinks}
-                  driveToken={driveToken}
-                  driveUserEmail={driveUserEmail}
-                  isSigningIn={isSigningInDrive}
-                  onSignIn={onDriveSignIn}
-                  onDriveUnauthorized={onDriveUnauthorized}
+                  driveConfigured={driveConfigured}
                   onRefreshDriveLinks={onRefreshDriveLinks}
                   onNotify={onNotify}
                 />
