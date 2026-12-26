@@ -90,8 +90,8 @@ export function ChangelogV15Sheet({
       open={open}
       onClose={onClose}
       wide
-      title="Обновление v1.5 Max"
-      description="10 крупных подсистем: индекс здоровья, Live-обзор, +30д в один клик, редактирование и шаблоны профилей, тест всех вебхуков и KPI аудита."
+      title="Обновление VPN Панель 2.0"
+      description="Автообновление Google Drive без смены ссылок, умное отключение и автовозврат узлов, антиспам-оповещения, расширенная аналитика и ускоренный интерфейс."
     >
       <div className="space-y-3">
         <div className="glass small flex items-center gap-3 px-3.5 py-3">
@@ -99,9 +99,9 @@ export function ChangelogV15Sheet({
             <Sparkles className="h-4 w-4" />
           </div>
           <div className="min-w-0 text-[13px]">
-            <div className="font-semibold">Флагманский релиз v1.5 Max</div>
+            <div className="font-semibold">Релиз VPN Панель 2.0</div>
             <div className="liquid-muted text-[12px]">
-              Все 10 модулей работают с реальными данными, защищены и совместимы с Netlify Blobs.
+              Работает без Firebase с любого домена. Все изменения клиентов, серверов и настроек автоматически обновляют файлы на Google Drive.
             </div>
           </div>
         </div>

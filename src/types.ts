@@ -651,6 +651,7 @@ export interface DashboardData {
     healthy: number;
     degraded: number;
     unreachable: number;
+    autoDisabled?: number;
     list: Array<{
       id: string;
       name: string;
@@ -658,6 +659,8 @@ export interface DashboardData {
       address: string;
       port: number;
       healthStatus: HealthStatus;
+      autoDisabled?: boolean;
+      consecutiveFailures?: number;
       xrayRunning: boolean;
       configValid: boolean;
       cpuPercent: number | null;
@@ -674,6 +677,12 @@ export interface DashboardData {
       realityKeyExpiresAt?: string | null;
       lastCheckedAt: string | null;
     }>;
+  };
+  driveSync?: {
+    total: number;
+    synced: number;
+    pending: number;
+    failed: number;
   };
   backups?: {
     count: number;

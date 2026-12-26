@@ -130,7 +130,7 @@ export function DashboardView({
   useEffect(() => {
     if (!autoRefresh) return;
     const id = window.setInterval(() => {
-      onSyncStats();
+      if (document.visibilityState === 'visible') onSyncStats();
     }, 30000);
     return () => window.clearInterval(id);
   }, [autoRefresh, onSyncStats]);
@@ -196,7 +196,7 @@ export function DashboardView({
 
   if (!data) return null;
 
-  const { system, users, traffic, servers, backups, protocols, xray, recentUsers, recentAudits } = data;
+  const { system, users, traffic, servers, driveSync, backups, protocols, xray, recentUsers, recentAudits } = data;
   const totalQuotaGb = servers.list.reduce((acc, s) => acc + (s.maxMonthlyTrafficGb || 0), 0);
   const totalMonthlyBytes = servers.list.reduce((acc, s) => acc + (s.monthlyUsedBytes || 0), 0);
   const quotaPct =
@@ -228,10 +228,10 @@ export function DashboardView({
             type="button"
             onClick={() => setV15Open(true)}
             className="liquid-chip on"
-            title="Что нового в v1.5 Max"
+            title="Что нового в 2.0"
           >
             <Sparkles className="mr-1 inline h-3 w-3" />
-            v1.5 Max
+            v2.0
           </button>
           <button
             type="button"
@@ -306,11 +306,15 @@ export function DashboardView({
         </a>
         <button
           type="button"
-          onClick={() => setV15Open(true)}
-          className="liquid-chip on whitespace-nowrap"
+          onClick={() => onNavigate('drive')}
+          className={`liquid-chip whitespace-nowrap tabular-nums ${
+            driveSync && driveSync.failed > 0 ? 'text-rose-400' : ''
+          }`}
+          title="Статус автосинхронизации Google Drive"
         >
-          <Sparkles className="mr-1.5 inline h-3.5 w-3.5" />
-          v1.5 Max
+          Drive{driveSync ? `: ${driveSync.synced}/${driveSync.total}` : ''}
+          {driveSync && driveSync.pending > 0 ? ` · ${driveSync.pending} в оч.` : ''}
+          {driveSync && driveSync.failed > 0 ? ` · ${driveSync.failed} ош.` : ''}
         </button>
       </div>
 
@@ -463,7 +467,12 @@ export function DashboardView({
         >
           <div className="liquid-muted text-[13px]">Серверы</div>
           <div className="liquid-num mt-1.5 text-[26px]">{healthyServers}</div>
-          <div className="liquid-dim mt-0.5 tabular-nums">из {servers.total} в сети</div>
+          <div className="liquid-dim mt-0.5 tabular-nums">
+            из {servers.total} в сети
+            {(servers.autoDisabled ?? 0) > 0 && (
+              <span className="text-rose-400"> · {servers.autoDisabled} автооткл.</span>
+            )}
+          </div>
         </button>
         <button
           type="button"
@@ -516,9 +525,15 @@ export function DashboardView({
                       {typeof s.diskPercent === 'number' ? ` · диск ${s.diskPercent.toFixed(0)}%` : ''}
                       {typeof s.latencyMs === 'number' ? ` · ${s.latencyMs} мс` : ''} ·{' '}
                       {getMetricsSourceLabel(s.metricsSource)}
+                      {(s.consecutiveFailures ?? 0) > 0 && (
+                        <span className="text-amber-300"> · сбоев: {s.consecutiveFailures}</span>
+                      )}
+                      {s.autoDisabled && <span className="text-rose-400"> · автооткл.</span>}
                     </div>
                   </div>
-                  <span className="liquid-status">{getHealthLabel(s.healthStatus)}</span>
+                  <span className="liquid-status">
+                    {s.autoDisabled ? 'Автооткл.' : getHealthLabel(s.healthStatus)}
+                  </span>
                 </div>
               );
             })}

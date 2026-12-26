@@ -156,10 +156,10 @@ export function SystemHubView({
               type="button"
               onClick={() => setChangelogOpen(true)}
               className="liquid-chip on"
-              title="Что нового в v1.5"
+              title="Что нового в v2.0"
             >
               <Sparkles className="mr-1 inline h-3 w-3" />
-              v1.5
+              v2.0
             </button>
           </div>
         </div>
@@ -176,7 +176,7 @@ export function SystemHubView({
               Шаблоны планов, генератор кодов и портал /redeem
             </div>
           </div>
-          <span className="liquid-chip on">v1.5</span>
+          <span className="liquid-dim text-[12px]">Открыть</span>
         </div>
 
         <div className="liquid-item tappable" onClick={() => onNavigate('analytics')}>
@@ -186,10 +186,10 @@ export function SystemHubView({
           <div className="min-w-0 flex-1">
             <div className="text-[15px] font-semibold">Аналитика и графики</div>
             <div className="liquid-muted truncate text-[13px]">
-              Статусы, протоколы, страны, пинг и экспорт CSV
+              Статусы, протоколы, страны, пинг, Drive и экспорт CSV
             </div>
           </div>
-          <span className="liquid-chip on">v1.5</span>
+          <span className="liquid-dim text-[12px]">Открыть</span>
         </div>
 
         <div className="liquid-item tappable" onClick={() => onNavigate('notifications')}>

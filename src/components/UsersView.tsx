@@ -1977,6 +1977,16 @@ export function UsersView({
                       </>
                     )}{' '}
                     · {user.ownerUsername || 'admin'}
+                    {(() => {
+                      const drv = getUserDriveLink(user.id);
+                      if (drv?.syncStatus === 'pending') {
+                        return <span className="text-amber-300"> · Drive в оч.</span>;
+                      }
+                      if (drv?.syncStatus === 'failed') {
+                        return <span className="text-rose-400"> · Drive ош.</span>;
+                      }
+                      return null;
+                    })()}
                   </div>
                   {limitBytes > 0 && (
                     <div className="liquid-meter mt-2">

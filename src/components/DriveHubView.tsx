@@ -75,9 +75,13 @@ export function DriveHubView({
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [syncingLinkId, setSyncingLinkId] = useState<string | null>(null);
   const [syncingPending, setSyncingPending] = useState(false);
+  const [syncingAll, setSyncingAll] = useState(false);
 
   const pendingOrFailedCount = driveLinks.filter(
     (item) => item.syncStatus === 'pending' || item.syncStatus === 'failed'
+  ).length;
+  const syncableCount = driveLinks.filter(
+    (item) => item.kind === 'user' || item.kind === 'server'
   ).length;
 
   const handleSyncSingleLink = async (item: DrivePublishedLink) => {
@@ -108,6 +112,23 @@ export function DriveHubView({
       onNotify(err instanceof Error ? err.message : 'Не удалось синхронизировать очередь.', 'error');
     } finally {
       setSyncingPending(false);
+    }
+  };
+
+  const handleSyncAll = async () => {
+    setSyncingAll(true);
+    try {
+      const res = await api.syncAllDriveLinks();
+      await onRefreshDriveLinks();
+      if (res.failed > 0) {
+        onNotify(`Обновлено: ${res.synced}/${res.total}, ошибок: ${res.failed}`, 'error');
+      } else {
+        onNotify(`Все ссылки обновлены на Google Drive: ${res.synced}`);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось обновить ссылки.', 'error');
+    } finally {
+      setSyncingAll(false);
     }
   };
 
@@ -522,16 +543,28 @@ export function DriveHubView({
               Обновляются автоматически при любых изменениях клиентов и серверов — ссылка и QR не меняются.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {driveConfigured && pendingOrFailedCount > 0 && (
               <button
                 type="button"
-                disabled={syncingPending}
+                disabled={syncingPending || syncingAll}
                 onClick={() => void handleSyncPending()}
                 className="liquid-btn ghost sm"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${syncingPending ? 'animate-spin' : ''}`} />
                 Синхр. очередь ({pendingOrFailedCount})
+              </button>
+            )}
+            {driveConfigured && syncableCount > 0 && (
+              <button
+                type="button"
+                disabled={syncingAll || syncingPending}
+                onClick={() => void handleSyncAll()}
+                className="liquid-btn ghost sm"
+                title="Перезалить актуальные данные во все существующие файлы Google Drive без смены ссылок"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncingAll ? 'animate-spin' : ''}`} />
+                {syncingAll ? 'Обновляем…' : 'Обновить все'}
               </button>
             )}
             <span className="liquid-dim text-[12px] tabular-nums">{driveLinks.length}</span>

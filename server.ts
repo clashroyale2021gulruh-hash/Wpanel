@@ -2473,6 +2473,7 @@ app.get('/api/dashboard', (req: AuthedRequest, res) => {
       healthy: visibleServers.filter((s) => s.healthStatus === 'healthy').length,
       degraded: visibleServers.filter((s) => s.healthStatus === 'degraded').length,
       unreachable: visibleServers.filter((s) => s.healthStatus === 'unreachable').length,
+      autoDisabled: visibleServers.filter((s) => Boolean(s.autoDisabled)).length,
       list: visibleServers.map((s) => ({
         id: s.id,
         name: s.name,
@@ -2480,6 +2481,8 @@ app.get('/api/dashboard', (req: AuthedRequest, res) => {
         address: s.address,
         port: s.port,
         healthStatus: s.healthStatus,
+        autoDisabled: Boolean(s.autoDisabled),
+        consecutiveFailures: s.consecutiveFailures ?? 0,
         xrayRunning: s.xrayRunning,
         configValid: s.configValid,
         cpuPercent: typeof s.cpuPercent === 'number' ? s.cpuPercent : null,
@@ -2497,6 +2500,20 @@ app.get('/api/dashboard', (req: AuthedRequest, res) => {
         lastCheckedAt: s.lastCheckedAt,
       })),
     },
+    driveSync: (() => {
+      const visibleLinks = (db.driveLinks || []).filter((item) =>
+        canAdminAccessDriveLink(actor, item, db)
+      );
+      let synced = 0;
+      let pending = 0;
+      let failed = 0;
+      for (const dl of visibleLinks) {
+        if (dl.syncStatus === 'pending') pending += 1;
+        else if (dl.syncStatus === 'failed') failed += 1;
+        else synced += 1;
+      }
+      return { total: visibleLinks.length, synced, pending, failed };
+    })(),
     backups: (() => {
       const bkCfg = getBackupConfig();
       return {
@@ -3457,6 +3474,10 @@ app.post('/api/sub-sources/sync-all', async (req: AuthedRequest, res) => {
     duplicatesRemoved += r.duplicatesRemoved;
   }
 
+  if (createdCount > 0 || updatedCount > 0 || removedCount > 0) {
+    enqueueDriveSyncAll();
+  }
+
   addAudit({
     ...auditActor(req),
     action: 'sub_source.sync_all',
@@ -3496,6 +3517,12 @@ app.post('/api/sub-sources/:id/sync', async (req: AuthedRequest, res) => {
     return;
   }
   const syncResult = await syncSingleSubSource(src, rawUrl, actor);
+  if (
+    !syncResult.error &&
+    (syncResult.createdCount > 0 || syncResult.updatedCount > 0 || syncResult.removedCount > 0)
+  ) {
+    enqueueDriveSyncAll();
+  }
   addAudit({
     ...auditActor(req),
     action: 'sub_source.synced',
@@ -3623,6 +3650,9 @@ app.post('/api/servers/deduplicate', (req: AuthedRequest, res) => {
   }
 
   if (toRemoveIds.size > 0) {
+    const impactedUserIds = db.users
+      .filter((u) => u.allowedServerIds.some((sid) => toRemoveIds.has(sid)))
+      .map((u) => u.id);
     db.servers = db.servers.filter((s) => !toRemoveIds.has(s.id));
     detachRemovedServerIds(db, toRemoveIds);
     if (Array.isArray(db.subSources)) {
@@ -3631,6 +3661,7 @@ app.post('/api/servers/deduplicate', (req: AuthedRequest, res) => {
       }
     }
     saveDb();
+    if (impactedUserIds.length > 0) enqueueDriveSync({ userIds: impactedUserIds });
     addAudit({
       ...auditActor(req),
       action: 'server.deduplicated',
@@ -3668,6 +3699,9 @@ app.post('/api/servers/prune-unreachable', (req: AuthedRequest, res) => {
   );
 
   if (toRemoveIds.size > 0) {
+    const impactedUserIds = db.users
+      .filter((u) => u.allowedServerIds.some((sid) => toRemoveIds.has(sid)))
+      .map((u) => u.id);
     db.servers = db.servers.filter((s) => !toRemoveIds.has(s.id));
     detachRemovedServerIds(db, toRemoveIds);
     if (Array.isArray(db.subSources)) {
@@ -3676,6 +3710,7 @@ app.post('/api/servers/prune-unreachable', (req: AuthedRequest, res) => {
       }
     }
     saveDb();
+    if (impactedUserIds.length > 0) enqueueDriveSync({ userIds: impactedUserIds });
     addAudit({
       ...auditActor(req),
       action: 'server.pruned_unreachable',
@@ -3748,6 +3783,8 @@ app.post('/api/servers/bulk-rename', (req: AuthedRequest, res) => {
   let updatedCount = 0;
   const nowIso = new Date().toISOString();
 
+  const renamedServerIds: string[] = [];
+
   for (const s of db.servers) {
     if (!canAdminAccessServer(actor, s.id)) continue;
     const matched =
@@ -3761,12 +3798,14 @@ app.post('/api/servers/bulk-rename', (req: AuthedRequest, res) => {
     if (nextName !== s.name) {
       s.name = nextName;
       s.updatedAt = nowIso;
+      renamedServerIds.push(s.id);
       updatedCount += 1;
     }
   }
 
   if (updatedCount > 0) {
     saveDb();
+    enqueueDriveSync({ serverIds: renamedServerIds });
     addAudit({
       ...auditActor(req),
       action: 'server.bulk_renamed',
@@ -4789,6 +4828,9 @@ app.post('/api/servers/bulk-filter-action', (req: AuthedRequest, res) => {
 
   if (!f.dryRun && matched.length > 0) {
     const ids = new Set(matched.map((m) => m.id));
+    const impactedUserIds = db.users
+      .filter((u) => u.allowedServerIds.some((sid) => ids.has(sid)))
+      .map((u) => u.id);
     if (f.action === 'delete') {
       db.servers = db.servers.filter((s) => !ids.has(s.id));
       detachRemovedServerIds(db, ids);
@@ -4797,10 +4839,18 @@ app.post('/api/servers/bulk-filter-action', (req: AuthedRequest, res) => {
       const nowIso = new Date().toISOString();
       for (const s of matched) {
         s.enabled = nextEnabled;
+        s.autoDisabled = false;
+        s.autoDisabledAt = null;
+        if (nextEnabled) s.consecutiveFailures = 0;
         s.updatedAt = nowIso;
       }
     }
     saveDb();
+    if (f.action === 'delete') {
+      if (impactedUserIds.length > 0) enqueueDriveSync({ userIds: impactedUserIds });
+    } else {
+      enqueueDriveSync({ serverIds: Array.from(ids) });
+    }
     addAudit({
       ...auditActor(req),
       action: `server.bulk_filter_${f.action}`,
@@ -5398,6 +5448,7 @@ app.post('/api/servers/:id/rotate-keys', requireOwner, (req: AuthedRequest, res)
     db.settings.shortIds = [sid];
   }
   saveDb();
+  enqueueDriveSync({ serverIds: [srv.id] });
 
   addAudit({
     ...auditActor(req),
@@ -5436,6 +5487,7 @@ app.post('/api/servers/:id/share/rotate', requireOwner, async (req: AuthedReques
   rotateServerShareCredentials(srv);
   const actor = auditActor(req);
   syncConfigForServer(srv, actor.actor, actor.actorAdminId, actor.actorRole, actor.ip);
+  enqueueDriveSync({ serverIds: [srv.id] });
   addAudit({
     ...actor,
     action: 'server.share_rotated',
@@ -6272,6 +6324,7 @@ app.post('/api/users/:id/subscription/rotate', async (req: AuthedRequest, res) =
     return;
   }
   const nextSub = rotateUserSubscriptionToken(user);
+  enqueueDriveSync({ userIds: [user.id] });
   addAudit({
     ...auditActor(req),
     action: 'subscription.rotated',
@@ -7167,6 +7220,25 @@ app.post('/api/drive/links/:id/sync', async (req: AuthedRequest, res) => {
   res.json({ ok: true, link: result.link });
 });
 
+function enqueueDriveSyncAll(): number {
+  const db = loadDb();
+  if (!Array.isArray(db.driveLinks) || db.driveLinks.length === 0) return 0;
+  if (!getValidatedDriveWebhookUrl()) return 0;
+  const matched = db.driveLinks.filter((item) => item.kind === 'user' || item.kind === 'server');
+  if (matched.length === 0) return 0;
+  for (const link of matched) {
+    link.syncStatus = 'pending';
+    driveSyncPendingLinkIds.add(link.id);
+  }
+  saveDb();
+  if (driveSyncTimer) clearTimeout(driveSyncTimer);
+  driveSyncTimer = setTimeout(() => {
+    driveSyncTimer = null;
+    void flushDriveSyncQueue();
+  }, DRIVE_SYNC_DEBOUNCE_MS);
+  return matched.length;
+}
+
 app.post('/api/drive/sync-pending', async (req: AuthedRequest, res) => {
   const actor = req.adminAccount!;
   if (!getValidatedDriveWebhookUrl()) {
@@ -7186,6 +7258,37 @@ app.post('/api/drive/sync-pending', async (req: AuthedRequest, res) => {
     if (r.ok) synced += 1;
     else failed += 1;
   }
+  res.json({ ok: true, total: targets.length, synced, failed });
+});
+
+app.post('/api/drive/sync-all', async (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (!getValidatedDriveWebhookUrl()) {
+    res.status(400).json({ error: 'GOOGLE_DRIVE_WEBHOOK_URL не настроен на сервере.' });
+    return;
+  }
+  const db = loadDb();
+  const targets = (db.driveLinks || []).filter(
+    (item) =>
+      canAdminAccessDriveLink(actor, item, db) &&
+      (item.kind === 'user' || item.kind === 'server')
+  );
+  let synced = 0;
+  let failed = 0;
+  for (const item of targets) {
+    const r = await syncSingleDriveLinkRecord(item.id);
+    if (r.ok) synced += 1;
+    else failed += 1;
+  }
+  addAudit({
+    ...auditActor(req),
+    action: 'drive_link.sync_all',
+    target: `${targets.length} link(s)`,
+    objectType: 'drive_link',
+    objectId: 'sync-all',
+    detail: `Synced ${synced}/${targets.length} (failed ${failed})`,
+    outcome: failed > 0 ? 'warning' : 'success',
+  });
   res.json({ ok: true, total: targets.length, synced, failed });
 });
 
@@ -7365,6 +7468,32 @@ app.patch('/api/settings', requireOwner, (req: AuthedRequest, res) => {
     startBackgroundScheduler();
   }
 
+  const subAffectingKeys = [
+    'serverAddress',
+    'port',
+    'sni',
+    'serverNames',
+    'dest',
+    'fingerprint',
+    'flow',
+    'networkType',
+    'shortIds',
+    'subProfileTitle',
+    'subUpdateIntervalHours',
+    'subSupportUrl',
+    'subWebPageUrl',
+    'subAnnounceText',
+    'happRoutingPreset',
+    'happEnableFragment',
+    'hideUnreachableInSub',
+    'subRemarkTemplate',
+    'routing',
+    'warp',
+  ];
+  if (subAffectingKeys.some((k) => k in updates)) {
+    enqueueDriveSyncAll();
+  }
+
   addAudit({
     ...auditActor(req),
     action: 'settings.updated',
@@ -7397,6 +7526,7 @@ app.post('/api/settings/generate-keys', requireOwner, (req: AuthedRequest, res) 
     primary.updatedAt = rotNowIso;
   }
   saveDb();
+  if (primary) enqueueDriveSync({ serverIds: [primary.id] });
 
   appendLog('info', 'panel', `Generated new X25519 Reality keypair (${kp.method}) and shortId ${shortId}`);
   addAudit({

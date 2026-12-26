@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { Bot } from 'lucide-react';
 import { api, ApiError, setMemorySessionToken, type UserWithMeta } from './api';
 import type {
   AccentPreset,
@@ -46,6 +47,7 @@ const NotificationsView = lazy(() => import('./components/NotificationsView').th
 const AutomationView = lazy(() => import('./components/AutomationView').then((m) => ({ default: m.AutomationView })));
 const BrandingView = lazy(() => import('./components/BrandingView').then((m) => ({ default: m.BrandingView })));
 const DriveHubView = lazy(() => import('./components/DriveHubView').then((m) => ({ default: m.DriveHubView })));
+const CommandChatSheet = lazy(() => import('./components/CommandChatSheet').then((m) => ({ default: m.CommandChatSheet })));
 
 function ViewSkeletonFallback() {
   return (
@@ -71,6 +73,7 @@ export default function App() {
   const [systemSubView, setSystemSubView] = useState<boolean>(false);
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [shortcutsOpen, setShortcutsOpen] = useState<boolean>(false);
+  const [chatOpen, setChatOpen] = useState<boolean>(false);
   const [pendingUserId, setPendingUserId] = useState<string | null>(null);
   const [pendingUserFilter, setPendingUserFilter] = useState<'all' | 'expiring' | UserStatus | undefined>(undefined);
   const [pendingServerId, setPendingServerId] = useState<string | null>(null);
@@ -799,6 +802,32 @@ export default function App() {
       </main>
 
       <Sidebar active={active} onSelect={navigate} />
+
+      <button
+        type="button"
+        onClick={() => setChatOpen(true)}
+        className="fixed bottom-24 right-4 z-40 flex h-12 w-12 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-ink)] shadow-lg transition-transform hover:scale-105 active:scale-95 md:bottom-6 md:right-6"
+        aria-label="Открыть бот-ассистент"
+        title="Бот-ассистент панели"
+      >
+        <Bot className="h-5 w-5" strokeWidth={2.2} />
+      </button>
+
+      {chatOpen && (
+        <Suspense fallback={null}>
+          <CommandChatSheet
+            open={chatOpen}
+            onClose={() => setChatOpen(false)}
+            users={users}
+            servers={servers}
+            allowedProtocols={allowedProtocols}
+            driveConfigured={driveConfigured}
+            onRefresh={() => refreshCore()}
+            onRefreshDriveLinks={refreshDriveLinks}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
 
       <Sheet
         open={shortcutsOpen}

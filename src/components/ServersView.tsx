@@ -72,7 +72,9 @@ export function ServersView({
   const [syncingAllSources, setSyncingAllSources] = useState(false);
   const [pruneOpen, setPruneOpen] = useState(false);
   const [pruning, setPruning] = useState(false);
-  const [serverFilter, setServerFilter] = useState<'all' | 'healthy' | 'unreachable' | 'external'>('all');
+  const [serverFilter, setServerFilter] = useState<
+    'all' | 'healthy' | 'unreachable' | 'auto_disabled' | 'external'
+  >('all');
   const [protocolFilter, setProtocolFilter] = useState<string>('all');
   const [tagFilter, setTagFilter] = useState<string>('all');
   const [sortByPing, setSortByPing] = useState(false);
@@ -423,10 +425,13 @@ export function ServersView({
     (s) => s.nodeMode === 'external' && s.healthStatus === 'unreachable'
   ).length;
 
+  const autoDisabledCount = servers.filter((s) => Boolean(s.autoDisabled)).length;
+
   const visibleServers = servers
     .filter((srv) => {
       if (serverFilter === 'healthy' && srv.healthStatus !== 'healthy') return false;
       if (serverFilter === 'unreachable' && srv.healthStatus !== 'unreachable') return false;
+      if (serverFilter === 'auto_disabled' && !srv.autoDisabled) return false;
       if (serverFilter === 'external' && srv.nodeMode !== 'external') return false;
       if (protocolFilter !== 'all' && getServerPrimaryProto(srv) !== protocolFilter) return false;
       if (tagFilter !== 'all' && !(srv.tags || []).includes(tagFilter)) return false;
@@ -2557,6 +2562,9 @@ export function ServersView({
                   ['all', 'Все'],
                   ['healthy', 'Живые'],
                   ['unreachable', 'Недоступные'],
+                  ...(autoDisabledCount > 0
+                    ? [['auto_disabled', `Автооткл. (${autoDisabledCount})`] as const]
+                    : []),
                   ['external', 'Внешние'],
                 ] as const).map(([key, label]) => (
                   <button

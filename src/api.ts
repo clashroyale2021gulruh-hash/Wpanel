@@ -693,6 +693,11 @@ export const api = {
       '/api/drive/sync-pending',
       { method: 'POST' }
     ),
+  syncAllDriveLinks: () =>
+    request<{ ok: boolean; total: number; synced: number; failed: number }>(
+      '/api/drive/sync-all',
+      { method: 'POST' }
+    ),
   listDriveLinks: () => request<{ links: DrivePublishedLink[] }>('/api/drive-links'),
   saveDriveLink: (payload: {
     kind: DriveLinkKind;
