@@ -144,6 +144,10 @@ export interface VpnServer {
   lastCheckedAt: string | null;
   lastSyncedAt: string | null;
   activeUserCount?: number;
+  consecutiveFailures?: number;
+  consecutiveSuccesses?: number;
+  autoDisabled?: boolean;
+  autoDisabledAt?: string | null;
   // Node mode (managed Xray server vs imported external node URI)
   nodeMode?: 'managed' | 'external';
   externalProtocol?: ProtocolType | null;
@@ -429,6 +433,9 @@ export interface AutomationSettings {
   expiringWarningDays: number;
   trafficAlertPercent: number;
   autoDisableUnreachableNodes: boolean;
+  nodeFailureThreshold?: number;
+  autoRecoverNodes?: boolean;
+  alertCooldownMinutes?: number;
   lastRunAt: string | null;
 }
 
@@ -517,7 +524,10 @@ export interface AnalyticsSummary {
     invitesTotal: number;
     invitesActive: number;
     invitesRedeemed: number;
+    autoDisabledServers?: number;
   };
+  expiringBuckets?: { d3: number; d7: number; d30: number };
+  driveSync?: { total: number; synced: number; pending: number; failed: number };
   userStatuses: Array<{ status: UserStatus; label: string; count: number }>;
   serversByProtocol: Array<{ protocol: string; count: number }>;
   serversByCountry: Array<{ country: string; count: number; healthy: number }>;
@@ -847,6 +857,10 @@ export interface DrivePublishedLink {
   updatedBy: string;
   createdAt: string;
   updatedAt: string;
+  syncStatus?: 'synced' | 'pending' | 'failed';
+  lastSyncAttemptAt?: string | null;
+  syncError?: string | null;
+  syncRetryCount?: number;
 }
 
 export type NavSection =

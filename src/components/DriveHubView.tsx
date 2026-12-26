@@ -73,6 +73,43 @@ export function DriveHubView({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [qrLink, setQrLink] = useState<DrivePublishedLink | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [syncingLinkId, setSyncingLinkId] = useState<string | null>(null);
+  const [syncingPending, setSyncingPending] = useState(false);
+
+  const pendingOrFailedCount = driveLinks.filter(
+    (item) => item.syncStatus === 'pending' || item.syncStatus === 'failed'
+  ).length;
+
+  const handleSyncSingleLink = async (item: DrivePublishedLink) => {
+    setSyncingLinkId(item.id);
+    try {
+      await api.syncDriveLink(item.id);
+      await onRefreshDriveLinks();
+      onNotify(`Обновлено на Google Drive: ${item.targetName}`);
+    } catch (err) {
+      await onRefreshDriveLinks();
+      onNotify(err instanceof Error ? err.message : 'Ошибка синхронизации.', 'error');
+    } finally {
+      setSyncingLinkId(null);
+    }
+  };
+
+  const handleSyncPending = async () => {
+    setSyncingPending(true);
+    try {
+      const res = await api.syncPendingDriveLinks();
+      await onRefreshDriveLinks();
+      if (res.failed > 0) {
+        onNotify(`Синхронизировано: ${res.synced}, ошибок: ${res.failed}`, 'error');
+      } else {
+        onNotify(`Очередь синхронизирована: ${res.synced} из ${res.total}`);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Не удалось синхронизировать очередь.', 'error');
+    } finally {
+      setSyncingPending(false);
+    }
+  };
 
   const loadDriveFiles = useCallback(async () => {
     if (!driveConfigured || !isOwner) return;
@@ -478,14 +515,27 @@ export function DriveHubView({
       )}
 
       <div className="glass space-y-3 p-[18px]">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="liquid-section-title">Опубликованные ссылки Google Drive</div>
             <p className="liquid-muted mt-0.5 text-[12px]">
-              Прямые ссылки работают в Happ, v2rayNG, Shadowrocket, Streisand, Clash и sing-box.
+              Обновляются автоматически при любых изменениях клиентов и серверов — ссылка и QR не меняются.
             </p>
           </div>
-          <span className="liquid-chip tabular-nums">{driveLinks.length}</span>
+          <div className="flex items-center gap-2">
+            {driveConfigured && pendingOrFailedCount > 0 && (
+              <button
+                type="button"
+                disabled={syncingPending}
+                onClick={() => void handleSyncPending()}
+                className="liquid-btn ghost sm"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncingPending ? 'animate-spin' : ''}`} />
+                Синхр. очередь ({pendingOrFailedCount})
+              </button>
+            )}
+            <span className="liquid-dim text-[12px] tabular-nums">{driveLinks.length}</span>
+          </div>
         </div>
 
         {driveLinks.length === 0 ? (
@@ -507,11 +557,34 @@ export function DriveHubView({
                     </span>
                   </div>
                   <div className="liquid-dim truncate font-mono text-[11px]">{item.directUrl}</div>
-                  <div className="liquid-muted text-[11px]">
+                  <div className="liquid-muted text-[11px] tabular-nums">
                     {item.fileName} · обновлено {formatRelativeTime(item.updatedAt)}
+                    {item.syncStatus === 'pending' && (
+                      <span className="ml-1.5 text-amber-300">· В очереди</span>
+                    )}
+                    {item.syncStatus === 'failed' && (
+                      <span className="ml-1.5 text-rose-400">
+                        · Ошибка{item.syncError ? `: ${item.syncError}` : ''}
+                      </span>
+                    )}
+                    {(!item.syncStatus || item.syncStatus === 'synced') && (
+                      <span className="ml-1.5 text-emerald-300/90">· Синхронизировано</span>
+                    )}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {driveConfigured && item.kind !== 'bundle' && (
+                    <button
+                      type="button"
+                      disabled={syncingLinkId === item.id || syncingPending}
+                      onClick={() => void handleSyncSingleLink(item)}
+                      className="liquid-chip"
+                      title="Синхронизировать этот файл сейчас"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${syncingLinkId === item.id ? 'animate-spin' : ''}`} />
+                      Синхр.
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void copyText(item.id, item.directUrl, 'Ссылка скопирована')}

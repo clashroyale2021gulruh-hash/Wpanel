@@ -2101,8 +2101,12 @@ export function ServersView({
             Назад
           </button>
           <span className="liquid-status">
-            <span className={`liquid-dot ${healthy ? '' : 'off'}`} />
-            {getHealthLabel(detailServer.healthStatus)}
+            <span className={`liquid-dot ${!detailServer.enabled || !healthy ? 'off' : ''}`} />
+            {detailServer.autoDisabled
+              ? 'Автооткл.'
+              : !detailServer.enabled
+                ? 'Остановлен'
+                : getHealthLabel(detailServer.healthStatus)}
           </span>
         </div>
 
@@ -2130,10 +2134,12 @@ export function ServersView({
               {detailServer.hy2Enabled ? `:${detailServer.hy2Port}` : 'выкл'}
             </p>
           )}
-          <p className="liquid-dim mt-1 font-mono text-[12px]">
+          <p className="liquid-dim mt-1 font-mono text-[12px] tabular-nums">
             {detailServer.nodeMode === 'external'
               ? `Проверен ${formatRelativeTime(detailServer.lastCheckedAt)} · ссылка передаётся напрямую в подписку`
               : `${detailServer.address} · SNI ${detailServer.sni} · проверен ${formatRelativeTime(detailServer.lastCheckedAt)}`}
+            {(detailServer.consecutiveFailures ?? 0) > 0 && ` · Сбоев: ${detailServer.consecutiveFailures}`}
+            {detailServer.autoDisabled && ' · Автооткл.'}
           </p>
         </div>
 
@@ -2664,6 +2670,10 @@ export function ServersView({
                     {srv.ramPercent !== null ? `RAM ${srv.ramPercent.toFixed(0)}%` : 'RAM —'}
                     {srv.latencyMs !== null ? ` · ${srv.latencyMs} мс` : ''} ·{' '}
                     {getMetricsSourceLabel(srv.metricsSource)}
+                    {(srv.consecutiveFailures ?? 0) > 0 && (
+                      <span className="text-amber-300"> · Сбоев: {srv.consecutiveFailures}</span>
+                    )}
+                    {srv.autoDisabled && <span className="text-rose-400"> · Автооткл.</span>}
                   </div>
                   {(srv.tags || []).length > 0 && (
                     <div className="mt-1.5 flex flex-wrap gap-1">
@@ -2677,7 +2687,11 @@ export function ServersView({
                 </div>
                 <span className="liquid-status">
                   <span className={`liquid-dot ${!srv.enabled || !healthy ? 'off' : ''}`} />
-                  {!srv.enabled ? 'Остановлен' : getHealthLabel(srv.healthStatus)}
+                  {srv.autoDisabled
+                    ? 'Автооткл.'
+                    : !srv.enabled
+                      ? 'Остановлен'
+                      : getHealthLabel(srv.healthStatus)}
                 </span>
               </div>
 

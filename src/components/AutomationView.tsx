@@ -56,6 +56,9 @@ export function AutomationView({
   const [warningDays, setWarningDays] = useState('7');
   const [trafficPct, setTrafficPct] = useState('85');
   const [autoDisableDead, setAutoDisableDead] = useState(false);
+  const [failureThreshold, setFailureThreshold] = useState('3');
+  const [autoRecoverNodes, setAutoRecoverNodes] = useState(true);
+  const [alertCooldownMin, setAlertCooldownMin] = useState('60');
   const [savingAuto, setSavingAuto] = useState(false);
   const [runningAuto, setRunningAuto] = useState(false);
   const [lastResult, setLastResult] = useState<AutomationRunResult | null>(null);
@@ -110,6 +113,9 @@ export function AutomationView({
     setWarningDays(String(settings?.automation?.expiringWarningDays ?? 7));
     setTrafficPct(String(settings?.automation?.trafficAlertPercent ?? 85));
     setAutoDisableDead(Boolean(settings?.automation?.autoDisableUnreachableNodes));
+    setFailureThreshold(String(settings?.automation?.nodeFailureThreshold ?? 3));
+    setAutoRecoverNodes(settings?.automation?.autoRecoverNodes !== false);
+    setAlertCooldownMin(String(settings?.automation?.alertCooldownMinutes ?? 60));
   }, [settings]);
 
   const loadProfiles = async () => {
@@ -135,9 +141,12 @@ export function AutomationView({
     try {
       await onSaveSettings({
         automation: {
-          expiringWarningDays: Math.max(1, Math.min(30, Number(warningDays) || 7)),
+          expiringWarningDays: Math.max(1, Math.min(60, Number(warningDays) || 7)),
           trafficAlertPercent: Math.max(10, Math.min(100, Number(trafficPct) || 85)),
           autoDisableUnreachableNodes: autoDisableDead,
+          nodeFailureThreshold: Math.max(1, Math.min(10, Number(failureThreshold) || 3)),
+          autoRecoverNodes,
+          alertCooldownMinutes: Math.max(5, Math.min(1440, Number(alertCooldownMin) || 60)),
           lastRunAt: settings?.automation?.lastRunAt ?? null,
         },
       });
@@ -413,7 +422,7 @@ export function AutomationView({
             <ArrowLeft className="h-4 w-4" />
           </button>
           <div>
-            <div className="liquid-muted">Система · v1.5 Max</div>
+            <div className="liquid-muted">Система · v2.0</div>
             <h1 className="liquid-title">Автоматизация и профили</h1>
           </div>
         </div>
@@ -468,11 +477,33 @@ export function AutomationView({
                 className="liquid-input"
               />
             </label>
+            <label className="liquid-field">
+              <span>Сбоев подряд до автоотключения</span>
+              <input
+                type="number"
+                min={1}
+                max={10}
+                value={failureThreshold}
+                onChange={(e) => setFailureThreshold(e.target.value)}
+                className="liquid-input tabular-nums"
+              />
+            </label>
+            <label className="liquid-field">
+              <span>Антиспам-пауза оповещений (мин)</span>
+              <input
+                type="number"
+                min={5}
+                max={1440}
+                value={alertCooldownMin}
+                onChange={(e) => setAlertCooldownMin(e.target.value)}
+                className="liquid-input tabular-nums"
+              />
+            </label>
             <div className="glass small flex items-center justify-between gap-3 px-3.5 py-2.5 sm:col-span-2">
               <div className="min-w-0">
                 <div className="text-[13px] font-semibold">Авто-отключать недоступные узлы</div>
                 <div className="liquid-muted text-[11px]">
-                  При запуске проверки переводить серверы со статусом «недоступен» в выключенные
+                  После заданного числа сбоев подряд узел временно выключается и обновляет подписки на Google Drive
                 </div>
               </div>
               <button
@@ -481,6 +512,22 @@ export function AutomationView({
                 aria-checked={autoDisableDead}
                 aria-label="Авто-отключение недоступных узлов"
                 onClick={() => setAutoDisableDead((v) => !v)}
+                className="liquid-switch shrink-0"
+              />
+            </div>
+            <div className="glass small flex items-center justify-between gap-3 px-3.5 py-2.5 sm:col-span-2">
+              <div className="min-w-0">
+                <div className="text-[13px] font-semibold">Автовозврат восстановленных узлов</div>
+                <div className="liquid-muted text-[11px]">
+                  Включать обратно только автоматически отключённые серверы после успешной проверки (ручные отключения не трогает)
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoRecoverNodes}
+                aria-label="Автовозврат восстановленных узлов"
+                onClick={() => setAutoRecoverNodes((v) => !v)}
                 className="liquid-switch shrink-0"
               />
             </div>

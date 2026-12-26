@@ -578,8 +578,18 @@ export const api = {
     }),
   bulkUsers: (payload: {
     userIds: string[];
-    action: 'disable' | 'enable' | 'extend_expiry' | 'reset_traffic' | 'delete';
+    action:
+      | 'disable'
+      | 'enable'
+      | 'extend_expiry'
+      | 'reset_traffic'
+      | 'delete'
+      | 'set_happ_interval'
+      | 'apply_plan'
+      | 'reset_devices';
     days?: number;
+    subUpdateIntervalHours?: number | null;
+    planId?: string;
   }) =>
     request<{ ok: boolean; updatedCount: number; skippedCount: number }>('/api/users/bulk', {
       method: 'POST',
@@ -673,6 +683,16 @@ export const api = {
     request<{ ok: boolean }>(`/api/drive/files/${encodeURIComponent(fileId)}`, {
       method: 'DELETE',
     }),
+  syncDriveLink: (id: string) =>
+    request<{ ok: boolean; link?: DrivePublishedLink }>(
+      `/api/drive/links/${encodeURIComponent(id)}/sync`,
+      { method: 'POST' }
+    ),
+  syncPendingDriveLinks: () =>
+    request<{ ok: boolean; total: number; synced: number; failed: number }>(
+      '/api/drive/sync-pending',
+      { method: 'POST' }
+    ),
   listDriveLinks: () => request<{ links: DrivePublishedLink[] }>('/api/drive-links'),
   saveDriveLink: (payload: {
     kind: DriveLinkKind;

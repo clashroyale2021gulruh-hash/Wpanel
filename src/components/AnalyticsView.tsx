@@ -59,8 +59,24 @@ export function AnalyticsView({ onNotify, onBack }: AnalyticsViewProps) {
       ['summary', 'traffic_total_bytes', data.totals.totalTrafficBytes, formatBytes(data.totals.totalTrafficBytes)],
       ['summary', 'servers_total', data.totals.servers, ''],
       ['summary', 'servers_healthy', data.totals.healthyServers, ''],
+      ['summary', 'servers_auto_disabled', data.totals.autoDisabledServers ?? 0, ''],
       ['summary', 'avg_latency_ms', data.totals.avgLatencyMs ?? '', ''],
       ['summary', 'invites_redeemed', data.totals.invitesRedeemed, ''],
+      ...(data.expiringBuckets
+        ? [
+            ['expiring_bucket', '3d', data.expiringBuckets.d3, ''],
+            ['expiring_bucket', '7d', data.expiringBuckets.d7, ''],
+            ['expiring_bucket', '30d', data.expiringBuckets.d30, ''],
+          ]
+        : []),
+      ...(data.driveSync
+        ? [
+            ['drive_sync', 'total', data.driveSync.total, ''],
+            ['drive_sync', 'synced', data.driveSync.synced, ''],
+            ['drive_sync', 'pending', data.driveSync.pending, ''],
+            ['drive_sync', 'failed', data.driveSync.failed, ''],
+          ]
+        : []),
       ...data.serversByProtocol.map((p) => ['protocol', p.protocol, p.count, '']),
       ...data.serversByCountry.map((c) => ['country', c.country, c.count, `healthy=${c.healthy}`]),
       ...data.topUsers.map((u) => ['top_user', u.name, u.usedBytes, u.status]),
@@ -76,7 +92,13 @@ export function AnalyticsView({ onNotify, onBack }: AnalyticsViewProps) {
       `VPN Панель — сводка (${new Date(data.generatedAt).toLocaleDateString('ru-RU')})`,
       `• Клиенты: ${data.totals.activeUsers} актив. / ${data.totals.users} всего (истекают ≤7 дн.: ${data.totals.expiringSoon})`,
       `• Трафик: ${formatBytes(data.totals.totalTrafficBytes)}`,
-      `• Серверы: ${data.totals.healthyServers} живых / ${data.totals.servers} всего (недост.: ${data.totals.unreachableServers})`,
+      `• Серверы: ${data.totals.healthyServers} живых / ${data.totals.servers} всего (недост.: ${data.totals.unreachableServers}${data.totals.autoDisabledServers ? `, автооткл.: ${data.totals.autoDisabledServers}` : ''})`,
+      ...(data.expiringBuckets
+        ? [`• Истекают: 3 дн. — ${data.expiringBuckets.d3} · 7 дн. — ${data.expiringBuckets.d7} · 30 дн. — ${data.expiringBuckets.d30}`]
+        : []),
+      ...(data.driveSync
+        ? [`• Google Drive: ${data.driveSync.synced} синхр. · ${data.driveSync.pending} в очереди · ${data.driveSync.failed} ошибок`]
+        : []),
       `• Средний пинг: ${data.totals.avgLatencyMs !== null ? `${data.totals.avgLatencyMs} мс` : '—'}`,
       `• Промокоды: ${data.totals.invitesActive} актив. / ${data.totals.invitesRedeemed} активаций`,
     ];
@@ -161,8 +183,9 @@ export function AnalyticsView({ onNotify, onBack }: AnalyticsViewProps) {
             <div className="glass small p-4">
               <div className="liquid-muted text-[12px]">Живые серверы</div>
               <div className="liquid-num mt-1 text-[24px]">{data.totals.healthyServers}</div>
-              <div className="liquid-dim text-[11px]">
+              <div className="liquid-dim text-[11px] tabular-nums">
                 из {data.totals.servers} · {data.totals.unreachableServers} недост.
+                {(data.totals.autoDisabledServers ?? 0) > 0 && ` · ${data.totals.autoDisabledServers} автооткл.`}
               </div>
             </div>
             <div className="glass small p-4">
@@ -175,11 +198,62 @@ export function AnalyticsView({ onNotify, onBack }: AnalyticsViewProps) {
             <div className="glass small p-4">
               <div className="liquid-muted text-[12px]">Активаций кодов</div>
               <div className="liquid-num mt-1 text-[24px]">{data.totals.invitesRedeemed}</div>
-              <div className="liquid-dim text-[11px]">
+              <div className="liquid-dim text-[11px] tabular-nums">
                 {data.totals.invitesActive} акт. · {data.totals.plansCount} тарифов
               </div>
             </div>
           </div>
+
+          {(data.expiringBuckets || data.driveSync) && (
+            <div className="grid gap-3 md:grid-cols-2">
+              {data.expiringBuckets && (
+                <div className="glass small p-4 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="text-[14px] font-semibold">Истекающие подписки</div>
+                    <div className="liquid-muted text-[12px]">Горизонт продления активных клиентов</div>
+                  </div>
+                  <div className="flex items-center gap-4 text-[13px] tabular-nums">
+                    <div>
+                      <span className="liquid-dim mr-1">3 дн.</span>
+                      <span className="font-semibold text-rose-300">{data.expiringBuckets.d3}</span>
+                    </div>
+                    <div>
+                      <span className="liquid-dim mr-1">7 дн.</span>
+                      <span className="font-semibold text-amber-300">{data.expiringBuckets.d7}</span>
+                    </div>
+                    <div>
+                      <span className="liquid-dim mr-1">30 дн.</span>
+                      <span className="font-semibold">{data.expiringBuckets.d30}</span>
+                    </div>
+                  </div>
+                </div>
+              )}
+              {data.driveSync && (
+                <div className="glass small p-4 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="text-[14px] font-semibold">Синхронизация Google Drive</div>
+                    <div className="liquid-muted text-[12px]">Всего ссылок: {data.driveSync.total}</div>
+                  </div>
+                  <div className="flex items-center gap-4 text-[13px] tabular-nums">
+                    <div>
+                      <span className="liquid-dim mr-1">Синхр.</span>
+                      <span className="font-semibold text-emerald-300">{data.driveSync.synced}</span>
+                    </div>
+                    <div>
+                      <span className="liquid-dim mr-1">Очередь</span>
+                      <span className="font-semibold text-amber-300">{data.driveSync.pending}</span>
+                    </div>
+                    <div>
+                      <span className="liquid-dim mr-1">Ошибки</span>
+                      <span className={`font-semibold ${data.driveSync.failed > 0 ? 'text-rose-400' : ''}`}>
+                        {data.driveSync.failed}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Charts grid */}
           <div className="grid gap-3 md:grid-cols-3">

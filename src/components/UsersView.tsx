@@ -126,6 +126,10 @@ export function UsersView({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkHappOpen, setBulkHappOpen] = useState(false);
+  const [bulkPlanOpen, setBulkPlanOpen] = useState(false);
+  const [bulkHappHours, setBulkHappHours] = useState<string>('6');
+  const [bulkPlanId, setBulkPlanId] = useState<string>('');
 
   const [detailUserId, setDetailUserId] = useState<string | null>(null);
   const [detailBusy, setDetailBusy] = useState(false);
@@ -343,8 +347,16 @@ export function UsersView({
   };
 
   const handleBulk = async (
-    action: 'disable' | 'enable' | 'extend_expiry' | 'reset_traffic' | 'delete',
-    days = 30
+    action:
+      | 'disable'
+      | 'enable'
+      | 'extend_expiry'
+      | 'reset_traffic'
+      | 'delete'
+      | 'set_happ_interval'
+      | 'apply_plan'
+      | 'reset_devices',
+    opts?: { days?: number; subUpdateIntervalHours?: number | null; planId?: string }
   ) => {
     if (selectedIds.length === 0) return;
     setBulkBusy(true);
@@ -352,14 +364,25 @@ export function UsersView({
       const res = await api.bulkUsers({
         userIds: selectedIds,
         action,
-        days: action === 'extend_expiry' ? days : undefined,
+        days: action === 'extend_expiry' ? opts?.days ?? 30 : undefined,
+        subUpdateIntervalHours:
+          action === 'set_happ_interval' ? opts?.subUpdateIntervalHours : undefined,
+        planId: action === 'apply_plan' ? opts?.planId : undefined,
       });
       onNotify(
         action === 'delete'
           ? `Удалено клиентов: ${res.updatedCount}`
-          : `Обновлено пользователей: ${res.updatedCount}`
+          : action === 'reset_devices'
+            ? `Сброшены устройства у клиентов: ${res.updatedCount}`
+            : action === 'apply_plan'
+              ? `Тариф применён к клиентам: ${res.updatedCount}`
+              : action === 'set_happ_interval'
+                ? `Интервал Happ обновлён у клиентов: ${res.updatedCount}`
+                : `Обновлено пользователей: ${res.updatedCount}`
       );
       setBulkDeleteOpen(false);
+      setBulkHappOpen(false);
+      setBulkPlanOpen(false);
       setSelectedIds([]);
       setSelectMode(false);
       await onRefresh();
@@ -2013,7 +2036,7 @@ export function UsersView({
             <button
               type="button"
               disabled={bulkBusy || selectedIds.length === 0}
-              onClick={() => handleBulk('extend_expiry', 7)}
+              onClick={() => handleBulk('extend_expiry', { days: 7 })}
               className="liquid-chip"
             >
               +7 дн.
@@ -2021,7 +2044,7 @@ export function UsersView({
             <button
               type="button"
               disabled={bulkBusy || selectedIds.length === 0}
-              onClick={() => handleBulk('extend_expiry', 30)}
+              onClick={() => handleBulk('extend_expiry', { days: 30 })}
               className="liquid-chip"
             >
               +30 дн.
@@ -2034,6 +2057,35 @@ export function UsersView({
             >
               Сброс
             </button>
+            <button
+              type="button"
+              disabled={bulkBusy || selectedIds.length === 0}
+              onClick={() => handleBulk('reset_devices')}
+              className="liquid-chip"
+            >
+              Сброс устр.
+            </button>
+            <button
+              type="button"
+              disabled={bulkBusy || selectedIds.length === 0}
+              onClick={() => setBulkHappOpen(true)}
+              className="liquid-chip"
+            >
+              Интервал Happ
+            </button>
+            {servicePlans.length > 0 && (
+              <button
+                type="button"
+                disabled={bulkBusy || selectedIds.length === 0}
+                onClick={() => {
+                  setBulkPlanId((prev) => prev || servicePlans[0]?.id || '');
+                  setBulkPlanOpen(true);
+                }}
+                className="liquid-chip"
+              >
+                Тариф
+              </button>
+            )}
             <button
               type="button"
               disabled={bulkBusy || selectedIds.length === 0}
@@ -2063,6 +2115,100 @@ export function UsersView({
         onCancel={() => !bulkBusy && setBulkDeleteOpen(false)}
         onConfirm={() => void handleBulk('delete')}
       />
+
+      <Sheet
+        open={bulkHappOpen}
+        onClose={() => !bulkBusy && setBulkHappOpen(false)}
+        busy={bulkBusy}
+        center
+        title="Интервал обновления Happ"
+        description={`Будет задан для ${selectedIds.length} выбранных клиентов.`}
+      >
+        <div className="space-y-3">
+          <div className="flex flex-wrap gap-1.5">
+            {['', '1', '3', '6', '12', '24'].map((val) => (
+              <button
+                key={val || 'default'}
+                type="button"
+                onClick={() => setBulkHappHours(val)}
+                className={`liquid-chip ${bulkHappHours === val ? 'on' : ''}`}
+              >
+                {val ? `${val} ч` : 'По умолч.'}
+              </button>
+            ))}
+          </div>
+          <div className="flex gap-2 pt-1">
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => setBulkHappOpen(false)}
+              className="liquid-btn ghost block"
+            >
+              Отмена
+            </button>
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() =>
+                void handleBulk('set_happ_interval', {
+                  subUpdateIntervalHours: bulkHappHours ? Number(bulkHappHours) : null,
+                })
+              }
+              className="liquid-btn block"
+            >
+              {bulkBusy ? 'Сохраняем…' : 'Применить'}
+            </button>
+          </div>
+        </div>
+      </Sheet>
+
+      <Sheet
+        open={bulkPlanOpen}
+        onClose={() => !bulkBusy && setBulkPlanOpen(false)}
+        busy={bulkBusy}
+        center
+        title="Применить тариф"
+        description={`Обновит лимит, срок, протокол и серверы у ${selectedIds.length} клиентов.`}
+      >
+        <div className="space-y-3">
+          <div className="space-y-1.5 max-h-60 overflow-auto">
+            {servicePlans.map((plan) => (
+              <button
+                key={plan.id}
+                type="button"
+                onClick={() => setBulkPlanId(plan.id)}
+                className={`w-full text-left glass small px-3.5 py-2.5 transition-colors ${
+                  bulkPlanId === plan.id ? 'border-[var(--accent)]' : ''
+                }`}
+              >
+                <div className="text-[14px] font-semibold">{plan.name}</div>
+                <div className="liquid-dim text-[11px] tabular-nums">
+                  {plan.trafficLimitGb ? `${plan.trafficLimitGb} ГБ` : '∞ трафик'} ·{' '}
+                  {plan.durationDays ? `${plan.durationDays} дн.` : 'бессрочно'} · {plan.protocol}
+                </div>
+              </button>
+            ))}
+          </div>
+          <div className="flex gap-2 pt-1">
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => setBulkPlanOpen(false)}
+              className="liquid-btn ghost block"
+            >
+              Отмена
+            </button>
+            <button
+              type="button"
+              disabled={bulkBusy || !bulkPlanId}
+              onClick={() => void handleBulk('apply_plan', { planId: bulkPlanId })}
+              className="liquid-btn block"
+            >
+              {bulkBusy ? 'Применяем…' : 'Применить'}
+            </button>
+          </div>
+        </div>
+      </Sheet>
 
       {renderFormSheet()}
       {renderBatchResultsSheet()}

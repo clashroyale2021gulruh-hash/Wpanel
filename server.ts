@@ -665,8 +665,19 @@ const updateUserSchema = z.object({
 
 const bulkUserSchema = z.object({
   userIds: z.array(z.string().min(1)).min(1).max(200),
-  action: z.enum(['disable', 'enable', 'extend_expiry', 'reset_traffic', 'delete']),
+  action: z.enum([
+    'disable',
+    'enable',
+    'extend_expiry',
+    'reset_traffic',
+    'delete',
+    'set_happ_interval',
+    'apply_plan',
+    'reset_devices',
+  ]),
   days: z.number().int().min(1).max(3650).optional(),
+  subUpdateIntervalHours: z.union([z.number().int().min(1).max(168), z.null()]).optional(),
+  planId: z.string().trim().min(1).max(128).optional(),
 });
 
 const updateSettingsSchema = z.object({
@@ -753,6 +764,9 @@ const updateSettingsSchema = z.object({
       expiringWarningDays: z.number().int().min(1).max(60),
       trafficAlertPercent: z.number().int().min(10).max(100),
       autoDisableUnreachableNodes: z.boolean(),
+      nodeFailureThreshold: z.number().int().min(1).max(10).optional(),
+      autoRecoverNodes: z.boolean().optional(),
+      alertCooldownMinutes: z.number().int().min(5).max(1440).optional(),
       lastRunAt: z.string().nullable().optional(),
     })
     .optional(),
@@ -2160,6 +2174,96 @@ async function dispatchWebhooks(
   return count;
 }
 
+async function dispatchAlertWithCooldown(
+  key: string,
+  event: WebhookEventType,
+  summary: string,
+  details: Record<string, unknown> = {}
+): Promise<number> {
+  const db = loadDb();
+  if (!db.alertCooldowns || typeof db.alertCooldowns !== 'object') {
+    db.alertCooldowns = {};
+  }
+  const cooldownMinutes = Math.max(5, Math.min(1440, db.settings.automation?.alertCooldownMinutes ?? 60));
+  const lastIso = db.alertCooldowns[key];
+  if (lastIso) {
+    const lastMs = Date.parse(lastIso);
+    if (!Number.isNaN(lastMs) && Date.now() - lastMs < cooldownMinutes * 60 * 1000) {
+      return 0;
+    }
+  }
+  const count = await dispatchWebhooks(event, summary, details);
+  if (count > 0) {
+    db.alertCooldowns[key] = new Date().toISOString();
+    // Prune stale cooldown entries to keep state compact
+    const cutoff = Date.now() - 7 * 86400 * 1000;
+    for (const [k, v] of Object.entries(db.alertCooldowns)) {
+      const ms = Date.parse(v);
+      if (Number.isNaN(ms) || ms < cutoff) delete db.alertCooldowns[k];
+    }
+    saveDb();
+  }
+  return count;
+}
+
+function applyHealthOutcomeForServer(
+  srv: StoredServer,
+  beforeStatus: StoredServer['healthStatus'],
+  db: ReturnType<typeof loadDb>
+): { autoDisabledNow: boolean; autoRecoveredNow: boolean; becameDown: boolean; becameRecovered: boolean } {
+  const cfg = db.settings.automation || {
+    expiringWarningDays: 7,
+    trafficAlertPercent: 85,
+    autoDisableUnreachableNodes: false,
+    nodeFailureThreshold: 3,
+    autoRecoverNodes: true,
+    alertCooldownMinutes: 60,
+    lastRunAt: null,
+  };
+  const threshold = Math.max(1, Math.min(10, cfg.nodeFailureThreshold ?? 3));
+  const nowIso = new Date().toISOString();
+  let autoDisabledNow = false;
+  let autoRecoveredNow = false;
+  let becameDown = false;
+  let becameRecovered = false;
+
+  if (srv.healthStatus === 'unreachable') {
+    srv.consecutiveFailures = (srv.consecutiveFailures ?? 0) + 1;
+    srv.consecutiveSuccesses = 0;
+    if (beforeStatus !== 'unreachable') becameDown = true;
+
+    if (cfg.autoDisableUnreachableNodes && srv.enabled && srv.consecutiveFailures >= threshold) {
+      srv.enabled = false;
+      srv.autoDisabled = true;
+      srv.autoDisabledAt = nowIso;
+      srv.updatedAt = nowIso;
+      autoDisabledNow = true;
+      appendLog(
+        'warning',
+        'panel',
+        `Узел «${srv.name}» автоматически отключён после ${srv.consecutiveFailures} сбоев подряд`
+      );
+    }
+  } else if (srv.healthStatus === 'healthy') {
+    srv.consecutiveFailures = 0;
+    srv.consecutiveSuccesses = (srv.consecutiveSuccesses ?? 0) + 1;
+    if (beforeStatus === 'unreachable') becameRecovered = true;
+
+    if (cfg.autoRecoverNodes !== false && !srv.enabled && srv.autoDisabled) {
+      srv.enabled = true;
+      srv.autoDisabled = false;
+      srv.autoDisabledAt = null;
+      srv.updatedAt = nowIso;
+      autoRecoveredNow = true;
+      appendLog('info', 'panel', `Узел «${srv.name}» восстановился и автоматически включён обратно`);
+    }
+  } else if (srv.healthStatus === 'degraded') {
+    srv.consecutiveSuccesses = 0;
+  }
+
+  return { autoDisabledNow, autoRecoveredNow, becameDown, becameRecovered };
+}
+
 // =========================================================================
 // Protected Admin API Middleware
 // =========================================================================
@@ -2928,7 +3032,13 @@ app.patch('/api/servers/:id', requireOwner, (req: AuthedRequest, res) => {
   if (d.shortIds !== undefined) srv.shortIds = d.shortIds;
   if (d.maxUsers !== undefined) srv.maxUsers = d.maxUsers;
   if (d.maxMonthlyTrafficGb !== undefined) srv.maxMonthlyTrafficGb = d.maxMonthlyTrafficGb;
-  if (d.enabled !== undefined) srv.enabled = d.enabled;
+  if (d.enabled !== undefined) {
+    srv.enabled = d.enabled;
+    // Manual owner override clears auto-disable marker so auto-recovery won't undo it
+    srv.autoDisabled = false;
+    srv.autoDisabledAt = null;
+    if (d.enabled) srv.consecutiveFailures = 0;
+  }
   if (d.ssEnabled !== undefined) srv.ssEnabled = d.ssEnabled;
   if (d.ssPort !== undefined) srv.ssPort = d.ssPort;
   if (d.ssCipher !== undefined && d.ssCipher !== srv.ssCipher) {
@@ -2982,6 +3092,8 @@ app.patch('/api/servers/:id', requireOwner, (req: AuthedRequest, res) => {
     outcome: 'success',
   });
 
+  enqueueDriveSync({ serverIds: [srv.id] });
+
   res.json({ server: toSafeServer(srv, resolvePublicBaseUrl(req)) });
 });
 
@@ -2993,6 +3105,9 @@ app.delete('/api/servers/:id', requireOwner, (req: AuthedRequest, res) => {
     return;
   }
   const srv = db.servers[idx];
+  const impactedUserIds = db.users
+    .filter((u) => u.allowedServerIds.includes(srv.id))
+    .map((u) => u.id);
   db.servers.splice(idx, 1);
   if (srv.isPrimary) {
     const nextManaged = db.servers.find((s) => s.nodeMode !== 'external');
@@ -3002,6 +3117,10 @@ app.delete('/api/servers/:id', requireOwner, (req: AuthedRequest, res) => {
   }
   detachRemovedServerIds(db, new Set([srv.id]));
   saveDb();
+
+  if (impactedUserIds.length > 0) {
+    enqueueDriveSync({ userIds: impactedUserIds });
+  }
 
   addAudit({
     ...auditActor(req),
@@ -3978,25 +4097,49 @@ app.get('/api/analytics', (req: AuthedRequest, res) => {
   const statusCounts = { active: 0, disabled: 0, expired: 0, over_limit: 0 };
   let totalTrafficBytes = 0;
   let expiringSoon = 0;
+  const expiringBuckets = { d3: 0, d7: 0, d30: 0 };
   for (const u of visibleUsers) {
     const st = getUserStatus(u, now);
     statusCounts[st] += 1;
     totalTrafficBytes += u.uploadBytes + u.downloadBytes;
     if (u.expiresAt) {
       const target = Date.parse(`${u.expiresAt}T23:59:59Z`);
-      if (!Number.isNaN(target) && target >= now.getTime() && target - now.getTime() <= 7 * 86400 * 1000) {
-        expiringSoon += 1;
+      if (!Number.isNaN(target) && target >= now.getTime()) {
+        const diffMs = target - now.getTime();
+        if (diffMs <= 3 * 86400 * 1000) expiringBuckets.d3 += 1;
+        if (diffMs <= 7 * 86400 * 1000) {
+          expiringSoon += 1;
+          expiringBuckets.d7 += 1;
+        }
+        if (diffMs <= 30 * 86400 * 1000) expiringBuckets.d30 += 1;
       }
     }
+  }
+
+  const visibleDriveLinks = (db.driveLinks || []).filter((item) =>
+    canAdminAccessDriveLink(actor, item, db)
+  );
+  const driveSync = {
+    total: visibleDriveLinks.length,
+    synced: 0,
+    pending: 0,
+    failed: 0,
+  };
+  for (const dl of visibleDriveLinks) {
+    if (dl.syncStatus === 'pending') driveSync.pending += 1;
+    else if (dl.syncStatus === 'failed') driveSync.failed += 1;
+    else driveSync.synced += 1;
   }
 
   const protoMap = new Map<string, number>();
   const countryMap = new Map<string, { count: number; healthy: number }>();
   const healthCounts = { healthy: 0, degraded: 0, unreachable: 0, unknown: 0 };
   const latencies: number[] = [];
+  let autoDisabledServers = 0;
 
   for (const s of visibleServers) {
     healthCounts[s.healthStatus] += 1;
+    if (s.autoDisabled) autoDisabledServers += 1;
     const proto = s.nodeMode === 'external' ? s.externalProtocol || 'other' : 'vless-reality';
     protoMap.set(proto, (protoMap.get(proto) || 0) + 1);
     const country = s.country?.trim() || '??';
@@ -4022,12 +4165,15 @@ app.get('/api/analytics', (req: AuthedRequest, res) => {
       servers: visibleServers.length,
       healthyServers: healthCounts.healthy,
       unreachableServers: healthCounts.unreachable,
+      autoDisabledServers,
       avgLatencyMs,
       plansCount: (db.plans || []).length,
       invitesTotal: invites.length,
       invitesActive: invites.filter((i) => isInviteRedeemable(i, now).ok).length,
       invitesRedeemed: invites.reduce((acc, i) => acc + i.usedCount, 0),
     },
+    expiringBuckets,
+    driveSync,
     userStatuses: [
       { status: 'active', label: 'Активные', count: statusCounts.active },
       { status: 'disabled', label: 'Отключены', count: statusCounts.disabled },
@@ -4853,11 +4999,15 @@ app.post('/api/automation/run', requireOwner, async (req: AuthedRequest, res) =>
     expiringWarningDays: 7,
     trafficAlertPercent: 85,
     autoDisableUnreachableNodes: false,
+    nodeFailureThreshold: 3,
+    autoRecoverNodes: true,
+    alertCooldownMinutes: 60,
     lastRunAt: null,
   };
   const syncRes = runTrafficSyncAndEnforcement(req.adminAccount!.username, getClientIp(req));
   const now = new Date();
   const warnMs = cfg.expiringWarningDays * 86400 * 1000;
+  const threshold = Math.max(1, Math.min(10, cfg.nodeFailureThreshold ?? 3));
 
   let expiringSoonCount = 0;
   let highTrafficUsersCount = 0;
@@ -4875,32 +5025,72 @@ app.post('/api/automation/run', requireOwner, async (req: AuthedRequest, res) =>
     }
   }
 
-  const unreachableExternal = db.servers.filter(
-    (s) => s.nodeMode === 'external' && s.enabled && s.healthStatus === 'unreachable'
+  const unreachableServers = db.servers.filter(
+    (s) => s.enabled && s.healthStatus === 'unreachable'
   );
+  const autoDisabledChangedIds: string[] = [];
   let autoDisabledServersCount = 0;
-  if (cfg.autoDisableUnreachableNodes && unreachableExternal.length > 0) {
-    for (const s of unreachableExternal) {
-      s.enabled = false;
-      s.updatedAt = now.toISOString();
-      autoDisabledServersCount += 1;
+  if (cfg.autoDisableUnreachableNodes) {
+    for (const s of unreachableServers) {
+      const failures = s.consecutiveFailures ?? 0;
+      if (failures >= threshold || s.nodeMode === 'external') {
+        s.enabled = false;
+        s.autoDisabled = true;
+        s.autoDisabledAt = now.toISOString();
+        s.updatedAt = now.toISOString();
+        autoDisabledServersCount += 1;
+        autoDisabledChangedIds.push(s.id);
+      }
+    }
+  }
+  if (cfg.autoRecoverNodes !== false) {
+    for (const s of db.servers) {
+      if (!s.enabled && s.autoDisabled && s.healthStatus === 'healthy') {
+        s.enabled = true;
+        s.autoDisabled = false;
+        s.autoDisabledAt = null;
+        s.updatedAt = now.toISOString();
+        autoDisabledChangedIds.push(s.id);
+      }
     }
   }
 
   db.settings.automation = { ...cfg, lastRunAt: now.toISOString() };
   saveDb();
 
+  if (autoDisabledChangedIds.length > 0) {
+    enqueueDriveSync({ serverIds: autoDisabledChangedIds });
+  }
+
   let webhooksQueued = 0;
   if (syncRes.disabledUsers.length > 0) {
-    webhooksQueued += await dispatchWebhooks(
+    webhooksQueued += await dispatchAlertWithCooldown(
+      'automation:user_expired',
       'user.expired',
       `Автоматически отключено пользователей: ${syncRes.disabledUsers.length}`
     );
   }
-  if (unreachableExternal.length > 0) {
-    webhooksQueued += await dispatchWebhooks(
+  if (unreachableServers.length > 0) {
+    webhooksQueued += await dispatchAlertWithCooldown(
+      'automation:server_down',
       'server.down',
-      `Недоступных узлов: ${unreachableExternal.length} (отключено автоматически: ${autoDisabledServersCount})`
+      `Недоступных узлов: ${unreachableServers.length} (отключено автоматически: ${autoDisabledServersCount})`
+    );
+  }
+  if (expiringSoonCount > 0) {
+    webhooksQueued += await dispatchAlertWithCooldown(
+      'automation:expiring_soon',
+      'user.expired',
+      `Скоро истекают подписки (в пределах ${cfg.expiringWarningDays} дн.): ${expiringSoonCount}`,
+      { expiringSoonCount }
+    );
+  }
+  if (highTrafficUsersCount > 0) {
+    webhooksQueued += await dispatchAlertWithCooldown(
+      'automation:traffic_high',
+      'user.over_limit',
+      `Клиенты с расходом ≥${cfg.trafficAlertPercent}% лимита: ${highTrafficUsersCount}`,
+      { highTrafficUsersCount }
     );
   }
 
@@ -4910,7 +5100,7 @@ app.post('/api/automation/run', requireOwner, async (req: AuthedRequest, res) =>
     resetUsers: syncRes.resetUsers.length,
     expiringSoonCount,
     highTrafficUsersCount,
-    unreachableServersCount: unreachableExternal.length,
+    unreachableServersCount: unreachableServers.length,
     autoDisabledServersCount,
     webhooksQueued,
   };
@@ -5022,7 +5212,9 @@ app.post('/api/servers/health-check-all', async (req: AuthedRequest, res) => {
     return;
   }
   const db = loadDb();
-  const targets = db.servers.filter((s) => s.enabled && canAdminAccessServer(actor, s.id));
+  const targets = db.servers.filter(
+    (s) => (s.enabled || s.autoDisabled) && canAdminAccessServer(actor, s.id)
+  );
   const prevHealth = new Map(targets.map((s) => [s.id, s.healthStatus]));
   const batchSize = 6;
   for (let i = 0; i < targets.length; i += batchSize) {
@@ -5035,26 +5227,37 @@ app.post('/api/servers/health-check-all', async (req: AuthedRequest, res) => {
   let unreachable = 0;
   const newlyDown: string[] = [];
   const newlyRecovered: string[] = [];
+  const toggledServerIds: string[] = [];
   for (const s of targets) {
-    const before = prevHealth.get(s.id);
+    const before = prevHealth.get(s.id) || 'unknown';
+    const outcome = applyHealthOutcomeForServer(s, before, db);
+    if (outcome.autoDisabledNow || outcome.autoRecoveredNow) {
+      toggledServerIds.push(s.id);
+    }
     if (s.healthStatus === 'healthy') {
       healthy++;
-      if (before === 'unreachable') newlyRecovered.push(s.name);
+      if (outcome.becameRecovered || outcome.autoRecoveredNow) newlyRecovered.push(s.name);
     } else if (s.healthStatus === 'degraded') degraded++;
     else if (s.healthStatus === 'unreachable') {
       unreachable++;
-      if (before && before !== 'unreachable') newlyDown.push(s.name);
+      if (outcome.becameDown || outcome.autoDisabledNow) newlyDown.push(s.name);
     }
   }
+  saveDb();
+  if (toggledServerIds.length > 0) {
+    enqueueDriveSync({ serverIds: toggledServerIds });
+  }
   if (newlyDown.length > 0) {
-    void dispatchWebhooks(
+    void dispatchAlertWithCooldown(
+      'server:down:bulk',
       'server.down',
       `Недоступны узлы (${newlyDown.length}): ${newlyDown.slice(0, 5).join(', ')}`,
       { servers: newlyDown }
     );
   }
   if (newlyRecovered.length > 0) {
-    void dispatchWebhooks(
+    void dispatchAlertWithCooldown(
+      'server:recovered:bulk',
       'server.recovered',
       `Восстановились узлы (${newlyRecovered.length}): ${newlyRecovered.slice(0, 5).join(', ')}`,
       { servers: newlyRecovered }
@@ -5098,17 +5301,37 @@ app.post('/api/servers/:id/health-check', async (req: AuthedRequest, res) => {
   }
   const beforeStatus = srv.healthStatus;
   await runServerHealthCheck(srv);
-  if (beforeStatus !== 'unreachable' && srv.healthStatus === 'unreachable') {
-    void dispatchWebhooks('server.down', `Сервер недоступен: ${srv.name} (${srv.country})`, {
-      serverId: srv.id,
-      name: srv.name,
-    });
-  } else if (beforeStatus === 'unreachable' && srv.healthStatus === 'healthy') {
-    void dispatchWebhooks('server.recovered', `Сервер восстановился: ${srv.name} (${srv.country})`, {
-      serverId: srv.id,
-      name: srv.name,
-      latencyMs: srv.latencyMs,
-    });
+  const outcome = applyHealthOutcomeForServer(srv, beforeStatus, db);
+  saveDb();
+  if (outcome.autoDisabledNow || outcome.autoRecoveredNow) {
+    enqueueDriveSync({ serverIds: [srv.id] });
+  }
+  if (outcome.becameDown || outcome.autoDisabledNow) {
+    const suffix = outcome.autoDisabledNow ? ' — отключён автоматически' : '';
+    void dispatchAlertWithCooldown(
+      `server:down:${srv.id}`,
+      'server.down',
+      `Сервер недоступен: ${srv.name} (${srv.country})${suffix}`,
+      {
+        serverId: srv.id,
+        name: srv.name,
+        autoDisabled: outcome.autoDisabledNow,
+        consecutiveFailures: srv.consecutiveFailures ?? 0,
+      }
+    );
+  } else if (outcome.becameRecovered || outcome.autoRecoveredNow) {
+    const suffix = outcome.autoRecoveredNow ? ' — снова включён автоматически' : '';
+    void dispatchAlertWithCooldown(
+      `server:recovered:${srv.id}`,
+      'server.recovered',
+      `Сервер восстановился: ${srv.name} (${srv.country})${suffix}`,
+      {
+        serverId: srv.id,
+        name: srv.name,
+        latencyMs: srv.latencyMs,
+        autoRecovered: outcome.autoRecoveredNow,
+      }
+    );
   }
   const cpuTxt = srv.cpuPercent !== null ? `${srv.cpuPercent}%` : 'n/a';
   const ramTxt = srv.ramPercent !== null ? `${srv.ramPercent}%` : 'n/a';
@@ -5255,6 +5478,7 @@ app.patch('/api/servers/:id/share', requireOwner, async (req: AuthedRequest, res
     detail: enabledVal ? 'Enabled server subscription link' : 'Disabled server subscription link',
     outcome: 'success',
   });
+  enqueueDriveSync({ serverIds: [srv.id] });
   const baseUrl = resolvePublicBaseUrl(req);
   res.json({
     server: toSafeServer(srv, baseUrl),
@@ -5568,7 +5792,23 @@ app.post('/api/users/bulk', (req: AuthedRequest, res) => {
     res.status(403).json({ error: 'Недостаточно прав для удаления клиентов.' });
     return;
   }
+  if (
+    (parsed.data.action === 'reset_devices' || parsed.data.action === 'apply_plan') &&
+    !hasAdminPermission(actor, 'canManageSubscriptions')
+  ) {
+    res.status(403).json({ error: 'Недостаточно прав для массового управления подписками.' });
+    return;
+  }
+  const targetPlan =
+    parsed.data.action === 'apply_plan' && parsed.data.planId
+      ? (db.plans || []).find((p) => p.id === parsed.data.planId)
+      : null;
+  if (parsed.data.action === 'apply_plan' && !targetPlan) {
+    res.status(404).json({ error: 'Выбранный тариф не найден.' });
+    return;
+  }
   const affectedServerIds: string[] = [];
+  const updatedUserIds: string[] = [];
   const deletedUserIds = new Set<string>();
   let updatedCount = 0;
   let skippedCount = 0;
@@ -5611,10 +5851,41 @@ app.post('/api/users/bulk', (req: AuthedRequest, res) => {
           ? Date.parse(`${user.expiresAt}T00:00:00Z`)
           : Date.now();
       user.expiresAt = new Date(baseMs + days * 86400 * 1000).toISOString().slice(0, 10);
+    } else if (parsed.data.action === 'set_happ_interval') {
+      user.subUpdateIntervalHours = parsed.data.subUpdateIntervalHours ?? null;
+    } else if (parsed.data.action === 'reset_devices') {
+      const sub = db.subscriptions.find((s) => s.userId === user.id);
+      if (sub) sub.devices = [];
+    } else if (parsed.data.action === 'apply_plan' && targetPlan) {
+      user.trafficLimitGb = targetPlan.trafficLimitGb;
+      user.maxDevices = targetPlan.maxDevices ?? null;
+      user.trafficResetStrategy = targetPlan.trafficResetStrategy || 'no_reset';
+      user.protocol = targetPlan.protocol || user.protocol;
+      if (Array.isArray(targetPlan.serverIds) && targetPlan.serverIds.length > 0) {
+        const validServers = targetPlan.serverIds.filter((sid) =>
+          db.servers.some((s) => s.id === sid)
+        );
+        if (validServers.length > 0) {
+          user.allowedServerIds = Array.from(new Set(validServers));
+        }
+      }
+      if (targetPlan.durationDays && targetPlan.durationDays > 0) {
+        if (targetPlan.onHold) {
+          user.onHold = true;
+          user.onHoldDays = targetPlan.durationDays;
+        } else {
+          user.onHold = false;
+          user.onHoldDays = null;
+          user.expiresAt = new Date(Date.now() + targetPlan.durationDays * 86400 * 1000)
+            .toISOString()
+            .slice(0, 10);
+        }
+      }
     }
 
     user.updatedAt = nowIso;
     affectedServerIds.push(...user.allowedServerIds);
+    updatedUserIds.push(user.id);
     updatedCount++;
   }
 
@@ -5636,6 +5907,7 @@ app.post('/api/users/bulk', (req: AuthedRequest, res) => {
 
   saveDb();
   if (affectedServerIds.length > 0) syncAffectedServers(affectedServerIds, req);
+  if (updatedUserIds.length > 0) enqueueDriveSync({ userIds: updatedUserIds });
 
   addAudit({
     ...auditActor(req),
@@ -5643,7 +5915,7 @@ app.post('/api/users/bulk', (req: AuthedRequest, res) => {
     target: `${updatedCount} user(s)`,
     objectType: 'user_batch',
     objectId: parsed.data.action,
-    detail: `${parsed.data.action === 'delete' ? 'Deleted' : 'Updated'} ${updatedCount}, skipped ${skippedCount}${parsed.data.days ? ` (+${parsed.data.days} days)` : ''}`,
+    detail: `${parsed.data.action === 'delete' ? 'Deleted' : 'Updated'} ${updatedCount}, skipped ${skippedCount}${parsed.data.days ? ` (+${parsed.data.days} days)` : ''}${targetPlan ? ` (plan: ${targetPlan.name})` : ''}`,
     outcome: updatedCount > 0 ? (parsed.data.action === 'delete' ? 'warning' : 'success') : 'warning',
   });
 
@@ -5785,6 +6057,7 @@ app.patch('/api/users/:id', async (req: AuthedRequest, res) => {
   user.updatedAt = new Date().toISOString();
   saveDb();
   syncAffectedServers(Array.from(affectedServers), req);
+  enqueueDriveSync({ userIds: [user.id] });
 
   addAudit({
     ...auditActor(req),
@@ -6541,6 +6814,10 @@ app.post('/api/drive/upload', async (req: AuthedRequest, res) => {
       existing.isPublic = uploaded.isPublic !== false;
       existing.updatedBy = actor.username;
       existing.updatedAt = nowIso;
+      existing.syncStatus = 'synced';
+      existing.lastSyncAttemptAt = nowIso;
+      existing.syncError = null;
+      existing.syncRetryCount = 0;
       record = existing;
     } else {
       record = {
@@ -6557,6 +6834,10 @@ app.post('/api/drive/upload', async (req: AuthedRequest, res) => {
         updatedBy: actor.username,
         createdAt: nowIso,
         updatedAt: nowIso,
+        syncStatus: 'synced',
+        lastSyncAttemptAt: nowIso,
+        syncError: null,
+        syncRetryCount: 0,
       };
       latestDb.driveLinks.unshift(record);
     }
@@ -6620,6 +6901,292 @@ app.delete('/api/drive/files/:fileId', async (req: AuthedRequest, res) => {
       error: err instanceof Error ? err.message : 'Не удалось удалить файл из Google Drive.',
     });
   }
+});
+
+// =========================================================================
+// Automatic Coalesced Google Drive Sync Queue (Preserves Existing File IDs)
+// =========================================================================
+
+const DRIVE_SYNC_DEBOUNCE_MS = 600;
+let driveSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let driveSyncInFlight = false;
+const driveSyncPendingLinkIds = new Set<string>();
+
+function sanitizeDriveSyncError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : 'Ошибка синхронизации Google Drive.';
+  return msg.replace(/https?:\/\/\S+/g, '[url]').slice(0, 220);
+}
+
+function buildDrivePayloadForLink(
+  link: DrivePublishedLink,
+  db: ReturnType<typeof loadDb>
+): { content: string; mimeType: string; fileName: string } | null {
+  if (link.kind === 'user') {
+    const user = db.users.find((u) => u.id === link.targetId);
+    if (!user) return null;
+    const targets = db.servers
+      .filter((s) => s.enabled && user.allowedServerIds.includes(s.id))
+      .map(serverToSubTarget);
+    const happMeta = buildHappMetaForUser(user, '');
+    const tpl = happMeta.remarkTemplate;
+    if (link.format === 'clash_yaml') {
+      return {
+        content: buildClashYaml(user, targets, tpl),
+        mimeType: 'text/yaml',
+        fileName: link.fileName || `${user.name}-clash.yaml`,
+      };
+    }
+    if (link.format === 'singbox_json') {
+      return {
+        content: buildSingboxJson(user, targets, tpl),
+        mimeType: 'application/json',
+        fileName: link.fileName || `${user.name}-singbox.json`,
+      };
+    }
+    if (link.format === 'links_txt') {
+      const links = buildAllProtocolLinks(user, targets, tpl).map((x) => x.link).join('\n');
+      return {
+        content: links || '# Нет активных узлов для этого клиента',
+        mimeType: 'text/plain',
+        fileName: link.fileName || `${user.name}-links.txt`,
+      };
+    }
+    return {
+      content: buildHappSubscriptionBody(user, targets, happMeta),
+      mimeType: 'text/plain',
+      fileName: link.fileName || `${user.name}-happ.txt`,
+    };
+  }
+
+  if (link.kind === 'server') {
+    const srv = db.servers.find((s) => s.id === link.targetId);
+    if (!srv) return null;
+    const target = serverToSubTarget(srv);
+    const shareClient = getServerShareClient(srv);
+    const happMeta = buildHappMetaForServer(srv, '');
+    const tpl = happMeta.remarkTemplate;
+    if (link.format === 'clash_yaml') {
+      return {
+        content: buildClashYaml(shareClient, [target], tpl),
+        mimeType: 'text/yaml',
+        fileName: link.fileName || `${srv.name}-clash.yaml`,
+      };
+    }
+    if (link.format === 'singbox_json') {
+      return {
+        content: buildSingboxJson(shareClient, [target], tpl),
+        mimeType: 'application/json',
+        fileName: link.fileName || `${srv.name}-singbox.json`,
+      };
+    }
+    if (link.format === 'links_txt') {
+      const links = buildAllProtocolLinks(shareClient, [target], tpl).map((x) => x.link).join('\n');
+      return {
+        content: links || '# Узел отключён или нет активных протоколов',
+        mimeType: 'text/plain',
+        fileName: link.fileName || `${srv.name}-links.txt`,
+      };
+    }
+    return {
+      content: buildHappSubscriptionBody(shareClient, [target], happMeta),
+      mimeType: 'text/plain',
+      fileName: link.fileName || `${srv.name}-happ.txt`,
+    };
+  }
+
+  return null;
+}
+
+async function syncSingleDriveLinkRecord(linkId: string): Promise<{ ok: boolean; error?: string; link?: DrivePublishedLink }> {
+  if (!getValidatedDriveWebhookUrl()) {
+    return { ok: false, error: 'GOOGLE_DRIVE_WEBHOOK_URL не настроен на сервере.' };
+  }
+  const db = loadDb();
+  const record = (db.driveLinks || []).find((item) => item.id === linkId);
+  if (!record) return { ok: false, error: 'Запись ссылки не найдена.' };
+
+  const payload = buildDrivePayloadForLink(record, db);
+  if (!payload) {
+    record.syncStatus = 'failed';
+    record.lastSyncAttemptAt = new Date().toISOString();
+    record.syncError = 'Источник (клиент или сервер) удалён или не поддерживается для автосинка.';
+    saveDb();
+    return { ok: false, error: record.syncError, link: record };
+  }
+
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const uploaded = await callGoogleDriveWebhook<{
+        fileId?: string;
+        fileName?: string;
+        folderId?: string | null;
+        isPublic?: boolean;
+      }>({
+        action: 'upload',
+        fileName: payload.fileName.replace(/[\\/\r\n\0]+/g, '_').slice(0, 160),
+        mimeType: payload.mimeType,
+        content: payload.content,
+        existingFileId: record.driveFileId || null,
+        makePublic: record.isPublic !== false,
+      });
+      const returnedFileId = String(uploaded.fileId || record.driveFileId || '').trim();
+      const latestDb = loadDb();
+      const latest = (latestDb.driveLinks || []).find((item) => item.id === linkId);
+      if (!latest) return { ok: true };
+      const nowIso = new Date().toISOString();
+      if (driveFileIdRegex.test(returnedFileId)) {
+        const urls = buildDriveUrlsFromId(returnedFileId);
+        latest.driveFileId = returnedFileId;
+        latest.directUrl = urls.directUrl;
+        latest.altDirectUrl = urls.altDirectUrl;
+        latest.viewUrl = urls.viewUrl;
+        latest.happDeepLink = urls.happDeepLink;
+      }
+      if (uploaded.folderId && driveFileIdRegex.test(uploaded.folderId)) {
+        latest.folderId = uploaded.folderId;
+      }
+      latest.syncStatus = 'synced';
+      latest.lastSyncAttemptAt = nowIso;
+      latest.syncError = null;
+      latest.syncRetryCount = 0;
+      latest.updatedAt = nowIso;
+      saveDb();
+      return { ok: true, link: latest };
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
+  }
+
+  const latestDb = loadDb();
+  const latest = (latestDb.driveLinks || []).find((item) => item.id === linkId);
+  const cleanErr = sanitizeDriveSyncError(lastErr);
+  if (latest) {
+    latest.syncStatus = 'failed';
+    latest.lastSyncAttemptAt = new Date().toISOString();
+    latest.syncError = cleanErr;
+    latest.syncRetryCount = (latest.syncRetryCount ?? 0) + 1;
+    saveDb();
+    void dispatchAlertWithCooldown(
+      `drive_sync_failed:${latest.id}`,
+      'server.down',
+      `Ошибка автообновления Google Drive (${latest.targetName}): ${cleanErr}`,
+      { driveLinkId: latest.id, targetName: latest.targetName }
+    );
+  }
+  return { ok: false, error: cleanErr, link: latest };
+}
+
+async function flushDriveSyncQueue(): Promise<{ synced: number; failed: number }> {
+  if (driveSyncInFlight || driveSyncPendingLinkIds.size === 0) {
+    return { synced: 0, failed: 0 };
+  }
+  driveSyncInFlight = true;
+  let synced = 0;
+  let failed = 0;
+  try {
+    const batch = Array.from(driveSyncPendingLinkIds);
+    driveSyncPendingLinkIds.clear();
+    for (const id of batch) {
+      const res = await syncSingleDriveLinkRecord(id);
+      if (res.ok) synced += 1;
+      else failed += 1;
+    }
+  } finally {
+    driveSyncInFlight = false;
+    if (driveSyncPendingLinkIds.size > 0 && !driveSyncTimer) {
+      driveSyncTimer = setTimeout(() => {
+        driveSyncTimer = null;
+        void flushDriveSyncQueue();
+      }, DRIVE_SYNC_DEBOUNCE_MS);
+    }
+  }
+  return { synced, failed };
+}
+
+function enqueueDriveSync(opts: { userIds?: string[]; serverIds?: string[] }): number {
+  const db = loadDb();
+  if (!Array.isArray(db.driveLinks) || db.driveLinks.length === 0) return 0;
+  const userSet = new Set(opts.userIds || []);
+  const serverSet = new Set(opts.serverIds || []);
+  if (serverSet.size > 0) {
+    for (const u of db.users) {
+      if (u.allowedServerIds.some((sid) => serverSet.has(sid))) {
+        userSet.add(u.id);
+      }
+    }
+  }
+  const matched = db.driveLinks.filter(
+    (item) =>
+      (item.kind === 'user' && userSet.has(item.targetId)) ||
+      (item.kind === 'server' && serverSet.has(item.targetId))
+  );
+  if (matched.length === 0) return 0;
+
+  if (!getValidatedDriveWebhookUrl()) {
+    return 0;
+  }
+
+  let marked = 0;
+  for (const link of matched) {
+    link.syncStatus = 'pending';
+    driveSyncPendingLinkIds.add(link.id);
+    marked += 1;
+  }
+  saveDb();
+
+  if (driveSyncTimer) clearTimeout(driveSyncTimer);
+  driveSyncTimer = setTimeout(() => {
+    driveSyncTimer = null;
+    void flushDriveSyncQueue();
+  }, DRIVE_SYNC_DEBOUNCE_MS);
+
+  return marked;
+}
+
+app.post('/api/drive/links/:id/sync', async (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  const db = loadDb();
+  const link = (db.driveLinks || []).find((item) => item.id === req.params.id);
+  if (!link) {
+    res.status(404).json({ error: 'Ссылка Google Drive не найдена.' });
+    return;
+  }
+  if (!canAdminAccessDriveLink(actor, link, db)) {
+    res.status(403).json({ error: 'Нет доступа к этой ссылке Google Drive.' });
+    return;
+  }
+  const result = await syncSingleDriveLinkRecord(link.id);
+  if (!result.ok) {
+    res.status(502).json({ error: result.error || 'Не удалось синхронизировать файл.', link: result.link });
+    return;
+  }
+  res.json({ ok: true, link: result.link });
+});
+
+app.post('/api/drive/sync-pending', async (req: AuthedRequest, res) => {
+  const actor = req.adminAccount!;
+  if (!getValidatedDriveWebhookUrl()) {
+    res.status(400).json({ error: 'GOOGLE_DRIVE_WEBHOOK_URL не настроен на сервере.' });
+    return;
+  }
+  const db = loadDb();
+  const targets = (db.driveLinks || []).filter(
+    (item) =>
+      canAdminAccessDriveLink(actor, item, db) &&
+      (item.syncStatus === 'pending' || item.syncStatus === 'failed')
+  );
+  let synced = 0;
+  let failed = 0;
+  for (const item of targets) {
+    const r = await syncSingleDriveLinkRecord(item.id);
+    if (r.ok) synced += 1;
+    else failed += 1;
+  }
+  res.json({ ok: true, total: targets.length, synced, failed });
 });
 
 // =========================================================================

@@ -153,6 +153,10 @@ export interface StoredServer {
   lastProbeError: string | null;
   lastCheckedAt: string | null;
   lastSyncedAt: string | null;
+  consecutiveFailures?: number;
+  consecutiveSuccesses?: number;
+  autoDisabled?: boolean;
+  autoDisabledAt?: string | null;
   // Node mode (managed Xray server vs imported external node URI)
   nodeMode?: 'managed' | 'external';
   externalProtocol?: ProtocolType | null;
@@ -269,6 +273,7 @@ export interface DatabaseState {
   userServerTraffic: Record<string, UserServerTrafficRecord>;
   subscriptions: StoredSubscription[];
   driveLinks?: DrivePublishedLink[];
+  alertCooldowns?: Record<string, string>;
   appliedConfigJson: string | null;
   appliedConfigByServer: Record<string, string>;
   lastAppliedAt: string | null;
@@ -607,6 +612,9 @@ function createInitialState(): DatabaseState {
         expiringWarningDays: 7,
         trafficAlertPercent: 85,
         autoDisableUnreachableNodes: false,
+        nodeFailureThreshold: 3,
+        autoRecoverNodes: true,
+        alertCooldownMinutes: 60,
         lastRunAt: null,
       },
       welcomeMessageTemplate:
@@ -946,9 +954,25 @@ function migrateLegacyDb(state: DatabaseState): boolean {
       expiringWarningDays: 7,
       trafficAlertPercent: 85,
       autoDisableUnreachableNodes: false,
+      nodeFailureThreshold: 3,
+      autoRecoverNodes: true,
+      alertCooldownMinutes: 60,
       lastRunAt: null,
     };
     dirty = true;
+  } else {
+    if (state.settings.automation.nodeFailureThreshold === undefined) {
+      state.settings.automation.nodeFailureThreshold = 3;
+      dirty = true;
+    }
+    if (state.settings.automation.autoRecoverNodes === undefined) {
+      state.settings.automation.autoRecoverNodes = true;
+      dirty = true;
+    }
+    if (state.settings.automation.alertCooldownMinutes === undefined) {
+      state.settings.automation.alertCooldownMinutes = 60;
+      dirty = true;
+    }
   }
   if (state.settings.welcomeMessageTemplate === undefined) {
     state.settings.welcomeMessageTemplate =
@@ -1416,6 +1440,10 @@ export function toSafeServer(srv: StoredServer, baseUrl = ''): VpnServer {
     lastProbeError: srv.lastProbeError ?? null,
     lastCheckedAt: srv.lastCheckedAt,
     lastSyncedAt: srv.lastSyncedAt,
+    consecutiveFailures: srv.consecutiveFailures ?? 0,
+    consecutiveSuccesses: srv.consecutiveSuccesses ?? 0,
+    autoDisabled: Boolean(srv.autoDisabled),
+    autoDisabledAt: srv.autoDisabledAt ?? null,
     activeUserCount,
     nodeMode: srv.nodeMode || 'managed',
     externalProtocol: srv.externalProtocol ?? null,

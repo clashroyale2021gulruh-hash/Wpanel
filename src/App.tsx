@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { api, ApiError, setMemorySessionToken, type UserWithMeta } from './api';
 import type {
   AccentPreset,
@@ -29,22 +29,38 @@ import { DashboardView } from './components/DashboardView';
 import { UsersView } from './components/UsersView';
 import { SubscriptionsView } from './components/SubscriptionsView';
 import { ServersView } from './components/ServersView';
-import { AdminsView } from './components/AdminsView';
-import { ConfigView } from './components/ConfigView';
-import { BackupsView } from './components/BackupsView';
-import { LogsView } from './components/LogsView';
-import { SettingsView } from './components/SettingsView';
-import { AuditLogView } from './components/AuditLogView';
-import { VpsDeployView } from './components/VpsDeployView';
 import { SystemHubView } from './components/SystemHubView';
-import { QuickSearchView } from './components/QuickSearchView';
-import { PlansInvitesView } from './components/PlansInvitesView';
-import { AnalyticsView } from './components/AnalyticsView';
-import { NotificationsView } from './components/NotificationsView';
-import { AutomationView } from './components/AutomationView';
-import { BrandingView } from './components/BrandingView';
-import { DriveHubView } from './components/DriveHubView';
 import { Sheet } from './components/ui';
+
+const AdminsView = lazy(() => import('./components/AdminsView').then((m) => ({ default: m.AdminsView })));
+const ConfigView = lazy(() => import('./components/ConfigView').then((m) => ({ default: m.ConfigView })));
+const BackupsView = lazy(() => import('./components/BackupsView').then((m) => ({ default: m.BackupsView })));
+const LogsView = lazy(() => import('./components/LogsView').then((m) => ({ default: m.LogsView })));
+const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
+const AuditLogView = lazy(() => import('./components/AuditLogView').then((m) => ({ default: m.AuditLogView })));
+const VpsDeployView = lazy(() => import('./components/VpsDeployView').then((m) => ({ default: m.VpsDeployView })));
+const QuickSearchView = lazy(() => import('./components/QuickSearchView').then((m) => ({ default: m.QuickSearchView })));
+const PlansInvitesView = lazy(() => import('./components/PlansInvitesView').then((m) => ({ default: m.PlansInvitesView })));
+const AnalyticsView = lazy(() => import('./components/AnalyticsView').then((m) => ({ default: m.AnalyticsView })));
+const NotificationsView = lazy(() => import('./components/NotificationsView').then((m) => ({ default: m.NotificationsView })));
+const AutomationView = lazy(() => import('./components/AutomationView').then((m) => ({ default: m.AutomationView })));
+const BrandingView = lazy(() => import('./components/BrandingView').then((m) => ({ default: m.BrandingView })));
+const DriveHubView = lazy(() => import('./components/DriveHubView').then((m) => ({ default: m.DriveHubView })));
+
+function ViewSkeletonFallback() {
+  return (
+    <div className="space-y-4 py-4 animate-pulse" aria-label="Загрузка раздела">
+      <div className="h-7 w-44 rounded-lg bg-white/10" />
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <div className="h-20 rounded-2xl bg-white/[0.06]" />
+        <div className="h-20 rounded-2xl bg-white/[0.06]" />
+        <div className="h-20 rounded-2xl bg-white/[0.06]" />
+        <div className="h-20 rounded-2xl bg-white/[0.06]" />
+      </div>
+      <div className="h-44 rounded-2xl bg-white/[0.05]" />
+    </div>
+  );
+}
 
 type NoticeItem = { id: number; msg: string; type: 'success' | 'error' };
 
@@ -518,21 +534,23 @@ export default function App() {
 
       <main className={`liquid-app ${isWide ? 'wide' : ''}`}>
         {searchOpen && (
-          <QuickSearchView
-            users={users}
-            servers={servers}
-            admins={admins}
-            role={role}
-            darkMode={darkMode}
-            onToggleTheme={() => setDarkMode((d) => !d)}
-            onNavigate={navigate}
-            onBack={() => setSearchOpen(false)}
-            onPickUser={openUserDetail}
-            onPickServer={openServerDetail}
-            onPickAdmin={openAdminDetail}
-          />
+          <Suspense fallback={<ViewSkeletonFallback />}>
+            <QuickSearchView
+              users={users}
+              servers={servers}
+              admins={admins}
+              role={role}
+              darkMode={darkMode}
+              onToggleTheme={() => setDarkMode((d) => !d)}
+              onNavigate={navigate}
+              onBack={() => setSearchOpen(false)}
+              onPickUser={openUserDetail}
+              onPickServer={openServerDetail}
+              onPickAdmin={openAdminDetail}
+            />
+          </Suspense>
         )}
-        <>
+        <Suspense fallback={<ViewSkeletonFallback />}>
             {active === 'dashboard' && (
               <DashboardView
                 data={dashboard}
@@ -777,7 +795,7 @@ export default function App() {
                 onBack={backToSystemHub}
               />
             )}
-        </>
+        </Suspense>
       </main>
 
       <Sidebar active={active} onSelect={navigate} />
